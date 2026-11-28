@@ -1,0 +1,29 @@
+[package]
+name = "parket"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[build-dependencies]
+rb-sys-env = "0.2"
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-schema = "60.2.0"
+bytes = "1"
+magnus = { version = "0.9", features = ["rb-sys"] }
+parquet = { version = "60.2.0", default-features = false, features = [
+  "arrow",
+  "snap",
+  "brotli",
+  "flate2-zlib-rs",
+  "lz4",
+  "zstd",
+  "simdutf8",
+] }
+rb-sys = { version = "0.9", features = ["stable-api-compiled-fallback"] }

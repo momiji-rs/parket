@@ -1,0 +1,8 @@
+/target/
+/tmp/
+/pkg/
+/lib/parket/*.bundle
+/lib/parket/*.so
+/benchmark/data/
+*.gem
+.DS_Store
