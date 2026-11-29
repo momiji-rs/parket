@@ -1,0 +1,23 @@
+# frozen_string_literal: true
+
+# The bundle of the benchmark workers, and of nothing else.
+#
+# It is kept apart from the gem's own Gemfile so that parket never depends on
+# the gem it is measured against, and it is installed into
+# benchmark/vendor/bundle (`bundle exec rake bench:bundle`), never into the
+# global gem home.
+#
+# Every Ruby worker starts under it, the parket worker and the pure-Ruby
+# floors included, although only the parquet-ruby worker requires `parquet`:
+# a process under Bundler holds a larger heap and collects less often, so
+# workers started in different ways cannot be compared (benchmark/run.rb,
+# `Launcher#worker`). parket itself comes from lib/ on the load path, and
+# finds the `bigdecimal` it requires here, as a dependency of `parquet`.
+
+source "https://rubygems.org"
+
+# The comparison target is the published, precompiled gem: exactly what a
+# user installs. Gemfile.lock lists only the precompiled platforms, so
+# Bundler cannot quietly fall back to building the `ruby` platform gem from
+# source with whatever Rust toolchain is on the machine.
+gem "parquet", "0.9.0"

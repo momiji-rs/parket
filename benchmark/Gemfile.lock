@@ -1,0 +1,40 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    bigdecimal (4.1.3)
+    parquet (0.9.0-aarch64-linux)
+      bigdecimal
+    parquet (0.9.0-aarch64-linux-musl)
+      bigdecimal
+    parquet (0.9.0-arm64-darwin)
+      bigdecimal
+    parquet (0.9.0-x86_64-darwin)
+      bigdecimal
+    parquet (0.9.0-x86_64-linux)
+      bigdecimal
+    parquet (0.9.0-x86_64-linux-musl)
+      bigdecimal
+
+PLATFORMS
+  aarch64-linux
+  aarch64-linux-musl
+  arm64-darwin
+  x86_64-darwin
+  x86_64-linux
+  x86_64-linux-musl
+
+DEPENDENCIES
+  parquet (= 0.9.0)
+
+CHECKSUMS
+  bigdecimal (4.1.3) sha256=61ebe1e5e559bdc3cc6f2c0ee7f427321fc838f59611c294356eb04d6e21cf66
+  bundler (4.0.16) sha256=d6ca5dd440c24f9abce9844cf44cc8e18c6a553de65a47efb4544137af92c47d
+  parquet (0.9.0-aarch64-linux) sha256=2199a017e911411e88ef8996104d9cce0af7cdab6dca1a61a4a263c92991a5ed
+  parquet (0.9.0-aarch64-linux-musl) sha256=35616afcfc336da612cb726375a019b844490fa6ab9f71768d8a39304597f443
+  parquet (0.9.0-arm64-darwin) sha256=d5cd5fc9e088b769c74c38d227c48ce6118713f7dd057b1aeea0f0f60bd40385
+  parquet (0.9.0-x86_64-darwin) sha256=1c0526a9ef943419834d25a0e5d92b0257dc8a137ceee34366ac33a59862fc16
+  parquet (0.9.0-x86_64-linux) sha256=6f9b5698455cee49cfe823b0cfe6ab78cb7de54ce6ed190dd8826060bd655fd0
+  parquet (0.9.0-x86_64-linux-musl) sha256=808f2bbc2de488b5f6f79d237bfddc1615e6b1d230a949130c01977a8a20755c
+
+BUNDLED WITH
+  4.0.16
