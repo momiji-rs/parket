@@ -1,8 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Installs parket from a directory of built gems, as `gem install parket`
-# would pick one for this machine, and reads files with what was installed.
+# Installs parket from a directory of built gems, once with Bundler and once
+# with `gem install`, each choosing among the gems as it would among those
+# of a registry, and reads files with what was installed.
 #
 #   ruby script/check_installed_gem.rb GEM_DIR EXPECTED_PLATFORM
 #
@@ -13,8 +14,9 @@
 # that platform, before anything is published: a precompiled gem that was
 # cross-compiled has never been loaded until then.
 #
-# It needs nothing but Ruby: no Bundler, no rake, and for a precompiled gem
-# no Rust. It installs into a temporary GEM_HOME and leaves this Ruby's own
+# It needs nothing but Ruby and a network connection (for the RubyGems
+# command that writes a gem index): no rake, and for a precompiled gem no
+# Rust. It installs into temporary gem homes and leaves this Ruby's own
 # gems alone.
 
 require "fileutils"
@@ -99,29 +101,58 @@ puts "this Ruby is #{RUBY_DESCRIPTION}; its gem platform is #{Gem::Platform.loca
 Dir.mktmpdir("parket-installed") do |directory|
   directory = File.realpath(directory)
   repo = File.join(directory, "repo")
-  tools = File.join(directory, "tools")
-  home = File.join(directory, "home")
-  work = File.join(directory, "elsewhere")
-  FileUtils.mkdir_p([File.join(repo, "gems"), work])
+  FileUtils.mkdir_p(File.join(repo, "gems"))
   FileUtils.cp(gems, File.join(repo, "gems"))
-  clean = { "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil, "RUBYLIB" => nil }
+  clean = { "BUNDLE_GEMFILE" => nil, "BUNDLE_PATH" => nil, "BUNDLE_FROZEN" => nil, "BUNDLE_DEPLOYMENT" => nil,
+            "BUNDLE_WITHOUT" => nil, "BUNDLE_APP_CONFIG" => File.join(directory, "bundle-config"),
+            "RUBYOPT" => nil, "RUBYLIB" => nil }
   rubygems = [RbConfig.ruby, "-S", "gem"]
+  # A scratch gem home in front of this Ruby's own gems: what is installed
+  # goes into the scratch home, and the dependencies (bigdecimal, and
+  # rb_sys for the source gem) are found where they already are.
+  scratch = lambda do |name|
+    home = File.join(directory, name)
+    [home, clean.merge("GEM_HOME" => home, "GEM_PATH" => [home, *Gem.path].uniq.join(File::PATH_SEPARATOR))]
+  end
 
   # The gems are served from a gem index of their own, as a registry
   # serves them. `gem install --local` will not do: among several gems of
   # one version in a directory it takes the first by name, whatever its
   # platform. The command that writes an index is a gem of its own since
   # RubyGems 3.5; it goes into a scratch home too.
-  with_tools = clean.merge("GEM_HOME" => tools, "GEM_PATH" => [tools, *Gem.path].uniq.join(File::PATH_SEPARATOR))
+  tools, with_tools = scratch.call("tools")
   run(with_tools, *rubygems, "install", "rubygems-generate_index", "--install-dir", tools, "--no-document")
   run(with_tools, *rubygems, "generate_index", "--directory", repo, out: File::NULL)
 
-  # Gems come from the scratch home first and then from this Ruby's own,
-  # which is where the dependencies are found (bigdecimal, and rb_sys for
-  # the source gem). They are not installed into the scratch home: an
-  # install into a directory of its own would look for them in the index.
-  env = clean.merge("GEM_HOME" => home, "GEM_PATH" => [home, *Gem.path].uniq.join(File::PATH_SEPARATOR))
-  run(env, *rubygems, "install", "parket", "--version", version, "--clear-sources", "--source", "file://#{repo}",
-      "--install-dir", home, "--ignore-dependencies", "--no-document")
-  run(env, RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: work)
+  # Bundler first: it is how an application installs a gem, and it has
+  # its own way of choosing among the platforms of a version.
+  home, env = scratch.call("bundled")
+  app = File.join(directory, "app")
+  FileUtils.mkdir_p(app)
+  File.write(File.join(app, "Gemfile"), %(source "file://#{repo}"\n\ngem "parket", "#{version}"\n))
+  bundler = env.merge("BUNDLE_GEMFILE" => File.join(app, "Gemfile"))
+  puts "--- bundle install"
+  run(bundler, RbConfig.ruby, "-S", "bundle", "install", chdir: app)
+  run(bundler, RbConfig.ruby, "-S", "bundle", "exec", RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: app)
+
+  # Then `gem install`. On musl, RubyGems before 3.6 takes the glibc gem
+  # of the same processor when both are offered (seen with 3.5.22 on
+  # Alpine; 3.6.9 and 4.0 take the musl one). That is RubyGems' choice
+  # and not something a gem can change, the README says what to do about
+  # it, and lib/parket.rb says so when the binary fails to load; it is
+  # reported here and not counted as a failure of the gems.
+  home, env = scratch.call("installed")
+  work = File.join(directory, "elsewhere")
+  FileUtils.mkdir_p(work)
+  puts "--- gem install"
+  run(env, *rubygems, "install", "parket", "--version", version, "--clear-sources", "--source", "file://#{repo}", "--no-document")
+  picked = Dir[File.join(home, "gems", "parket-#{version}*")].map { |path| File.basename(path).delete_prefix("parket-#{version}").delete_prefix("-") }
+  picked = picked.map { |platform| platform.empty? ? "ruby" : platform }
+  glibc_sibling = expected.delete_suffix("-musl")
+  if expected.end_with?("-musl") && picked == [glibc_sibling] && Gem.rubygems_version < Gem::Version.new("3.6")
+    puts "NOTE: RubyGems #{Gem::VERSION} installed the #{glibc_sibling} gem on #{Gem::Platform.local}, a known choice of RubyGems before 3.6."
+    puts "      Bundler chose #{expected} above. `gem install parket --platform #{expected}` is the way around it."
+  else
+    run(env, RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: work)
+  end
 end
