@@ -1,7 +1,9 @@
 name: Release
 
-# Publishes the crate to crates.io and the gem to RubyGems.org when a version
-# tag (v1.2.3) is pushed, then creates the GitHub release.
+# Publishes the crate to crates.io and the gems to RubyGems.org when a
+# version tag (v1.2.3) is pushed, then creates the GitHub release. The gems
+# are the source gem and one precompiled gem per platform below, each with
+# a binary for every Ruby minor version in RUBY_VERSIONS.
 #
 # No registry secret is stored in this repository. Both registries are
 # configured to trust this workflow file, in the `release` environment of
@@ -10,7 +12,8 @@ name: Release
 # and can publish only `parket`. Renaming this file or the environment
 # breaks that trust until the registries are told the new names.
 #
-# Started by hand (workflow_dispatch) it runs the checks only.
+# Started by hand (workflow_dispatch) it builds and checks everything,
+# precompiled gems included, and publishes nothing.
 
 on:
   push:
@@ -20,15 +23,18 @@ on:
 permissions:
   contents: read
 
-# One release at a time, and never cut one short: a cancelled run could
-# leave the crate published and the gem not.
+# One run per ref at a time, and never cut one short: a cancelled release
+# could leave the crate published and the gems not.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   # crates.io asks automated clients to say who they are.
   USER_AGENT: parket-release (https://github.com/momiji-rs/parket)
+  # The Ruby minor versions a precompiled gem carries a binary for. A Ruby
+  # that is not among them installs the source gem and compiles it.
+  RUBY_VERSIONS: "3.3,3.4,4.0"
 
 jobs:
   verify:
@@ -73,8 +79,8 @@ jobs:
       - name: Package the crate
         run: cargo publish -p parket --locked --dry-run
 
-      # The gem that is pushed is this file, built by the job that tested
-      # the tree, not a second build in the publishing job.
+      # The source gem that is pushed is this file, built by the job that
+      # tested the tree, not a second build in the publishing job.
       - name: Build the gem to publish
         run: |
           mkdir -p pkg
@@ -89,9 +95,122 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # One precompiled gem per platform, cross-compiled in the rb-sys image of
+  # that platform (rbsys/<platform>, at the version of rb_sys in
+  # Gemfile.lock), which runs `rake native:<platform> gem` once for all the
+  # Ruby versions. Every platform builds on an x86_64 Linux runner; whether
+  # the result loads where it is meant to run is the next job's question.
+  native:
+    name: Build ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux
+          - aarch64-linux
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - arm64-darwin
+          - x86_64-darwin
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        with:
+          ruby-version: "3.4"
+
+      # rb-sys-dock comes with rb_sys. The version in Gemfile.lock is the
+      # one the extension is built against, and names the image to use.
+      - name: Install rb_sys
+        run: |
+          version="$(grep -E '^    rb_sys \(' Gemfile.lock | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+          gem install rb_sys --version "$version" --no-document
+
+      - name: Cross-compile
+        run: rb-sys-dock --platform "$PLATFORM" --ruby-versions "$RUBY_VERSIONS" --build
+
+      # For the log: what the gem holds, how large the binaries are, and for
+      # glibc the newest symbol version they ask for, which is the oldest
+      # glibc the gem runs on.
+      - name: What was built
+        run: |
+          gem="$(ls pkg/parket-*-"${PLATFORM}".gem)"
+          ls -l pkg
+          gem specification "$gem" platform required_ruby_version dependencies extensions
+          mkdir unpacked && gem unpack "$gem" --target unpacked > /dev/null
+          find unpacked -type f \( -name '*.so' -o -name '*.bundle' \) -exec ls -l {} +
+          find unpacked -type f | sed 's|^unpacked/[^/]*/||' | sort
+          for binary in $(find unpacked -type f -name '*.so'); do
+            newest="$(readelf --dyn-syms --wide "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)"
+            echo "$binary needs ${newest:-no glibc symbol version}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg/parket-*-${{ matrix.platform }}.gem
+          if-no-files-found: error
+          retention-days: 7
+
+  # Every precompiled gem, installed on a machine of its platform under each
+  # Ruby it has a binary for, from a directory that holds all the gems of
+  # the release: RubyGems has to pick the right one, and what it picked has
+  # to load and read files. Nothing here compiles. Alpine runs in a
+  # container started by hand, because the runner's JavaScript actions do
+  # not run in a musl container on arm64.
+  native-test:
+    name: Install ${{ matrix.target.platform }} on Ruby ${{ matrix.ruby }}
+    needs: [verify, native]
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "3.4", "4.0"]
+        target:
+          - { platform: x86_64-linux, runner: ubuntu-latest }
+          - { platform: aarch64-linux, runner: ubuntu-24.04-arm }
+          - { platform: x86_64-linux-musl, runner: ubuntu-latest, alpine: true }
+          - { platform: aarch64-linux-musl, runner: ubuntu-24.04-arm, alpine: true }
+          - { platform: arm64-darwin, runner: macos-latest }
+          - { platform: x86_64-darwin, runner: macos-15-intel }
+    env:
+      PLATFORM: ${{ matrix.target.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: gem*
+          path: pkg
+          merge-multiple: true
+
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        if: ${{ !matrix.target.alpine }}
+        with:
+          ruby-version: ${{ matrix.ruby }}
+
+      - name: Install the gem and read files with it
+        if: ${{ !matrix.target.alpine }}
+        run: ruby script/check_installed_gem.rb pkg "$PLATFORM"
+
+      - name: Install the gem and read files with it, on Alpine
+        if: ${{ matrix.target.alpine }}
+        run: |
+          docker run --rm --volume "$PWD:/work" --workdir /work "ruby:${{ matrix.ruby }}-alpine" \
+            ruby script/check_installed_gem.rb pkg "$PLATFORM"
+
   crate:
     name: Publish the crate
-    needs: verify
+    needs: [verify, native-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -136,8 +255,8 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   gem:
-    name: Publish the gem
-    needs: [verify, crate]
+    name: Publish the gems
+    needs: [verify, crate, native-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -150,27 +269,38 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: gem
+          pattern: gem*
           path: pkg
+          merge-multiple: true
 
       - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
         with:
           ruby-version: "3.4"
 
-      - name: Is this version on RubyGems.org already?
-        id: published
+      # All seven or none: a release with a platform missing would send the
+      # users of that platform to the source gem without a word.
+      - name: The gems to publish
         run: |
-          if curl -fsS -o /dev/null -A "$USER_AGENT" "https://rubygems.org/api/v2/rubygems/parket/versions/${VERSION}.json"; then
-            echo "parket ${VERSION} is already on RubyGems.org; not pushing it again"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
+          ls -l pkg
+          test "$(ls pkg/parket-"${VERSION}"*.gem | wc -l)" -eq 7
 
       - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
-        if: steps.published.outputs.skip != 'true'
 
+      # The precompiled gems first and the source gem last, so that nobody
+      # is handed the source gem for a platform whose gem is on its way. A
+      # version cannot be pushed twice, so a gem that is already there is
+      # skipped, which lets a run that failed half way be started again.
       - name: Push to RubyGems.org
-        if: steps.published.outputs.skip != 'true'
-        run: gem push "pkg/parket-${VERSION}.gem"
+        run: |
+          curl -fsS -A "$USER_AGENT" -o published.json "https://rubygems.org/api/v1/versions/parket.json"
+          for gem in pkg/parket-"${VERSION}"-*.gem "pkg/parket-${VERSION}.gem"; do
+            platform="$(ruby -rrubygems/package -e 'puts Gem::Package.new(ARGV[0]).spec.platform' "$gem")"
+            if ruby -rjson -e 'version, platform = ARGV; exit(JSON.parse(File.read("published.json")).any? { |gem| gem["number"] == version && gem["platform"] == platform } ? 0 : 1)' "$VERSION" "$platform"; then
+              echo "$gem ($platform) is already on RubyGems.org; not pushing it again"
+            else
+              gem push "$gem"
+            fi
+          done
 
   github-release:
     name: GitHub release
@@ -190,8 +320,9 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: gem
+          pattern: gem*
           path: pkg
+          merge-multiple: true
 
       # The notes are the version's section of CHANGELOG.md, which
       # `rake release:check` has already required to exist.
@@ -206,5 +337,44 @@ jobs:
             /^## / { inside = 0 }
             inside
           ' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" "pkg/parket-${VERSION}.gem" \
+          gh release create "$GITHUB_REF_NAME" pkg/parket-"${VERSION}"*.gem \
             --title "parket ${VERSION}" --notes-file notes.md --verify-tag
+
+  # What an application does: `bundle install` from RubyGems.org and a file
+  # read with what Bundler chose, which must be the precompiled gem of the
+  # platform.
+  published:
+    name: Install ${{ matrix.target.platform }} from RubyGems.org
+    needs: [verify, gem]
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { platform: x86_64-linux-musl, runner: ubuntu-latest, alpine: true }
+          - { platform: x86_64-linux, runner: ubuntu-latest }
+          - { platform: arm64-darwin, runner: macos-latest }
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      PLATFORM: ${{ matrix.target.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        if: ${{ !matrix.target.alpine }}
+        with:
+          ruby-version: "3.4"
+
+      - name: bundle install and read a file
+        if: ${{ !matrix.target.alpine }}
+        run: ruby script/check_published_gem.rb "$VERSION" "$PLATFORM"
+
+      - name: bundle install and read a file, on Alpine
+        if: ${{ matrix.target.alpine }}
+        run: |
+          docker run --rm --volume "$PWD:/work" --workdir /work ruby:3.4-alpine \
+            ruby script/check_published_gem.rb "$VERSION" "$PLATFORM"
