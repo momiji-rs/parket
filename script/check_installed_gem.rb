@@ -98,17 +98,30 @@ puts "this Ruby is #{RUBY_DESCRIPTION}; its gem platform is #{Gem::Platform.loca
 
 Dir.mktmpdir("parket-installed") do |directory|
   directory = File.realpath(directory)
+  repo = File.join(directory, "repo")
+  tools = File.join(directory, "tools")
   home = File.join(directory, "home")
   work = File.join(directory, "elsewhere")
-  FileUtils.mkdir_p(work)
-  # Gems come from the scratch home first and then from this Ruby's own,
-  # which is where the dependency (bigdecimal) is found: nothing is fetched.
-  env = { "GEM_HOME" => home, "GEM_PATH" => [home, *Gem.path].uniq.join(File::PATH_SEPARATOR),
-          "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil, "RUBYLIB" => nil }
+  FileUtils.mkdir_p([File.join(repo, "gems"), work])
+  FileUtils.cp(gems, File.join(repo, "gems"))
+  clean = { "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil, "RUBYLIB" => nil }
+  rubygems = [RbConfig.ruby, "-S", "gem"]
 
-  # By name and not by file: RubyGems then chooses among the gems in the
-  # directory as it would among those of the registry.
-  run(env, RbConfig.ruby, "-S", "gem", "install", "parket", "--version", version, "--local",
-      "--install-dir", home, "--ignore-dependencies", "--no-document", chdir: gem_dir)
+  # The gems are served from a gem index of their own, as a registry
+  # serves them. `gem install --local` will not do: among several gems of
+  # one version in a directory it takes the first by name, whatever its
+  # platform. The command that writes an index is a gem of its own since
+  # RubyGems 3.5; it goes into a scratch home too.
+  with_tools = clean.merge("GEM_HOME" => tools, "GEM_PATH" => [tools, *Gem.path].uniq.join(File::PATH_SEPARATOR))
+  run(with_tools, *rubygems, "install", "rubygems-generate_index", "--install-dir", tools, "--no-document")
+  run(with_tools, *rubygems, "generate_index", "--directory", repo, out: File::NULL)
+
+  # Gems come from the scratch home first and then from this Ruby's own,
+  # which is where the dependencies are found (bigdecimal, and rb_sys for
+  # the source gem). They are not installed into the scratch home: an
+  # install into a directory of its own would look for them in the index.
+  env = clean.merge("GEM_HOME" => home, "GEM_PATH" => [home, *Gem.path].uniq.join(File::PATH_SEPARATOR))
+  run(env, *rubygems, "install", "parket", "--version", version, "--clear-sources", "--source", "file://#{repo}",
+      "--install-dir", home, "--ignore-dependencies", "--no-document")
   run(env, RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: work)
 end
