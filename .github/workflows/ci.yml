@@ -21,8 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        ruby: ["3.3", "3.4"]
+        # x86_64 Linux, arm64 Linux and arm64 macOS.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        ruby: ["3.3", "3.4", "4.0"]
     steps:
       - uses: actions/checkout@v7
 
@@ -41,8 +42,44 @@ jobs:
       - name: Test without decode threads
         run: bundle exec rake test:inline
 
+      # And with every scan forced onto decode threads, however small.
+      - name: Test with every scan on decode threads
+        run: bundle exec rake test:threaded
+
       # `gem build --strict`, then an install from the gem into a scratch
       # GEM_HOME, which compiles the extension from the packaged files
       # alone, and a scan with the installed gem from another directory.
+      - name: Build the gem and install it from source
+        run: bundle exec rake package:verify
+
+  # Alpine: musl instead of glibc, which is what `ruby:*-alpine` images run.
+  # The toolchain comes from Alpine's own packages, whose Rust links musl
+  # dynamically as an extension has to be linked.
+  alpine:
+    name: Ruby ${{ matrix.ruby }} on Alpine (musl)
+    runs-on: ubuntu-latest
+    container: ruby:${{ matrix.ruby }}-alpine
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.4"]
+    steps:
+      - name: Toolchain
+        run: |
+          apk add --no-cache build-base clang-dev git cargo rust procps
+          ruby --version && cargo --version && rustc --version
+
+      - uses: actions/checkout@v7
+
+      - name: Bundle
+        run: bundle install --jobs 4
+
+      - name: Test
+        run: bundle exec rake test
+
+      - name: Test with every scan on decode threads
+        run: bundle exec rake test:threaded
+
       - name: Build the gem and install it from source
         run: bundle exec rake package:verify
