@@ -64,9 +64,18 @@ module Parket
         new(rows.map { |row| field_from_native(row) })
       end
 
+      # The children are the last member of a row. They are not taken with
+      # `*attributes, children = row`: CRuby 3.3 and later, where GCC built
+      # it, crashes on that line if the GC runs inside it ("[BUG] try to
+      # mark T_NONE object"). The instruction counts the stack slot of
+      # `attributes` as in use before it has made the Array that goes
+      # there, making that Array can start a collection, and the collector
+      # then follows whatever an earlier call left in the slot, which may
+      # be an object that is long freed. Nothing in parket has to be wrong
+      # for that, and test/gc_test.rb keeps the pattern out of lib/.
       def field_from_native(row)
-        *attributes, children = row
-        Field.new(*attributes, children.map { |child| field_from_native(child) }.freeze)
+        attributes = row[0...-1]
+        Field.new(*attributes, row.last.map { |child| field_from_native(child) }.freeze)
       end
     end
 

@@ -1515,6 +1515,95 @@ class GcTest < Minitest::Test
     end
   end
 
+  # --- a collection inside the interpreter's own instructions ----------
+
+  # `*rest, last = array` compiles to an `expandarray` instruction with
+  # both of its flags set: take the last members off first, then the
+  # rest as a new Array. CRuby 3.3 and later does the second step as
+  # `*cfp->sp++ = rb_ary_new4(...)`, and C leaves it to the compiler
+  # which side of that comes first. GCC on x86-64 moves the stack pointer
+  # first. The new Array is then allocated with one more slot counted as
+  # part of the VM stack than has been written, and a collection that the
+  # allocation starts marks what an earlier call left in that slot. If
+  # that is an object freed since, the process ends with "[BUG] try to
+  # mark T_NONE object". A Ruby built by clang allocates first, which is
+  # why this never showed on macOS.
+  #
+  # Schema.from_native had such a line, and `Reader#schema` under
+  # GC.stress ended every run on Linux there. The instruction is the
+  # same on every platform, so this looks for it in what lib/ compiles
+  # to, rather than wait for the one platform where it fails.
+  def test_lib_takes_no_array_apart_by_a_splat_followed_by_names
+    skip "no RubyVM::InstructionSequence on this Ruby" unless defined?(RubyVM::InstructionSequence)
+
+    files = Dir[File.expand_path("../lib/**/*.rb", __dir__)]
+
+    refute_empty files
+    files.each do |file|
+      lines = post_splat_lines(RubyVM::InstructionSequence.compile_file(file).to_a)
+
+      assert_empty lines, "#{file}: `*rest, last = array` on line #{lines.join(", ")}; " \
+                          "take the members by index instead"
+    end
+    # That the search finds one where there is one.
+    assert_equal [2, 3], post_splat_lines(RubyVM::InstructionSequence.compile(<<~RUBY).to_a)
+      first, *rest = [1, 2, 3]
+      *rest, last = [1, 2, 3]
+      [[1, 2, 3]].each { |(first, *rest, last)| [first, rest, last] }
+    RUBY
+  end
+
+  # The lines of the `expandarray` instructions in +node+, the Array form
+  # of a compiled file, that have both flags set. A sequence of
+  # instructions lists a line number before the instructions of the line,
+  # and the sequences of blocks and methods are operands of the
+  # instructions that define them.
+  def post_splat_lines(node, lines = [])
+    return lines unless node.is_a?(Array)
+
+    line = nil
+    node.each do |part|
+      line = part if part.is_a?(Integer)
+      lines << line if part.is_a?(Array) && part[0] == :expandarray && part[2].allbits?(3)
+      post_splat_lines(part, lines)
+    end
+    lines
+  end
+
+  # What the test above is there to prevent, as it happened: a schema
+  # built while every allocation runs a collection, on a VM stack whose
+  # free part is full of references to objects that are gone. `litter`
+  # passes a hundred new objects to a method, which leaves them in a
+  # hundred slots in a row above the caller's; nothing clears a slot that
+  # is given up, so whatever is called next runs on top of them.
+  SCHEMA_ON_A_LITTERED_STACK = <<~'RUBY'
+    require "parket"
+
+    def sink(*) = nil
+    eval "def litter = sink(#{Array.new(100, "Object.new").join(", ")})"
+
+    Parket.open(ARGV[0]) do |reader|
+      litter
+      GC.stress = true
+      schema = reader.schema
+      GC.stress = false
+      puts schema
+    end
+  RUBY
+
+  def test_a_schema_built_under_stress_on_a_stack_of_dead_references
+    output, status = run_ruby(SCHEMA_ON_A_LITTERED_STACK, fixture("gen", "nested_rg.parquet"))
+
+    assert_predicate status, :success?, output
+    assert_equal <<~TEXT, output
+      id: int64
+      tags: list<string>
+      nums: list<int64>
+      point: struct<x: float64, y: float64, label: string>
+      attrs: map<string, int32>
+    TEXT
+  end
+
   def test_the_gc_settings_are_restored
     assert_equal false, GC.stress
     assert_equal false, GC.auto_compact
