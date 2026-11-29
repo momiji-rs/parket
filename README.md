@@ -1,5 +1,10 @@
 # parket
 
+[![CI](https://github.com/momiji-rs/parket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/momiji-rs/parket/actions/workflows/ci.yml)
+[![Gem Version](https://img.shields.io/gem/v/parket)](https://rubygems.org/gems/parket)
+[![Ruby](https://img.shields.io/badge/ruby-%3E%3D%203.3-CC342D)](parket.gemspec)
+[![License](https://img.shields.io/github/license/momiji-rs/parket)](LICENSE)
+
 Parket reads [Apache Parquet](https://parquet.apache.org/) files from Ruby.
 It is a Rust extension on the Apache arrow-rs `parquet` crate (60.2), and
 its own code is the layer between Arrow and Ruby: it turns decoded Arrow
