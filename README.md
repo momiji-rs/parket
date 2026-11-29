@@ -27,13 +27,11 @@ end
 Version 0.1.0 is the first milestone: **the read path only**. There is no
 writer yet; writing is the second milestone.
 
-- No release has been published. `gem install parket` fetches an empty
-  0.0.0 gem that only reserves the name (checked 2026-11-27); build from
-  this repository instead.
-- Developed and tested on macOS (arm64) with Ruby 3.4. Ruby 3.3 is the
-  oldest Ruby the gemspec allows, and Linux is a target, but **neither has
-  been run yet**: the CI workflow in `.github/workflows/ci.yml` covers
-  both and has not had its first run.
+- Released as a source gem on RubyGems.org and as the `parket` crate on
+  crates.io, which is the Rust source of the extension.
+- Developed on macOS (arm64) with Ruby 3.4. CI runs the suite on Linux
+  (x86_64, glibc) and macOS (arm64) with Ruby 3.3, the oldest the gemspec
+  allows, and Ruby 3.4. Linux on arm64 and musl have not been run.
 - Windows is not supported: the extension reads files with `pread` and
   refuses to compile for a target that is not unix. Big-endian targets are
   refused as well.
@@ -867,7 +865,8 @@ Known limitations, stated plainly:
   `Parket::UnsupportedError`, flat columns of that file included. A
   top-level column is one level and each group around a column adds one.
 - **Windows is not supported.** Big-endian targets are not either.
-- **Linux and Ruby 3.3 have not been run yet.**
+- **Tested on x86_64 Linux (glibc) and arm64 macOS only**, with Ruby 3.3
+  and 3.4. Linux on arm64 and musl have not been run.
 
 Not implemented:
 
