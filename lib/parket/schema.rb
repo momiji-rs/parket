@@ -72,7 +72,10 @@ module Parket
       # there, making that Array can start a collection, and the collector
       # then follows whatever an earlier call left in the slot, which may
       # be an object that is long freed. Nothing in parket has to be wrong
-      # for that, and test/gc_test.rb keeps the pattern out of lib/.
+      # for that, and it does not take GC.stress, only a collection at that
+      # moment. Reported as https://github.com/ruby/ruby/pull/20286; until
+      # every supported Ruby has the fix, test/gc_test.rb keeps the pattern
+      # out of lib/.
       def field_from_native(row)
         attributes = row[0...-1]
         Field.new(*attributes, row.last.map { |child| field_from_native(child) }.freeze)
