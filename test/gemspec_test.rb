@@ -41,6 +41,10 @@ class GemspecTest < Minitest::Test
 
     assert_equal Parket::VERSION, package[/^version\s*=\s*"([^"]+)"/, 1]
     assert_equal Parket::VERSION, File.read(File.join(ROOT, "Cargo.lock"))[/^name = "parket"\nversion = "([^"]+)"/, 1]
+    # Bundler brings this one up to date by itself when it runs, which is
+    # why it is easy to leave out of the commit; `rake release:check` looks
+    # for that.
+    assert_equal Parket::VERSION, File.read(File.join(ROOT, "Gemfile.lock"))[/^PATH\n.*?^    parket \(([^)]+)\)/m, 1]
   end
 
   # The GitHub release is made from this section.

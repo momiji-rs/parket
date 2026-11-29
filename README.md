@@ -1305,8 +1305,9 @@ also named `parket`) are published together by
 `.github/workflows/release.yml` when a version tag is pushed:
 
 1. Set the version in `lib/parket/version.rb` and
-   `ext/parket/Cargo.toml`, run `cargo update -p parket` so that
-   `Cargo.lock` follows, and add a `## x.y.z - date` section to
+   `ext/parket/Cargo.toml`, run `cargo update -p parket` and
+   `bundle install` so that `Cargo.lock` and `Gemfile.lock` follow (commit
+   both), and add a `## x.y.z - date` section to
    `CHANGELOG.md`. `bundle exec rake release:check` says whether they
    agree; the test suite checks the same.
 2. Merge that to `main` and wait for CI.
