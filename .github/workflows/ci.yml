@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        ruby: ["3.3", "3.4"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      # Compiles the extension first, then runs the suite.
+      - name: Test
+        run: bundle exec rake test
+
+      # The same suite with every scan decoded on the calling thread.
+      - name: Test without decode threads
+        run: bundle exec rake test:inline
+
+      # `gem build --strict`, then an install from the gem into a scratch
+      # GEM_HOME, which compiles the extension from the packaged files
+      # alone, and a scan with the installed gem from another directory.
+      - name: Build the gem and install it from source
+        run: bundle exec rake package:verify
