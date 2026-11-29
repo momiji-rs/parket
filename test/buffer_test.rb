@@ -1021,25 +1021,20 @@ class BufferTest < Minitest::Test
   # Eight batches, 30 ms apart. A thread that ticks every millisecond
   # gets nowhere while another holds the GVL. During a read that takes
   # more than a moment it runs, whether decode threads do the decoding
-  # or the reading thread does.
+  # or the reading thread does: about as often as beside a thread that
+  # sleeps for as long, which is what its count is held against. (Seen
+  # were 220 ticks where a sleep left room for 225 without decode
+  # threads, and 415 of 420 with one. A read changed to keep the GVL for
+  # all of it left the ticker none.)
   def test_other_ruby_threads_run_while_a_column_is_read
     [0, 1].each do |threads|
       with_tuning(inline_bytes: 0, delay_ms: 30) do
         rg8(threads:) do |f|
-          ticks = 0
-          ticker = Thread.new do
-            loop do
-              sleep 0.001
-              ticks += 1
-            end
-          end
-          buffer = f.column("n").to_buffer
-          seen = ticks
-          ticker.kill.join
+          column = f.column("n")
+          seen, elapsed, buffer = ticks_during { column.to_buffer }
 
           assert_rg8 "n", 0...1000, buffer
-          # About 180 were seen without decode threads, 360 with one.
-          assert_operator seen, :>=, 40, "threads: #{threads}"
+          assert_ticked_freely seen, elapsed, "threads: #{threads}"
         end
       end
     end

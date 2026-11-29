@@ -343,7 +343,9 @@ class TypesNestedTest < Minitest::Test
     GC.start
     first.rehash
     puts "#{$jumps} jumps; the first map has #{first.size} pairs and #{first.keys.uniq.size} keys, its last #{first.keys.last}"
-    puts "errors: #{errors.tally}"
+    # Not Hash#inspect, which Ruby 3.4 changed: this prints as 3.4 does.
+    counts = errors.tally.map { |message, count| "#{message.inspect} => #{count}" }
+    puts "errors: {#{counts.join(", ")}}"
   RUBY
 
   def date_hash_returns_twice(mode, again, **options)

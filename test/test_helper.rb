@@ -134,6 +134,61 @@ module DescriptorHelper
   end
 end
 
+module TickerHelper
+  # Runs the block beside a thread that sleeps a millisecond, counts one,
+  # and sleeps again. Returns how far the thread counted meanwhile, how
+  # many seconds the block took, and the block's value.
+  #
+  # The thread counts when it gets the GVL: not at all while the block
+  # holds on to it, but for the turn Ruby's timer forces every 100 ms
+  # where the block lets it, and about once per sleep while the block has
+  # let go.
+  def ticks_during
+    ticks = 0
+    stop = false
+    ticker = Thread.new do
+      until stop
+        sleep 0.001
+        ticks += 1
+      end
+    end
+    # The ticker is asleep, and this thread starts on a fresh time slice.
+    sleep 0.01
+    ticks = 0
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    value = yield
+    during = ticks
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    [during, elapsed, value]
+  ensure
+    stop = true
+    ticker&.join
+  end
+
+  # How far the thread of ticks_during counts in +seconds+ in which
+  # nothing holds the GVL: the most a block of that length can leave it.
+  #
+  # A count is compared with this one and never with a number. How long
+  # a sleep of a millisecond takes is the machine's business: a little
+  # over one on a desktop, seven or eight on a hosted macOS runner.
+  def free_ticks(seconds)
+    ticks_during { sleep seconds }.first
+  end
+
+  # Asserts that the thread of ticks_during, which counted to +seen+
+  # beside a block that took +elapsed+ seconds, got a fair share of
+  # that time: a third of what it gets beside a thread that sleeps. A
+  # block that keeps the GVL to itself leaves it a few turns at most.
+  def assert_ticked_freely(seen, elapsed, message = nil)
+    free = free_ticks(elapsed)
+
+    assert_operator 3 * seen, :>=, free,
+                    [message, "#{seen} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"]
+                      .compact.join(": ")
+  end
+end
+
 Minitest::Test.include(FixtureHelper)
+Minitest::Test.include(TickerHelper)
 Minitest::Test.include(DescriptorHelper)
 Minitest::Test.include(ChildProcessHelper)

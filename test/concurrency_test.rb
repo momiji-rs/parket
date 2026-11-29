@@ -260,34 +260,25 @@ class ConcurrencyTest < Minitest::Test
   # --- the GVL ---------------------------------------------------------
 
   # How often a thread that wants to run every millisecond got to, while
-  # a scan read the first id of each of the eight row groups.
+  # a scan read the first id of each of the eight row groups, and how
+  # many seconds the scan took; see ticks_during.
   def ticks_during_a_scan
-    ticks = 0
-    stop = false
-    ticker = Thread.new do
-      until stop
-        sleep 0.001
-        ticks += 1
-      end
+    during, elapsed, ids = ticks_during do
+      rg8(threads: 1) { |f| f.each_batch(size: 125, columns: ["id"]).map { |columns| columns["id"].first } }
     end
-    # The ticker is asleep, and this thread starts on a fresh time slice.
-    sleep 0.01
-    ticks = 0
-    ids = rg8(threads: 1) { |f| f.each_batch(size: 125, columns: ["id"]).map { |columns| columns["id"].first } }
-    during = ticks
-    stop = true
-    ticker.join
 
     assert_equal [0, 125, 250, 375, 500, 625, 750, 875], ids
-    during
+    [during, elapsed]
   end
 
   # Eight batches, each 25 ms in the making, and nothing for the scanning
   # thread to do meanwhile: it has to wait with the GVL released, or the
-  # ticker would not run once in those 200 ms.
+  # ticker would get no turn in those 200 ms but the two that Ruby's
+  # timer forces. It gets about as many as beside a thread that sleeps
+  # for as long.
   def test_other_ruby_threads_run_while_a_scan_waits_for_its_batches
     with_tuning(inline_bytes: 0, delay_ms: 25) do
-      assert_operator ticks_during_a_scan, :>=, 40
+      assert_ticked_freely(*ticks_during_a_scan)
     end
   end
 
@@ -299,10 +290,14 @@ class ConcurrencyTest < Minitest::Test
   # was seen as about 70 turns.
   def test_a_scan_keeps_the_gvl_through_a_short_wait
     with_tuning(inline_bytes: 0, delay_ms: 5, hold_us: 50_000) do
-      assert_operator ticks_during_a_scan, :<=, 3
+      held, elapsed = ticks_during_a_scan
+
+      # Three, and one more for every time slice a slow machine takes
+      # over the scan.
+      assert_operator held, :<=, 3 + (elapsed / 0.1).floor
     end
     with_tuning(inline_bytes: 0, delay_ms: 5, hold_us: 0) do
-      assert_operator ticks_during_a_scan, :>=, 10
+      assert_ticked_freely(*ticks_during_a_scan)
     end
   end
 

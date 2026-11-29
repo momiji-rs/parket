@@ -765,7 +765,9 @@ class ParallelTest < Minitest::Test
         batches = f.each_batch(**options).map { |columns| columns["n"] }
         [batches.sum(&:sum), batches.map(&:size).tally]
       end
-      puts "#{label}: #{at_work} at work, sum #{sum}, batches #{sizes}"
+      # Not Hash#inspect, which Ruby 3.4 changed: this prints as 3.4 does.
+      sizes = sizes.map { |size, count| "#{size} => #{count}" }
+      puts "#{label}: #{at_work} at work, sum #{sum}, batches {#{sizes.join(", ")}}"
     end
 
     # Whatever a run of the suite was started with: 0 leaves the length of
