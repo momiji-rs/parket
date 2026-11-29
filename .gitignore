@@ -1,8 +1,13 @@
 /target/
 /tmp/
 /pkg/
+/.bundle/
+/vendor/
 /lib/parket/*.bundle
 /lib/parket/*.so
 /benchmark/data/
+/benchmark/results/
+/benchmark/vendor/
+/benchmark/.bundle/
 *.gem
 .DS_Store

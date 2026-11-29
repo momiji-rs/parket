@@ -1,0 +1,26 @@
+[package]
+name = "parket-bench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-schema = "60.2.0"
+# What a `ChunkReader` hands back: the floor reads with `pread`, as parket
+# does, through a reader of its own.
+bytes = "1"
+half = "2"
+# The same feature set as ext/parket, so the arrow floor is measured on the
+# decoder build that the extension links.
+parquet = { version = "60.2.0", default-features = false, features = [
+  "arrow",
+  "snap",
+  "brotli",
+  "flate2-zlib-rs",
+  "lz4",
+  "zstd",
+  "simdutf8",
+] }

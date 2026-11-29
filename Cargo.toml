@@ -1,7 +1,5 @@
 [workspace]
-members = ["ext/parket"]
-# Verbatim copy of the pre-parket arrow-rs timing harness (pins arrow-rs 58.3.0).
-exclude = ["benchmark/arrow-floor"]
+members = ["ext/parket", "benchmark/tools"]
 resolver = "2"
 
 [profile.release]

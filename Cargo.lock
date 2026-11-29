@@ -573,10 +573,24 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "bytes",
+ "half",
+ "libc",
  "magnus",
  "parquet",
  "rb-sys",
  "rb-sys-env",
+]
+
+[[package]]
+name = "parket-bench"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "bytes",
+ "half",
+ "parquet",
 ]
 
 [[package]]

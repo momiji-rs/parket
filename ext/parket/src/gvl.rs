@@ -1,0 +1,103 @@
+//! Runs a wait with the GVL released. Where Ruby is to act on interrupts
+//! when the wait is over, the release is wrapped in a protect, so that an
+//! interrupt arriving on re-acquire unwinds Rust frames normally.
+//!
+//! These are the raw `rb_*` calls that live outside `ffi.rs`: the two
+//! callbacks they take run where no other Ruby API may be used, and that
+//! rule is easier to keep, and to review, in a file that holds nothing
+//! else.
+
+use std::{
+    os::raw::c_void,
+    panic::{self, AssertUnwindSafe},
+    ptr,
+};
+
+use magnus::{rb_sys::protect, Error, RModule, Ruby};
+use rb_sys::{rb_thread_call_without_gvl, rb_thread_call_without_gvl2};
+
+use crate::ffi;
+
+pub(crate) fn init(_ruby: &Ruby, _module: &RModule) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Something the calling Ruby thread can block on while other Ruby threads
+/// run.
+///
+/// Neither method may call Ruby, allocate a Ruby object or raise: `block`
+/// runs without the GVL, and `unblock` on whichever thread is interrupting
+/// this one.
+pub(crate) trait Blocking: Sync {
+    /// Waits. Returns when there is something for the caller to do, or
+    /// soon after `unblock` was called, whichever comes first.
+    fn block(&self);
+
+    /// Makes a `block` that is running, or the next one to start, return.
+    /// Ruby calls it when the waiting thread has an interrupt to look at:
+    /// `Thread#kill`, `Thread#raise`, `Timeout`, a signal, or the VM
+    /// shutting down.
+    fn unblock(&self);
+}
+
+/// What Ruby calls without the GVL.
+///
+/// SAFETY: `data` is the `&B` that the caller was given, which outlives
+/// the call.
+unsafe extern "C" fn block<B: Blocking>(data: *mut c_void) -> *mut c_void {
+    let blocking = &*data.cast_const().cast::<B>();
+    // A panic must not unwind into Ruby's C frames. There is nothing
+    // to report it to either: the caller looks again and waits again.
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| blocking.block()));
+    ptr::null_mut()
+}
+
+/// What Ruby calls to cut `block` short.
+///
+/// SAFETY: as for `block`. Ruby calls this from another thread while
+/// `block` may be running, which is why `B` has to be `Sync`.
+unsafe extern "C" fn unblock<B: Blocking>(data: *mut c_void) {
+    let blocking = &*data.cast_const().cast::<B>();
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| blocking.unblock()));
+}
+
+/// Releases the GVL, runs `blocking.block()`, and takes the GVL back.
+///
+/// An interrupt that arrives meanwhile calls `blocking.unblock()`, and
+/// once the GVL is held again Ruby acts on it: an exception or a kill
+/// comes back as the `Err`, raised from inside the protect, so the
+/// caller's frames unwind as for any other error. An interrupt that Ruby
+/// is told to defer (`Thread.handle_interrupt`) comes back as `Ok` with
+/// the wait cut short, so the caller has to look at what it waited for
+/// again, and wait again if it is not there.
+pub(crate) fn without_gvl<B: Blocking>(_ruby: &Ruby, blocking: &B) -> Result<(), Error> {
+    let data = ptr::from_ref(blocking).cast_mut().cast::<c_void>();
+    // SAFETY: `_ruby` proves the GVL is held, which this call requires on
+    // entry. It runs under protect, and the closure captures one pointer:
+    // the interrupt check Ruby makes after `block` returns raises by
+    // longjmp, and skips no destructor here.
+    protect(|| unsafe {
+        rb_thread_call_without_gvl(Some(block::<B>), data, Some(unblock::<B>), data);
+        ffi::NIL
+    })?;
+    Ok(())
+}
+
+/// As `without_gvl`, for a wait that must run no Ruby code: Ruby does
+/// not act on an interrupt here. One that arrives calls
+/// `blocking.unblock()` and stays for Ruby to act on at its next
+/// opportunity, and with one already waiting, `block` is not called at
+/// all.
+///
+/// For a wait that is made while an error or a `break` is on its way out
+/// of a scan. Ruby code that ran in between, a signal handler say, could
+/// replace what Ruby has noted down to resume that jump with, which an
+/// extension has no means to put back.
+pub(crate) fn without_gvl_or_interrupts<B: Blocking>(_ruby: &Ruby, blocking: &B) {
+    let data = ptr::from_ref(blocking).cast_mut().cast::<c_void>();
+    // SAFETY: `_ruby` proves the GVL is held, which this call requires on
+    // entry. It checks for no interrupt and so raises nothing.
+    unsafe {
+        rb_thread_call_without_gvl2(Some(block::<B>), data, Some(unblock::<B>), data);
+    }
+}

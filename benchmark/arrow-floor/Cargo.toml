@@ -1,9 +1,0 @@
-[package]
-name = "pqrs"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-parquet = { version = "58.3.0", features = ["arrow", "zstd", "lz4", "snap"] }
-arrow-array = "58.3.0"
-[profile.release]
-debug = false
