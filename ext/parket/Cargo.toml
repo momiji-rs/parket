@@ -1,6 +1,6 @@
 [package]
 name = "parket"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Rust extension of the parket Ruby gem, a Parquet reader for Ruby built on arrow-rs"

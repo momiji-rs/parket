@@ -24,7 +24,7 @@ end
 
 ## Status
 
-Version 0.1.0 is the first milestone: **the read path only**. There is no
+Version 0.1 is the first milestone: **the read path only**. There is no
 writer yet; writing is the second milestone.
 
 - Released on RubyGems.org as precompiled gems for six platforms and as a
