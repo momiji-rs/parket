@@ -17,6 +17,7 @@ class PackagingTest < Minitest::Test
   # Every file of the gem. A file that is added to the gem is added here, on
   # purpose: the gemspec takes whatever its globs match.
   FILES = %w[
+    CHANGELOG.md
     Cargo.lock
     Cargo.toml
     LICENSE

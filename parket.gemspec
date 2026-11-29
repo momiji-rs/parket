@@ -7,23 +7,31 @@ Gem::Specification.new do |spec|
   spec.version = Parket::VERSION
   spec.authors = ["Lawrence Lin"]
 
-  spec.summary = "Performance-first Parquet reader and writer for Ruby"
+  # Says what this version does. Writing is the next milestone; the summary
+  # gains "and writer" with the release that has one.
+  spec.summary = "Performance-first Parquet reader for Ruby"
   spec.description = <<~DESC
-    Parket reads and writes Apache Parquet files from Ruby. It is built on the
-    Apache arrow-rs parquet crate and puts its effort into the binding layer:
+    Parket reads Apache Parquet files from Ruby. It is built on the Apache
+    arrow-rs parquet crate and puts its effort into the binding layer:
     direct Arrow-to-Ruby conversion, typed column buffers, and decoding
-    outside the GVL.
+    outside the GVL. Writing is planned and not part of this version.
   DESC
   spec.license = "MIT"
   spec.homepage = "https://github.com/momiji-rs/parket"
+  # Releases are pushed by .github/workflows/release.yml as a trusted
+  # publisher, which needs no one-time password; the MFA requirement covers
+  # everything an owner does by hand (yanking, changing owners, a push from
+  # a laptop).
   spec.metadata = {
     "source_code_uri" => "https://github.com/momiji-rs/parket",
-    "bug_tracker_uri" => "https://github.com/momiji-rs/parket/issues"
+    "bug_tracker_uri" => "https://github.com/momiji-rs/parket/issues",
+    "changelog_uri" => "https://github.com/momiji-rs/parket/blob/main/CHANGELOG.md",
+    "rubygems_mfa_required" => "true"
   }
   spec.required_ruby_version = ">= 3.3.0"
   spec.required_rubygems_version = ">= 3.3.11"
 
-  spec.files = Dir["{ext,lib}/**/*.{rb,rs,toml}", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md"]
+  spec.files = Dir["{ext,lib}/**/*.{rb,rs,toml}", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md"]
   # Cargo refuses to load a workspace when a member's manifest or its lib
   # target is missing, so these two files of the benchmark crate ship with
   # the gem even though installing it never compiles them. They are a

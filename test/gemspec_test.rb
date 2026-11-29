@@ -32,4 +32,19 @@ class GemspecTest < Minitest::Test
 
     assert_equal({ "bigdecimal" => ">= 3.1, < 5", "rb_sys" => "~> 0.9.130" }, requirements)
   end
+
+  # The gem and the crate are published together from one tag, and neither
+  # registry lets a version be replaced. `rake release:check` refuses a
+  # mismatch before a release; this refuses it on every test run.
+  def test_the_crate_and_the_lock_file_have_the_version_of_the_gem
+    package = File.read(File.join(ROOT, "ext/parket/Cargo.toml"))[/^\[package\]\n(.*?)(?=^\[)/m, 1]
+
+    assert_equal Parket::VERSION, package[/^version\s*=\s*"([^"]+)"/, 1]
+    assert_equal Parket::VERSION, File.read(File.join(ROOT, "Cargo.lock"))[/^name = "parket"\nversion = "([^"]+)"/, 1]
+  end
+
+  # The GitHub release is made from this section.
+  def test_the_changelog_has_a_section_for_this_version
+    assert_match(/^## #{Regexp.escape(Parket::VERSION)}(?: [^\n]*)?\n+\S/, File.read(File.join(ROOT, "CHANGELOG.md")))
+  end
 end
