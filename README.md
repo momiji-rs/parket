@@ -51,19 +51,20 @@ Requirements: Ruby 3.3 or later, Rust 1.88 or later with `cargo`, and what
 any Rust extension for Ruby needs to build (a C compiler and libclang).
 
 ```sh
+gem install parket
+```
+
+or `gem "parket"` in a Gemfile. There are no precompiled gems yet: the
+extension is compiled during the install, which takes a minute or two.
+
+From a checkout:
+
+```sh
 git clone https://github.com/momiji-rs/parket
 cd parket
 bundle install
 bundle exec rake compile        # builds the extension into lib/parket/
 bundle exec rake test
-```
-
-To install it as a gem, build the gem and install the file. The extension
-is compiled during the install, which takes a minute or two:
-
-```sh
-gem build parket.gemspec
-gem install parket-0.1.0.gem
 ```
 
 The gem depends on `bigdecimal` (decimal columns read as `BigDecimal`) and
@@ -1244,6 +1245,7 @@ Rake tasks:
 | `rake bench`, `rake bench:full` | The benchmark; see [Benchmarks](#benchmarks). `bench:test` tests the harness itself. |
 | `rake bench:guard` | Compares a benchmark run with `benchmark/baseline.json`; see [Guarding against regressions](#guarding-against-regressions). `bench:baseline` writes that file from a run. |
 | `rake package:verify` | Builds the gem with `gem build --strict`, lists its files, installs it from source into a scratch `GEM_HOME` (a release build of the extension, from the files of the gem alone) and reads a fixture with the installed gem from another directory. `PACKAGE_DIR=dir` keeps the scratch directory. |
+| `rake release:check` | Checks that the gem, the crate, `Cargo.lock` and `CHANGELOG.md` agree on the version, and with `TAG=v1.2.3` that the tag names it. `release:notes` prints the changelog section of the version. See [Releasing](#releasing). |
 
 Tests and fixtures:
 
@@ -1262,7 +1264,7 @@ Tests and fixtures:
   which ones; the file's header lists the rest.
 - `test/packaging_test.rb` builds the gem and holds it to a list of
   files: the sources of the extension, `lib/`, the cargo workspace
-  (`Cargo.toml`, `Cargo.lock`), the license and this file. Two files of
+  (`Cargo.toml`, `Cargo.lock`), the license, the changelog and this file. Two files of
   the benchmark crate are among them, a manifest and a list of modules,
   because cargo loads no workspace with a member missing; nothing else
   of the benchmark or the tests ships. A new source file has to be
@@ -1270,5 +1272,36 @@ Tests and fixtures:
 - `.github/workflows/ci.yml` runs `rake test`, `rake test:inline` and
   `rake package:verify` (which starts with `gem build --strict`) on Linux
   and macOS with Ruby 3.3 and 3.4.
+
+### Releasing
+
+The gem (RubyGems.org) and the Rust crate of the extension (crates.io,
+also named `parket`) are published together by
+`.github/workflows/release.yml` when a version tag is pushed:
+
+1. Set the version in `lib/parket/version.rb` and
+   `ext/parket/Cargo.toml`, run `cargo update -p parket` so that
+   `Cargo.lock` follows, and add a `## x.y.z - date` section to
+   `CHANGELOG.md`. `bundle exec rake release:check` says whether they
+   agree; the test suite checks the same.
+2. Merge that to `main` and wait for CI.
+3. `git tag vx.y.z && git push origin vx.y.z`.
+
+The workflow checks the tag against the version, runs the suite, builds
+the gem and installs it from source, and packages the crate, all before
+it publishes anything. It then publishes the crate, pushes the gem that
+the first job built, and creates the GitHub release from the changelog
+section. A version cannot be replaced on either registry, so a job skips
+a version that is already there: a run that failed half way can be
+started again.
+
+There is no registry token in the repository. Both registries trust that
+workflow file in the `release` environment of this repository as a
+trusted publisher (OIDC), and hand it a token that lives for minutes and
+can publish only `parket`. The trust is configured on each registry,
+under the crate's and the gem's settings, with these four values:
+repository owner `momiji-rs`, repository `parket`, workflow
+`release.yml`, environment `release`. The `release` environment accepts
+only tags that match `v*`.
 
 Parket is released under the [MIT license](LICENSE).

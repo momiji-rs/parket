@@ -1,0 +1,210 @@
+name: Release
+
+# Publishes the crate to crates.io and the gem to RubyGems.org when a version
+# tag (v1.2.3) is pushed, then creates the GitHub release.
+#
+# No registry secret is stored in this repository. Both registries are
+# configured to trust this workflow file, in the `release` environment of
+# this repository, as a trusted publisher: the publishing jobs prove who
+# they are with a GitHub OIDC token and get a token that lives for minutes
+# and can publish only `parket`. Renaming this file or the environment
+# breaks that trust until the registries are told the new names.
+#
+# Started by hand (workflow_dispatch) it runs the checks only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time, and never cut one short: a cancelled run could
+# leave the crate published and the gem not.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # crates.io asks automated clients to say who they are.
+  USER_AGENT: parket-release (https://github.com/momiji-rs/parket)
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # rustup is on the runner image; no action is needed to get stable.
+      - name: Rust
+        run: rustup update stable && rustup default stable
+
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+
+      # The tag must name the version of the gem and of the crate, the lock
+      # file must match, and the changelog must have the section the GitHub
+      # release is made from.
+      - name: Check the tag against the gem, the crate and the changelog
+        id: check
+        run: bundle exec rake release:check
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+      - name: Test
+        run: bundle exec rake test
+
+      # `gem build --strict`, an install from the gem alone, and a scan with
+      # the installed gem.
+      - name: Build the gem and install it from source
+        run: bundle exec rake package:verify
+
+      # Everything `cargo publish` does except the upload, including the
+      # build of the packaged crate.
+      - name: Package the crate
+        run: cargo publish -p parket --locked --dry-run
+
+      # The gem that is pushed is this file, built by the job that tested
+      # the tree, not a second build in the publishing job.
+      - name: Build the gem to publish
+        run: |
+          mkdir -p pkg
+          gem build parket.gemspec --strict --output "pkg/parket-${VERSION}.gem"
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gem
+          path: pkg/*.gem
+          if-no-files-found: error
+          retention-days: 7
+
+  crate:
+    name: Publish the crate
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # the OIDC token crates.io exchanges for a publish token
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup update stable && rustup default stable
+
+      # `cargo publish` builds the packaged crate before it uploads it, and
+      # the build script of rb-sys asks the Ruby on PATH how to link.
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        with:
+          ruby-version: "3.4"
+
+      # A version cannot be published twice. Skipping one that is already
+      # there lets a run that failed after this job be started again.
+      - name: Is this version on crates.io already?
+        id: published
+        run: |
+          if curl -fsS -o /dev/null -A "$USER_AGENT" "https://crates.io/api/v1/crates/parket/${VERSION}"; then
+            echo "parket ${VERSION} is already on crates.io; not publishing it again"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: steps.published.outputs.skip != 'true'
+
+      - name: Publish to crates.io
+        if: steps.published.outputs.skip != 'true'
+        run: cargo publish -p parket --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  gem:
+    name: Publish the gem
+    needs: [verify, crate]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # the OIDC token RubyGems.org exchanges for an API key
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gem
+          path: pkg
+
+      - uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1.345.0
+        with:
+          ruby-version: "3.4"
+
+      - name: Is this version on RubyGems.org already?
+        id: published
+        run: |
+          if curl -fsS -o /dev/null -A "$USER_AGENT" "https://rubygems.org/api/v2/rubygems/parket/versions/${VERSION}.json"; then
+            echo "parket ${VERSION} is already on RubyGems.org; not pushing it again"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        if: steps.published.outputs.skip != 'true'
+
+      - name: Push to RubyGems.org
+        if: steps.published.outputs.skip != 'true'
+        run: gem push "pkg/parket-${VERSION}.gem"
+
+  github-release:
+    name: GitHub release
+    needs: [verify, gem]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to create the release
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gem
+          path: pkg
+
+      # The notes are the version's section of CHANGELOG.md, which
+      # `rake release:check` has already required to exist.
+      - name: Create the release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "the release $GITHUB_REF_NAME exists already"
+            exit 0
+          fi
+          awk -v heading="## ${VERSION}" '
+            index($0, heading) == 1 { inside = 1; next }
+            /^## / { inside = 0 }
+            inside
+          ' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" "pkg/parket-${VERSION}.gem" \
+            --title "parket ${VERSION}" --notes-file notes.md --verify-tag
