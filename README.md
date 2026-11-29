@@ -73,6 +73,15 @@ glibc older than 2.30** (RHEL 8, Amazon Linux 2). The gem installs, and
 is to compile it instead: `gem install parket --platform ruby`, or with
 Bundler `bundle config set force_ruby_platform true`.
 
+On an image without a C compiler, such as a bare `ruby:3.4-alpine`,
+`gem install parket` works as it is. `bundle install` does not, and the
+reason is not parket: its dependency `bigdecimal` has no precompiled gems,
+and Bundler resolves it to the newest version instead of the one Ruby
+ships, then has to compile it. Either give the image a C compiler
+(`apk add build-base`; no Rust is needed), or pin bigdecimal to the
+version that Ruby comes with, for example `gem "bigdecimal", "3.1.8"` on
+Ruby 3.4.13, which Bundler then uses as installed.
+
 The glibc gems are named `-linux-gnu` and not `-linux` on purpose: next to
 a musl gem of the same version, RubyGems 3.5 and 3.6 install a plain
 `-linux` gem on Alpine, where it cannot load.

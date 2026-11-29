@@ -381,8 +381,14 @@ jobs:
         if: ${{ !matrix.target.alpine }}
         run: ruby script/check_published_gem.rb "$VERSION" "$PLATFORM"
 
+      # With a C compiler and without Rust. The compiler is for bigdecimal,
+      # which parket depends on and which has no precompiled gems: Bundler
+      # resolves it to its newest version, not to the one Ruby ships, and
+      # builds that. Without a compiler in the image this job failed for
+      # 0.1.1 on bigdecimal, after parket's musl gem had been chosen.
       - name: bundle install and read a file, on Alpine
         if: ${{ matrix.target.alpine }}
         run: |
           docker run --rm --volume "$PWD:/work" --workdir /work ruby:3.4-alpine \
-            ruby script/check_published_gem.rb "$VERSION" "$PLATFORM"
+            sh -c 'apk add --no-cache build-base > /dev/null && ruby script/check_published_gem.rb "$0" "$1"' \
+            "$VERSION" "$PLATFORM"
