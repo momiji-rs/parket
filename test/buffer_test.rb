@@ -1248,23 +1248,28 @@ class BufferTest < Minitest::Test
     reading = Thread.new { reader.column("id").to_buffer }
     Thread.pass until reading.status == "sleep"
     puts "exit: #{workers} threads at work"
+    # For the test: when the script got here, by a clock both processes read.
+    puts now
     $stdout.flush
   RUBY
 
   def test_signals_reach_a_read_and_exit_does_not_wait_for_it
-    started = now
     output, status = run_ruby_or_give_up(SIGNALS, fixture("gen", "rg8.parquet"))
+    finished = now
 
     assert_predicate status, :success?, output
-    assert_equal <<~TEXT, output
+    *lines, exiting = output.lines
+    assert_equal <<~TEXT, lines.join
       USR1: handled during a read of all rows
       INT: Interrupt at once, 0 threads left
       USR1: handled during a read of all rows
       INT: Interrupt at once, 0 threads left
       exit: 2 threads at work
     TEXT
-    # The last read was three seconds from its first batch at exit.
-    assert_operator now - started, :<, 2.5
+    # The last read was three seconds from its first batch when the script
+    # reached its end. Counted from there and not from the start of the
+    # script, whose first four reads take a time that is the machine's.
+    assert_operator finished - Float(exiting), :<, 2.5
   end
 
   # ARGV: rg8.parquet and a thread count. A signal handler runs in the

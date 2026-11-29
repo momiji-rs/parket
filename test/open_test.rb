@@ -414,13 +414,20 @@ class OpenTest < Minitest::Test
     assert_equal "path contains a null byte", error.message
   end
 
+  # The message of Errno::ESPIPE for a path. Its first words are the C
+  # library's and not Ruby's: "Illegal seek" with glibc and on macOS,
+  # "Invalid seek" with musl.
+  def espipe(path)
+    Errno::ESPIPE.new(path).message
+  end
+
   def test_fifo_fails_instead_of_blocking
     Dir.mktmpdir do |dir|
       fifo = File.join(dir, "fifo")
       File.mkfifo(fifo)
 
       error = assert_raises(Errno::ESPIPE) { Parket.open(fifo) }
-      assert_equal "Illegal seek - #{fifo}", error.message
+      assert_equal espipe(fifo), error.message
     end
   end
 
@@ -447,7 +454,7 @@ class OpenTest < Minitest::Test
       written.pop
 
       error = assert_raises(Errno::ESPIPE) { Parket.open(fifo) }
-      assert_equal "Illegal seek - #{fifo}", error.message
+      assert_equal espipe(fifo), error.message
     ensure
       release&.push(true)
       writer&.join
@@ -476,7 +483,7 @@ class OpenTest < Minitest::Test
 
   def test_device_is_not_a_truncated_file
     error = assert_raises(Errno::ESPIPE) { Parket.open(File::NULL) }
-    assert_equal "Illegal seek - #{File::NULL}", error.message
+    assert_equal espipe(File::NULL), error.message
   end
 
   # --- block form ------------------------------------------------------
