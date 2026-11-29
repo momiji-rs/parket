@@ -6,4 +6,10 @@ resolver = "2"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-debug = "line-tables-only"
+# No debug info in the binary: with line tables the extension is 40 MB on
+# Linux, without it under 10, and three of them go into each precompiled
+# gem. Symbol names stay, so a profile or a crash report still names
+# functions. For line numbers while profiling, build with
+# CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none.
+debug = false
+strip = "debuginfo"
