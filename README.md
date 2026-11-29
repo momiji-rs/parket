@@ -58,7 +58,7 @@ of these platforms, each with a binary for Ruby 3.3, 3.4 and 4.0:
 
 | platform | runs on |
 |---|---|
-| `x86_64-linux`, `aarch64-linux` | Linux with glibc 2.30 or later (Ubuntu 20.04, Debian 11, RHEL 9, Amazon Linux 2023 and newer) |
+| `x86_64-linux-gnu`, `aarch64-linux-gnu` | Linux with glibc 2.30 or later (Ubuntu 20.04, Debian 11, RHEL 9, Amazon Linux 2023 and newer) |
 | `x86_64-linux-musl`, `aarch64-linux-musl` | Alpine and other musl systems |
 | `arm64-darwin`, `x86_64-darwin` | macOS |
 
@@ -67,18 +67,15 @@ installs the source gem and compiles the extension, which takes a minute
 or two and needs Rust 1.88 or later with `cargo`, a C compiler and
 libclang.
 
-Two cases where the precompiled gem that gets installed is the wrong one:
+One case where the precompiled gem that gets installed does not work: **a
+glibc older than 2.30** (RHEL 8, Amazon Linux 2). The gem installs, and
+`require "parket"` then raises a `LoadError` that says what to do, which
+is to compile it instead: `gem install parket --platform ruby`, or with
+Bundler `bundle config set force_ruby_platform true`.
 
-- **A glibc older than 2.30** (RHEL 8, Amazon Linux 2). The gem installs
-  and then fails to load. Compile it instead:
-  `gem install parket --platform ruby`, or with Bundler
-  `bundle config set force_ruby_platform true`.
-- **`gem install` on Alpine with RubyGems before 3.6** (the one Ruby 3.3
-  ships) takes the glibc gem. Bundler does not, and neither does a newer
-  RubyGems (`gem update --system`); or name the platform:
-  `gem install parket --platform x86_64-linux-musl`.
-
-In both cases `require "parket"` raises a `LoadError` that says so.
+The glibc gems are named `-linux-gnu` and not `-linux` on purpose: next to
+a musl gem of the same version, RubyGems 3.5 and 3.6 install a plain
+`-linux` gem on Alpine, where it cannot load.
 
 From a checkout:
 

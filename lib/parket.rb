@@ -16,9 +16,9 @@ if File.directory?(precompiled)
   begin
     require File.join(precompiled, "parket")
   rescue LoadError => error
-    # The usual reason is a binary for another C library: the glibc gem on
-    # Alpine, which RubyGems before 3.6 picks there, or a glibc older than
-    # the gem was built for. The message of the dynamic loader says which,
+    # The usual reason is a C library the binary was not built for: a
+    # glibc older than the gem needs, or a gem installed for another
+    # platform by naming it. The message of the dynamic loader says which,
     # and does not say what to do about it.
     raise LoadError, <<~MESSAGE, cause: nil
       #{error.message}
@@ -26,7 +26,6 @@ if File.directory?(precompiled)
       parket's precompiled extension for Ruby #{RUBY_VERSION[/\d+\.\d+/]} could not be loaded on #{RUBY_PLATFORM}.
       To compile it on this machine instead (needs Rust): gem install parket --platform ruby
       With Bundler: bundle config set force_ruby_platform true
-      On Alpine with RubyGems before 3.6: gem install parket --platform #{RUBY_PLATFORM[/\A[^-]+/]}-linux-musl
     MESSAGE
   end
 else

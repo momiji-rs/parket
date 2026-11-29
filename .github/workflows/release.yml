@@ -96,26 +96,30 @@ jobs:
           retention-days: 7
 
   # One precompiled gem per platform, cross-compiled in the rb-sys image of
-  # that platform (rbsys/<platform>, at the version of rb_sys in
-  # Gemfile.lock), which runs `rake native:<platform> gem` once for all the
-  # Ruby versions. Every platform builds on an x86_64 Linux runner; whether
-  # the result loads where it is meant to run is the next job's question.
+  # that platform (rbsys/<build>, at the version of rb_sys in Gemfile.lock),
+  # which runs `rake native:<build> gem` once for all the Ruby versions.
+  # Every platform builds on an x86_64 Linux runner; whether the result
+  # loads where it is meant to run is the next job's question.
+  #
+  # The glibc gems are built as `<cpu>-linux` and published as
+  # `<cpu>-linux-gnu`; script/gnu_platform_gem.rb says why.
   native:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.target.gem }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - x86_64-linux
-          - aarch64-linux
-          - x86_64-linux-musl
-          - aarch64-linux-musl
-          - arm64-darwin
-          - x86_64-darwin
+        target:
+          - { build: x86_64-linux, gem: x86_64-linux-gnu }
+          - { build: aarch64-linux, gem: aarch64-linux-gnu }
+          - { build: x86_64-linux-musl, gem: x86_64-linux-musl }
+          - { build: aarch64-linux-musl, gem: aarch64-linux-musl }
+          - { build: arm64-darwin, gem: arm64-darwin }
+          - { build: x86_64-darwin, gem: x86_64-darwin }
     env:
-      PLATFORM: ${{ matrix.platform }}
+      BUILD: ${{ matrix.target.build }}
+      PLATFORM: ${{ matrix.target.gem }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -133,7 +137,11 @@ jobs:
           gem install rb_sys --version "$version" --no-document
 
       - name: Cross-compile
-        run: rb-sys-dock --platform "$PLATFORM" --ruby-versions "$RUBY_VERSIONS" --build
+        run: rb-sys-dock --platform "$BUILD" --ruby-versions "$RUBY_VERSIONS" --build
+
+      - name: Name the glibc gem for glibc
+        if: ${{ matrix.target.build != matrix.target.gem }}
+        run: ruby script/gnu_platform_gem.rb pkg/parket-*-"${BUILD}".gem
 
       # For the log: what the gem holds, how large the binaries are, and for
       # glibc the newest symbol version they ask for, which is the oldest
@@ -153,8 +161,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: gem-${{ matrix.platform }}
-          path: pkg/parket-*-${{ matrix.platform }}.gem
+          name: gem-${{ matrix.target.gem }}
+          path: pkg/parket-*-${{ matrix.target.gem }}.gem
           if-no-files-found: error
           retention-days: 7
 
@@ -174,8 +182,8 @@ jobs:
       matrix:
         ruby: ["3.3", "3.4", "4.0"]
         target:
-          - { platform: x86_64-linux, runner: ubuntu-latest }
-          - { platform: aarch64-linux, runner: ubuntu-24.04-arm }
+          - { platform: x86_64-linux-gnu, runner: ubuntu-latest }
+          - { platform: aarch64-linux-gnu, runner: ubuntu-24.04-arm }
           - { platform: x86_64-linux-musl, runner: ubuntu-latest, alpine: true }
           - { platform: aarch64-linux-musl, runner: ubuntu-24.04-arm, alpine: true }
           - { platform: arm64-darwin, runner: macos-latest }
@@ -354,7 +362,7 @@ jobs:
       matrix:
         target:
           - { platform: x86_64-linux-musl, runner: ubuntu-latest, alpine: true }
-          - { platform: x86_64-linux, runner: ubuntu-latest }
+          - { platform: x86_64-linux-gnu, runner: ubuntu-latest }
           - { platform: arm64-darwin, runner: macos-latest }
     env:
       VERSION: ${{ needs.verify.outputs.version }}

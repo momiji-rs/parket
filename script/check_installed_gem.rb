@@ -9,8 +9,8 @@
 #
 # GEM_DIR holds the .gem files of one version: the source gem and any number
 # of precompiled ones. EXPECTED_PLATFORM is the platform of the gem that
-# should win here, for example "x86_64-linux-musl", or "ruby" for the source
-# gem. The release workflow runs this once per platform, on a machine of
+# should win here, for example "x86_64-linux-musl" or "x86_64-linux-gnu", or
+# "ruby" for the source gem. The release workflow runs this once per platform, on a machine of
 # that platform, before anything is published: a precompiled gem that was
 # cross-compiled has never been loaded until then.
 #
@@ -34,7 +34,11 @@ CHECK = <<~'RUBY'
 
   spec = Gem.loaded_specs.fetch("parket")
   abort "parket came from #{spec.full_gem_path}, not from #{home}" unless spec.full_gem_path.start_with?(home)
-  abort "installed the #{spec.platform} gem, expected #{expected}" unless spec.platform.to_s == expected
+  # By the name of the gem's directory: RubyGems 3.5 reads the platform of a
+  # `-linux-gnu` gem back without the "gnu".
+  installed = File.basename(spec.full_gem_path).delete_prefix("parket-#{spec.version}").delete_prefix("-")
+  installed = "ruby" if installed.empty?
+  abort "installed the #{installed} gem, expected #{expected}" unless installed == expected
 
   extension = $LOADED_FEATURES.grep(%r{/parket\.(so|bundle)\z})
   abort "loaded #{extension.inspect} as the extension" unless extension.size == 1 && extension[0].start_with?(home)
@@ -79,7 +83,7 @@ CHECK = <<~'RUBY'
     end
   end
 
-  puts "parket #{Parket::VERSION} (#{spec.platform}) on #{RUBY_DESCRIPTION}"
+  puts "parket #{Parket::VERSION} (#{installed}) on #{RUBY_DESCRIPTION}"
   puts "  extension: #{extension[0].delete_prefix(home)}"
   puts "  read rg8 as rows, batches and a buffer on 0 and 4 threads; codecs #{codecs.join(", ")}; #{others.join(", ")}"
 RUBY
@@ -135,24 +139,13 @@ Dir.mktmpdir("parket-installed") do |directory|
   run(bundler, RbConfig.ruby, "-S", "bundle", "install", chdir: app)
   run(bundler, RbConfig.ruby, "-S", "bundle", "exec", RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: app)
 
-  # Then `gem install`. On musl, RubyGems before 3.6 takes the glibc gem
-  # of the same processor when both are offered (seen with 3.5.22 on
-  # Alpine; 3.6.9 and 4.0 take the musl one). That is RubyGems' choice
-  # and not something a gem can change, the README says what to do about
-  # it, and lib/parket.rb says so when the binary fails to load; it is
-  # reported here and not counted as a failure of the gems.
+  # Then `gem install`, which chooses by RubyGems' own rules. This is the
+  # one that took the glibc gem on Alpine while the glibc gems were named
+  # `<cpu>-linux` (script/gnu_platform_gem.rb).
   home, env = scratch.call("installed")
   work = File.join(directory, "elsewhere")
   FileUtils.mkdir_p(work)
   puts "--- gem install"
   run(env, *rubygems, "install", "parket", "--version", version, "--clear-sources", "--source", "file://#{repo}", "--no-document")
-  picked = Dir[File.join(home, "gems", "parket-#{version}*")].map { |path| File.basename(path).delete_prefix("parket-#{version}").delete_prefix("-") }
-  picked = picked.map { |platform| platform.empty? ? "ruby" : platform }
-  glibc_sibling = expected.delete_suffix("-musl")
-  if expected.end_with?("-musl") && picked == [glibc_sibling] && Gem.rubygems_version < Gem::Version.new("3.6")
-    puts "NOTE: RubyGems #{Gem::VERSION} installed the #{glibc_sibling} gem on #{Gem::Platform.local}, a known choice of RubyGems before 3.6."
-    puts "      Bundler chose #{expected} above. `gem install parket --platform #{expected}` is the way around it."
-  else
-    run(env, RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: work)
-  end
+  run(env, RbConfig.ruby, "-e", CHECK, home, expected, FIXTURES, chdir: work)
 end
