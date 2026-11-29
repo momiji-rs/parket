@@ -27,16 +27,18 @@ end
 Version 0.1.0 is the first milestone: **the read path only**. There is no
 writer yet; writing is the second milestone.
 
-- Released as a source gem on RubyGems.org and as the `parket` crate on
+- Released on RubyGems.org as precompiled gems for six platforms and as a
+  source gem (see [Install](#install)), and as the `parket` crate on
   crates.io, which is the Rust source of the extension.
-- Developed on macOS (arm64) with Ruby 3.4. CI runs the suite on Linux
-  (x86_64, glibc) and macOS (arm64) with Ruby 3.3, the oldest the gemspec
-  allows, and Ruby 3.4. Linux on arm64 and musl have not been run.
+- Developed on macOS (arm64) with Ruby 3.4. CI runs the suite with Ruby
+  3.3 (the oldest the gemspec allows), 3.4 and 4.0 on Linux x86_64 and
+  arm64 (glibc) and on macOS arm64, and with Ruby 3.4 on Alpine (musl,
+  x86_64). The suite has not been run on macOS x86_64 or on musl arm64;
+  on those the precompiled gem is installed and reads fixtures before a
+  release, and no more.
 - Windows is not supported: the extension reads files with `pread` and
   refuses to compile for a target that is not unix. Big-endian targets are
   refused as well.
-- No precompiled gems. Installing compiles the extension, which needs a
-  Rust toolchain.
 - The API below is what the code does today. It may still change before
   1.0.
 
@@ -45,15 +47,38 @@ status: read them before pointing parket at files you do not trust.
 
 ## Install
 
-Requirements: Ruby 3.3 or later, Rust 1.88 or later with `cargo`, and what
-any Rust extension for Ruby needs to build (a C compiler and libclang).
-
 ```sh
 gem install parket
 ```
 
-or `gem "parket"` in a Gemfile. There are no precompiled gems yet: the
-extension is compiled during the install, which takes a minute or two.
+or `gem "parket"` in a Gemfile. Ruby 3.3 or later.
+
+Nothing is compiled where a precompiled gem fits. There is one for each
+of these platforms, each with a binary for Ruby 3.3, 3.4 and 4.0:
+
+| platform | runs on |
+|---|---|
+| `x86_64-linux`, `aarch64-linux` | Linux with glibc 2.30 or later (Ubuntu 20.04, Debian 11, RHEL 9, Amazon Linux 2023 and newer) |
+| `x86_64-linux-musl`, `aarch64-linux-musl` | Alpine and other musl systems |
+| `arm64-darwin`, `x86_64-darwin` | macOS |
+
+Anywhere else (another Ruby minor version, another platform) RubyGems
+installs the source gem and compiles the extension, which takes a minute
+or two and needs Rust 1.88 or later with `cargo`, a C compiler and
+libclang.
+
+Two cases where the precompiled gem that gets installed is the wrong one:
+
+- **A glibc older than 2.30** (RHEL 8, Amazon Linux 2). The gem installs
+  and then fails to load. Compile it instead:
+  `gem install parket --platform ruby`, or with Bundler
+  `bundle config set force_ruby_platform true`.
+- **`gem install` on Alpine with RubyGems before 3.6** (the one Ruby 3.3
+  ships) takes the glibc gem. Bundler does not, and neither does a newer
+  RubyGems (`gem update --system`); or name the platform:
+  `gem install parket --platform x86_64-linux-musl`.
+
+In both cases `require "parket"` raises a `LoadError` that says so.
 
 From a checkout:
 
@@ -865,8 +890,10 @@ Known limitations, stated plainly:
   `Parket::UnsupportedError`, flat columns of that file included. A
   top-level column is one level and each group around a column adds one.
 - **Windows is not supported.** Big-endian targets are not either.
-- **Tested on x86_64 Linux (glibc) and arm64 macOS only**, with Ruby 3.3
-  and 3.4. Linux on arm64 and musl have not been run.
+- **Where the suite runs** is listed under [Status](#status): Linux x86_64
+  and arm64 with glibc, Alpine x86_64, macOS arm64. On macOS x86_64 and musl
+  arm64 only the precompiled gem's install and a read of fixtures are
+  checked.
 
 Not implemented:
 
@@ -1268,9 +1295,11 @@ Tests and fixtures:
   because cargo loads no workspace with a member missing; nothing else
   of the benchmark or the tests ships. A new source file has to be
   added to that list.
-- `.github/workflows/ci.yml` runs `rake test`, `rake test:inline` and
-  `rake package:verify` (which starts with `gem build --strict`) on Linux
-  and macOS with Ruby 3.3 and 3.4.
+- `.github/workflows/ci.yml` runs `rake test`, `rake test:inline`,
+  `rake test:threaded` and `rake package:verify` (which starts with
+  `gem build --strict`) with Ruby 3.3, 3.4 and 4.0 on Linux x86_64 and
+  arm64 and on macOS arm64, and the suite, `test:threaded` and
+  `package:verify` in a `ruby:3.4-alpine` container.
 
 ### Releasing
 
@@ -1287,12 +1316,19 @@ also named `parket`) are published together by
 3. `git tag vx.y.z && git push origin vx.y.z`.
 
 The workflow checks the tag against the version, runs the suite, builds
-the gem and installs it from source, and packages the crate, all before
-it publishes anything. It then publishes the crate, pushes the gem that
-the first job built, and creates the GitHub release from the changelog
-section. A version cannot be replaced on either registry, so a job skips
-a version that is already there: a run that failed half way can be
-started again.
+the source gem and installs it, packages the crate, cross-compiles the
+six precompiled gems with `rb-sys-dock`, and installs each of those on a
+runner of its platform under Ruby 3.3, 3.4 and 4.0
+(`script/check_installed_gem.rb`: Bundler and `gem install` each have to
+pick the right gem among the seven, and what they pick has to load and
+read fixtures). All of that happens before it publishes anything. It
+then publishes the crate, pushes the seven gems, creates the GitHub
+release from the changelog section, and installs the release from
+RubyGems.org with Bundler on Alpine, Linux and macOS
+(`script/check_published_gem.rb`). A version cannot be replaced on
+either registry, so a job skips what is already there: a run that failed
+half way can be started again. Started by hand from the Actions tab the
+workflow does everything except publish.
 
 There is no registry token in the repository. Both registries trust that
 workflow file in the `release` environment of this repository as a
