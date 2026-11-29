@@ -1066,19 +1066,30 @@ class BufferTest < Minitest::Test
   # first batch at the latest, and there are a thousand. A thread that
   # was started just before the read gets its turn then, and not after
   # the read: nothing else in these lines gives it one.
+  #
+  # Whether it takes the turn is up to the scheduler: the read of a
+  # thousand rows is over in well under a millisecond, and a thread that
+  # was only just created may not be waiting for the GVL yet (Ruby 4.0 on
+  # a hosted macOS runner missed it once). So the read is tried a number
+  # of times and has to be caught letting go once. A read that never lets
+  # go fails every time.
   def test_a_read_that_outlasts_its_hold_lets_go_of_the_gvl
     with_tuning(hold_us: 1) do
       with_buffer_rows(1) do
         rg8(threads: 0) do |f|
           column = f.column("n")
-          ran = false
-          other = Thread.new { ran = true }
-          buffer = column.to_buffer
-          ran_during = ran
-          other.join
+          ran_during = 50.times.any? do
+            ran = false
+            other = Thread.new { ran = true }
+            buffer = column.to_buffer
+            seen = ran
+            other.join
+
+            assert_rg8 "n", 0...1000, buffer
+            seen
+          end
 
           assert ran_during
-          assert_rg8 "n", 0...1000, buffer
         end
       end
     end

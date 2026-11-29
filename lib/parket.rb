@@ -8,10 +8,28 @@ require "etc"
 
 require_relative "parket/version"
 
-begin
-  # Precompiled gems ship one extension per Ruby minor version.
-  require_relative "parket/#{RUBY_VERSION[/\d+\.\d+/]}/parket"
-rescue LoadError
+# A precompiled gem has one extension per Ruby minor version, in a directory
+# named after it; a gem that was compiled on this machine has one, beside
+# this file's directory of Ruby sources.
+precompiled = File.join(__dir__, "parket", RUBY_VERSION[/\d+\.\d+/])
+if File.directory?(precompiled)
+  begin
+    require File.join(precompiled, "parket")
+  rescue LoadError => error
+    # The usual reason is a binary for another C library: the glibc gem on
+    # Alpine, which RubyGems before 3.6 picks there, or a glibc older than
+    # the gem was built for. The message of the dynamic loader says which,
+    # and does not say what to do about it.
+    raise LoadError, <<~MESSAGE, cause: nil
+      #{error.message}
+
+      parket's precompiled extension for Ruby #{RUBY_VERSION[/\d+\.\d+/]} could not be loaded on #{RUBY_PLATFORM}.
+      To compile it on this machine instead (needs Rust): gem install parket --platform ruby
+      With Bundler: bundle config set force_ruby_platform true
+      On Alpine with RubyGems before 3.6: gem install parket --platform #{RUBY_PLATFORM[/\A[^-]+/]}-linux-musl
+    MESSAGE
+  end
+else
   require_relative "parket/parket"
 end
 
