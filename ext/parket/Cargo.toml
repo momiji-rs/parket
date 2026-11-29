@@ -6,7 +6,6 @@ rust-version = "1.88"
 description = "Rust extension of the parket Ruby gem, a Parquet reader for Ruby built on arrow-rs"
 license = "MIT"
 repository = "https://github.com/momiji-rs/parket"
-homepage = "https://github.com/momiji-rs/parket"
 readme = "../../README.md"
 keywords = ["parquet", "ruby", "arrow", "magnus"]
 categories = ["api-bindings", "encoding"]
