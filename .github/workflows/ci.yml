@@ -65,9 +65,11 @@ jobs:
       matrix:
         ruby: ["3.4"]
     steps:
+      # tzdata: the image has no zone files, and without them a test that
+      # runs under TZ=Asia/Taipei runs in UTC and says nothing.
       - name: Toolchain
         run: |
-          apk add --no-cache build-base clang-dev git cargo rust procps
+          apk add --no-cache build-base clang-dev git cargo rust procps tzdata
           ruby --version && cargo --version && rustc --version
 
       - uses: actions/checkout@v7
@@ -83,3 +85,36 @@ jobs:
 
       - name: Build the gem and install it from source
         run: bundle exec rake package:verify
+
+  # The tests that read Parquet files with DuckDB and pyarrow, which run
+  # under uv. In the jobs above there is no uv and those tests skip; here a
+  # missing uv or engine is a failure. One platform: the files under test
+  # are the same bytes everywhere, and DuckDB has no wheel for musl.
+  interop:
+    name: DuckDB and pyarrow on ubuntu-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+
+      # A release, not a major version: the action has had no `v8` or later
+      # tag to follow since v7. The cache is uv's, keyed by the two files
+      # that pin Python, DuckDB and pyarrow.
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            test/interop_helper.rb
+            rakelib/fixtures.rake
+
+      - name: Test against DuckDB and pyarrow
+        run: bundle exec rake test:interop
+        env:
+          PARKET_INTEROP: require
