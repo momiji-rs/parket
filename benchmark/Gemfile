@@ -21,3 +21,9 @@ source "https://rubygems.org"
 # Bundler cannot quietly fall back to building the `ruby` platform gem from
 # source with whatever Rust toolchain is on the machine.
 gem "parquet", "0.9.0"
+
+# For the cases whose input rows hold ActiveSupport::TimeWithZone cells, as
+# rows plucked from a Rails model do. parket does not depend on it. Its
+# dependencies are locked at the versions of the gem's own Gemfile.lock, so
+# that the tests and the benchmark run the same ActiveSupport.
+gem "activesupport", "~> 8.1"

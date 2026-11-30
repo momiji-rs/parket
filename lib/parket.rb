@@ -37,6 +37,7 @@ require_relative "parket/schema"
 require_relative "parket/metadata"
 require_relative "parket/column"
 require_relative "parket/buffer"
+require_relative "parket/writer"
 
 # Parket reads Apache Parquet files.
 #

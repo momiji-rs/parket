@@ -1,0 +1,20 @@
+# frozen_string_literal: true
+
+# The workers' bundle again, with bigdecimal 3 in place of 4: the bundle of
+# the write cases that are run a second time for their decimal columns.
+#
+# parket reads a BigDecimal through the text it prints, and gets that text
+# by another route from bigdecimal 3 than from bigdecimal 4, at another
+# cost. Gemfile.lock resolves to bigdecimal 4; 3.3.1 is what the gem's own
+# Gemfile.lock holds. Everything else is the Gemfile beside this one, so the
+# two bundles cannot drift apart in anything but this.
+#
+# Its lock file is Gemfile.bigdecimal3.lock, and it installs into the same
+# benchmark/vendor/bundle, where the two versions of bigdecimal sit side by
+# side. From this directory, and not under `bundle exec`:
+#
+#   BUNDLE_GEMFILE=Gemfile.bigdecimal3 BUNDLE_PATH=vendor/bundle BUNDLE_FROZEN=true bundle install
+
+eval_gemfile "Gemfile"
+
+gem "bigdecimal", "3.3.1"

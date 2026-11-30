@@ -22,6 +22,7 @@ mod pipeline;
 mod plan;
 mod reader;
 mod source;
+mod write;
 
 use magnus::{Error, Ruby};
 
@@ -41,5 +42,6 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     emit::init(ruby, &module)?;
     convert::init(ruby, &module)?;
     buffer::init(ruby, &module)?;
+    write::init(ruby, &module)?;
     Ok(())
 }

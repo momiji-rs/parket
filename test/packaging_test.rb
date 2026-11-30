@@ -48,6 +48,19 @@ class PackagingTest < Minitest::Test
     ext/parket/src/plan.rs
     ext/parket/src/reader.rs
     ext/parket/src/source.rs
+    ext/parket/src/write/batch.rs
+    ext/parket/src/write/cell/bytes.rs
+    ext/parket/src/write/cell/decimal.rs
+    ext/parket/src/write/cell/mod.rs
+    ext/parket/src/write/cell/num.rs
+    ext/parket/src/write/cell/temporal.rs
+    ext/parket/src/write/column.rs
+    ext/parket/src/write/engine.rs
+    ext/parket/src/write/mod.rs
+    ext/parket/src/write/props.rs
+    ext/parket/src/write/rows.rs
+    ext/parket/src/write/schema.rs
+    ext/parket/src/write/sink.rs
     lib/parket.rb
     lib/parket/buffer.rb
     lib/parket/column.rb
@@ -55,6 +68,7 @@ class PackagingTest < Minitest::Test
     lib/parket/reader.rb
     lib/parket/schema.rb
     lib/parket/version.rb
+    lib/parket/writer.rb
   ].freeze
 
   # The benchmark crate is a member of the cargo workspace, and cargo loads
