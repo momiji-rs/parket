@@ -97,89 +97,86 @@ class WriteWorkerTest < Minitest::Test
                   ["amount", "decimal(12, 2)"], %w[currency string], ["paid_at", "timestamp(us, UTC)"]], check["schema"]
   end
 
-  # The writer does not exist: the parket side says so, as a skip the
-  # matrix expects, and builds no input to find out.
-  def test_a_parket_side_without_the_writer_is_not_implemented
+  # The writer does not exist: no case is pending, so that is a failure
+  # of whatever case is asked for, in every pass, and no input is built to
+  # find out.
+  def test_a_parket_side_without_the_writer_fails
+    refute Bench.find_case("WR.pay500k.snappy").pending?("parket")
     [[], ["--check"], ["--probe"], ["--spin"]].each do |mode|
-      result = worker("parket", "WR.pay500k.snappy", *mode, env: NO_WRITER)
-      assert_equal "NotImplementedError: Parket.write is not implemented in this build", result["skipped"], mode
-      assert_equal "write(like snappy) { w.append_rows(rows) }", result["call"]
-      refute result.key?("times_s")
+      env, command = @launcher.worker("parket", "WR.pay500k.snappy", *mode, "--out", @out)
+      out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
+      refute ok, mode
+      assert_empty out
+      assert_includes err, "Parket.write is not implemented in this build (NotImplementedError)"
     end
     assert_empty Dir.children(@out)
   end
 
-  # A case that is not pending and cannot run is a failure, not a skip:
-  # one the matrix lists as landed, and one whose flag is taken away.
+  # Only a case the matrix lists as pending may skip, and it says what
+  # the matrix says it waits for in front of what the build raised.
   def test_only_a_pending_case_may_skip
-    refute Bench.find_case("WF.tiny.snappy").pending?("parket")
-    env, command = @launcher.worker("parket", "WF.tiny.snappy", "--out", @out)
-    _out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
-    refute ok
-    assert_includes err, "Parket.write is not implemented in this build (NotImplementedError)"
-
-    code = 'require "./benchmark/cases"; kase = Bench.find_case("WF.pay20k.snappy"); kase.pending = nil; ' \
+    code = 'require "./benchmark/cases"; require "./benchmark/write_cases"; ' \
+           'Bench.send(:remove_const, :PENDING); Bench::PENDING = [["WF.pay20k.*", "a writer (step A2)"]].freeze; ' \
+           'kase = Bench.find_case("WF.pay20k.snappy"); kase.pending = %w[parket]; ' \
            'ARGV.replace(%w[parket WF.pay20k.snappy]); load "./benchmark/worker.rb"'
     env, command = @launcher.bundle("exec", RbConfig.ruby, "-Ilib", "-e", code)
-    _out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
-    refute ok
-    assert_includes err, "Parket.write is not implemented in this build (NotImplementedError)"
+    out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
+    assert ok, err
+    result = JSON.parse(out.lines.last)
+    assert_equal "NotImplementedError: a writer (step A2): Parket.write is not implemented in this build", result["skipped"]
+    assert_equal "write(like snappy) { w.append_rows(rows) }", result["call"]
+    refute result.key?("times_s")
   end
 
-  # What the writer of this build cannot do yet, each as the skip of a
-  # pending case with what is missing in front of what the build said, and
-  # none of them after building two million rows to find out.
-  def test_a_pending_case_says_what_the_build_has_not_got
-    skip "the build has encoder threads: its pending cases are others" if Bench.encoder_threads?
-    { "WF.pay20k.snappy" => /\AParket::UnsupportedError: column "amount": "decimal\(12, 2\)"/,
-      "WF.tiny.conv" => /\ANotImplementedError: the conversion-only hook `_write_tuning\(encode: false\)` \(step A3\)/,
-      "WP.WR.base.snappy.t4" => /\ANotImplementedError: encoder threads \(step A3\): `threads:` is checked and ignored/,
-      "WB.WC.base.snappy" => /\ANotImplementedError: encoder threads \(step A3\)/ }.each do |id, reason|
-      result = worker("parket", id, "--reps", "1", "--warmup", "0")
-      assert_match reason, result["skipped"], id
-      refute result.key?("times_s"), id
-    end
-    assert_empty Dir.children(@out)
-  end
-
-  # The real writer, where the build has one: a landed case runs, says
-  # where it encodes, and its conversion estimate leaves no file.
-  def test_a_landed_case_runs_on_the_writer_of_this_build
+  # The real writer: a case runs, its file reads back as the closed form,
+  # and its conversion-only run is timed and read back as nothing.
+  def test_a_case_runs_on_the_writer_of_this_build
     timed = worker("parket", "WF.tiny.snappy", "--reps", "1")
     assert_operator timed["bytes"], :>, 1000
-    assert_equal Bench.encoder_threads? ? "threads" : "inline", timed["encoders"]
+    refute timed.key?("encoders")
     check = worker("parket", "WF.tiny.default", "--check")
     assert_equal Bench::WriteData.checksum(Bench::WriteData.shape("tiny")), check["checksum"]
     # One row group of five column chunks: encodings, bytes, bytes decompressed.
     assert_equal [5], check["chunks"].map(&:size)
     assert(check["chunks"].first.all? { |encodings, bytes, raw| encodings.include?("rle") && bytes.positive? && raw.positive? })
-    %w[WF.tiny.aconv WF.tiny.cols.aconv WO.tiny].each do |id|
-      estimate = worker("parket", id, "--reps", "1")
-      assert_nil estimate["bytes"], id
-      assert_operator estimate["times_s"].first, :>, 0, id
+    %w[WF.tiny.conv WF.tiny.cols.conv].each do |id|
+      conversion = worker("parket", id, "--reps", "1")
+      assert_operator conversion["times_s"].first, :>, 0, id
+      refute worker("parket", id, "--check").key?("checksum"), id
     end
     assert_empty Dir.children(@out)
   end
 
-  # In this process: the settings that keep a writer from handing off are
-  # those of the estimate's call alone.
-  def test_the_estimate_puts_the_settings_of_the_writer_back
-    before = Bench.write_tuning
-    refute_empty before
-    scan = Bench.find_case("WF.tiny.aconv").scans.fetch("parket")
-    assert_nil scan.run.call(File.join(@out, "x.parquet"), Bench::WriteData.row_slices(Bench::WriteData.shape("tiny")))
-    assert_equal before, Bench.write_tuning
-    assert_empty Dir.children(@out)
+  # Buffers, as `Column#to_buffer` hands them out, built a batch at a
+  # time: what a WT case is given, and what it reads back as.
+  def test_the_buffers_of_a_wt_case_are_packed_from_the_closed_form
+    shape = Bench::WriteData.shape("numeric").dup.tap { |copy| copy.rows = 70_000 }
+    buffers = Bench::ParketWrites.packed(shape, @out)
+    assert_equal [Parket::Buffer] * 3, buffers.map(&:class)
+    assert_equal [70_000] * 3, buffers.map(&:size)
+    assert_equal Bench::WriteData.column(shape, 2, 65_530, 65_540), buffers[2].to_a[65_530, 10]
+    assert_empty Dir.children(@out), "the file the buffers were read from is gone"
+    path = File.join(@out, "x.parquet")
+    Bench::ParketWrites.buffers(Bench::WriteSpec.new(kind: "WT", shape: "numeric", run: "default")).run.call(path, buffers)
+    assert_equal Bench::WriteData.checksum(shape), Bench.read_back(path)[:checksum]
   end
 
   def test_the_probe_reports_the_ticker_and_the_spin_what_a_busy_thread_lost
     probe = worker("parquet-ruby", "WF.pay20k.snappy", "--probe")
     assert_kind_of Hash, probe["gvl"]
     assert_operator probe["bytes"], :>, 100_000
+    # The peak of the process from the kernel's own count, where it keeps
+    # one a process can read (Linux): counted from the start of the
+    # write, and so no less than what the process held then.
+    assert_equal File.readable?("/proc/self/status"), probe.key?("rss_peak_kb")
+    assert_operator probe["rss_peak_kb"], :>=, probe["rss_loaded_kb"] if probe.key?("rss_peak_kb")
     spin = worker("parquet-ruby", "WF.pay20k.snappy", "--spin")["spin"]
-    assert_equal %w[elapsed_s lost_s spins spins_per_s_alone], spin.keys.sort
+    assert_equal %w[elapsed_s lost_s samples spins spins_per_s_alone], spin.keys.sort
     assert_operator spin["spins_per_s_alone"], :>, 1_000_000
-    assert_operator spin["lost_s"], :<=, spin["elapsed_s"]
+    # Several writes, each measured alone, and the median of each number.
+    assert_equal Bench::SPIN_WRITES, spin["samples"].size
+    spin["samples"].each { |sample| assert_operator sample["lost_s"], :<=, sample["elapsed_s"] }
+    assert_equal spin["samples"].map { |sample| sample["lost_s"] }.sort[Bench::SPIN_WRITES / 2], spin["lost_s"]
     # Beside a busy thread the probe is the spin: the ticker would measure
     # that thread.
     contended = Bench.find_case("WB.WR.pay500k.snappy")
@@ -227,10 +224,6 @@ class WriteWorkerTest < Minitest::Test
     conversion = worker("parket", "WF.tiny.conv", "--reps", "1", "--warmup", "0", env: env)
     assert_nil conversion["bytes"]
     assert_equal 1, conversion["times_s"].size
-    # The stand-in has the settings of the finished writer.
-    assert_equal "threads", timed["encoders"]
-    estimate = worker("parket", "WF.tiny.aconv", "--reps", "1", "--warmup", "0", env: env)
-    assert_nil estimate["bytes"]
   end
 end
 
@@ -317,14 +310,14 @@ class ParketWritesTest < Minitest::Test
       destination, options = @written.first
       assert_equal "/tmp/x.parquet", destination
       assert_equal data.schema(shape), options[:schema]
-      assert_equal [:snappy, true, false, 100, 1 << 40],
+      assert_equal [:snappy, true, false, 1 << 40, 1 << 40],
                    options.values_at(:compression, :dictionary, :delta, :row_group_rows, :row_group_bytes)
     end
   end
 
   def test_hash_rows_go_in_as_hashes_with_the_keys_of_the_case
     shape = Bench::WriteData.shape("tiny")
-    %i[sym str].each do |keys|
+    %i[sym str fresh].each do |keys|
       @recorder.rows.clear
       hashes = Bench::WriteData.hashes(shape, keys)
       Bench::ParketWrites.hashes(spec, keys).run.call("/tmp/x.parquet", hashes)
@@ -361,28 +354,23 @@ class ParketWritesTest < Minitest::Test
     assert_equal 100, @recorder.rows.size
   end
 
-  # The estimate that needs no hook: one writer per piece of the input,
-  # under settings that never hand off, given up at the end of its block;
-  # and the settings put back whatever happens.
-  def test_a_conversion_estimate_gives_every_writer_up_before_anything_is_encoded
-    shape = Bench::WriteData.shape("tiny")
-    rows = Bench::WriteData.rows(shape)
-    slices = [rows.first(60), rows.last(40)]
-    scan = Bench::ParketWrites.unencoded(spec, "w.append_rows(part); ", "Array rows") { |w, part| w.append_rows(part) }
-    assert_equal "slices.each { |part| write(like snappy, threads: 0) { w.append_rows(part); w.abort } }, never handing off",
-                 scan.call
-    scan.run.call("/tmp/x.parquet", slices)
-    assert_equal [[:tuning, Bench::ParketWrites::NO_HANDOFF], ["/tmp/x.parquet"], ["/tmp/x.parquet"],
-                  [:tuning, { handoff_rows: 16_384 }]], @written.map { |first, second| first == :tuning ? [first, second] : [first] }
-    assert_equal %i[append_rows abort append_rows abort], @recorder.calls
-    assert_equal rows, @recorder.rows
-    options = @written[1].last
-    assert_equal [1 << 40, 1 << 40, 0], options.values_at(:row_group_rows, :row_group_bytes, :threads)
+  # A `.slow` case: the pause of the sink is set before the writer opens.
+  def test_a_slow_sink_run_sets_the_pause_first
+    rows = Bench::WriteData.rows(Bench::WriteData.shape("tiny"))
+    scan = Bench::ParketWrites.slow_sink(Bench::ParketWrites.rows(spec("tiny", "default")), 40)
+    assert_equal "write { w.append_rows(rows) }, _write_tuning(sink_delay: 40)", scan.call
+    scan.run.call("/tmp/x.parquet", rows)
+    assert_equal [:tuning, { sink_delay: 40 }], @written.first
+    assert_equal "/tmp/x.parquet", @written.last.first
+    assert_equal 100, @recorder.rows.size
+  end
 
-    # With no append: as many writers, opened and given up.
-    @recorder.calls.clear
-    Bench::ParketWrites.unencoded(spec, "", "nothing").run.call("/tmp/x.parquet", slices)
-    assert_equal %i[abort abort], @recorder.calls
+  # A stream on four times the rows builds four times the rows.
+  def test_a_scaled_stream_appends_the_rows_of_its_case
+    write = Bench::WriteSpec.new(kind: "WS", shape: "tiny", run: "default", scale: 4)
+    Bench::ParketWrites.stream(write).run.call("/tmp/x.parquet", nil)
+    assert_equal 400, @recorder.rows.size
+    assert_equal [399, 99, 199.5, "user-399", "epsilon"], @recorder.rows.last
   end
 end
 
@@ -409,27 +397,22 @@ class WriteRunTest < Minitest::Test
     kase["results"].find { |result| result["impl"] == impl }
   end
 
-  # The run of this step: parquet-ruby and the floor are measured, and
-  # parket, which cannot write yet, is listed as not implemented. That is
-  # no failure, and the run is sound.
-  def test_a_write_case_runs_with_parquet_ruby_and_the_floor_while_parket_is_not_implemented
+  # parquet-ruby and the floor alone, as `--impls` asks: the run is sound,
+  # and parket's columns are empty.
+  def test_a_write_case_runs_with_parquet_ruby_and_the_floor_alone
     Dir.mktmpdir do |dir|
       out, err, status, result = run_writes(dir, "--only", "WF.pay20k.snappy,WF.pay20k.default,WF.pay20k.conv",
-                                            env: WriteWorkerTest::NO_WRITER)
+                                            "--impls", "parquet-ruby,floor")
       assert status.success?, err + out
       assert_equal true, result["sound"]
       assert_empty result["failures"]
       like, default, conversion = result["cases"]
       assert_equal [true, "WF", "pay20k", "like", "snappy"], [like["writes"], *like["write"].values_at("kind", "shape", "run", "codec")]
 
-      parket = results_of(like, "parket")
-      assert_equal "skipped", parket["status"]
-      assert_equal "NotImplementedError: Parket.write is not implemented in this build", parket["reason"]
-      assert_equal "skipped", results_of(conversion, "parket")["status"]
-      assert_match(/^WF\.pay20k\.snappy +parket +write\(like snappy\) \{ w\.append_rows\(rows\) \} +not implemented$/, out)
-      assert_match(/^WF\.pay20k\.snappy +a 20,000-row file, append_rows, snappy +not implemented +\d/, out)
-      assert_includes out, "  parket: NotImplementedError: Parket.write is not implemented in this build\n" \
-                           "    WF.pay20k.snappy, WF.pay20k.default, WF.pay20k.conv"
+      assert_nil results_of(like, "parket")
+      assert_empty conversion["results"]
+      assert_match(/^WF\.pay20k\.snappy +a 20,000-row file, append_rows, snappy +- +\d/, out)
+      refute_includes out, "not implemented"
       assert_includes out, "== No failed worker, no wrong or differing checksum"
 
       pq = results_of(like, "parquet-ruby")
@@ -474,8 +457,7 @@ class WriteRunTest < Minitest::Test
 
   # With a stand-in for the writer the parket side runs: its file gives the
   # floor its layout, it is checked against the closed form, and the
-  # ratios of the report are there. The matrix still says pending of the
-  # conversion-only run, which the report points out.
+  # ratios of the report are there.
   def test_a_parket_side_that_runs_is_checked_copied_by_the_floor_and_compared
     Dir.mktmpdir do |dir|
       out, err, status, result = run_writes(dir, "--only", "WF.tiny.snappy,WF.tiny.snappy.t0,WF.tiny.default,WF.tiny.conv",
@@ -503,21 +485,62 @@ class WriteRunTest < Minitest::Test
       assert_nil results_of(conversion, "parket")["check"]
       assert_operator serial["ratios"]["parket_x_conversion_plus_floor"], :>, 0
       assert_includes out, "== Writing: parket against its own conversion plus the serial floor =="
-      assert_includes out, "  NOT PENDING WF.tiny.conv: parket runs it, but the matrix still marks it pending; take " \
-                           "the flag away in benchmark/write_cases.rb"
-      refute_includes out, "  NOT PENDING WF.tiny.snappy"
+      refute_includes out, "NOT PENDING"
       refute_includes out, "== Decode threads"
       refute_includes out, "not implemented"
-      # The stand-in has encoder threads to its name: nothing is marked.
-      refute_includes out, "THIS BUILD ENCODES ON THE CALLING THREAD"
       # The floor names the writer it stands for, as parket's file does.
       assert_equal parket["created_by"], result.dig("stamp", "params", "floor_created_by")
       assert_equal parket["created_by"], like["floors"].first["created_by"]
       assert_includes out, "== Writing: parket's files against the floor's, chunk by chunk =="
       assert_includes out, "== Writing: the gates (specification section 5), from the ratios of this run =="
-      assert_match(/^  G0t \(binds from CP1\): \d of 1 pass/, out)
+      assert_match(/^  G0t: \d of 1 pass/, out)
       assert_empty Dir.children(File.join(dir, "out"))
     end
+  end
+
+  # A launcher whose probe passes print what it is told to and peak
+  # where it is told to, in KiB.
+  class Probes
+    attr_reader :started
+
+    def initialize(samples)
+      @samples = samples
+      @started = 0
+    end
+
+    def worker(*) = [{}, %w[probe]]
+
+    def measure(_env, _command)
+      stall, loaded, peak = @samples.fetch(@started)
+      @started += 1
+      [JSON.generate("gvl" => { "max_stall_ms" => stall, "ticks" => @started }, "rss_loaded_kb" => loaded), "", true, peak]
+    end
+  end
+
+  # The probe pass of a case whose memory or stall a gate holds runs in
+  # several processes: the median peak with what that process held before
+  # the write, and the ticker of the process with the longest stall.
+  def test_a_gated_probe_is_the_median_peak_and_the_longest_stall_of_several_processes
+    samples = [[5.0, 100, 900], [17.0, 110, 500], [6.0, 120, 700], [9.0, 130, 600], [8.0, 140, 800]]
+    probed = lambda do |id|
+      launcher = Probes.new(samples)
+      options = Bench::Run::Options.new(suite: :"write-full", only: [id], data_dir: Bench::DATA_DIR, out_dir: Dir.tmpdir)
+      run = Bench::Run.new(options, launcher)
+      [run.send(:probed, Bench.find_case(id), "parket", ["parket", id]), launcher.started]
+    end
+    found, started = probed.call("WT.numeric20m.snappy")
+    assert_equal Bench::PROBES, started
+    assert_equal [700, 120, 17.0, 2], [found["rss_kb"], found["rss_loaded_kb"], found["gvl"]["max_stall_ms"], found["gvl"]["ticks"]]
+    assert_equal [[900, 500, 700, 600, 800], [5.0, 17.0, 6.0, 9.0, 8.0]], found.values_at("rss_kb_seen", "stalls_ms_seen")
+    # Any other case: one process, and nothing but its own numbers.
+    found, started = probed.call("WR.base.snappy")
+    assert_equal 1, started
+    assert_equal [900, 100, 5.0], [found["rss_kb"], found["rss_loaded_kb"], found["gvl"]["max_stall_ms"]]
+    refute found.key?("rss_kb_seen")
+    gated = Bench.write_cases.select { |kase| kase.write.probes }.map(&:id)
+    %w[WS.base.snappy WS.base.pq8m WS.pay500k.default WS.base.default.x4 WT.numeric.default WT.numeric.default.slow.x4
+       WT.numeric20m.default.t8].each { |id| assert_includes gated, id }
+    %w[WR.base.snappy WS.base.conv WB.WT.numeric20m.snappy WT.numeric.snappy WT.numeric20m.conv].each { |id| refute_includes gated, id }
   end
 
   # `--own-layout`: the floor keeps to its own reading of the rules, so
@@ -839,67 +862,86 @@ class WriteReportTest < Minitest::Test
     assert_match(/^WR\.base\.snappy +5 +4 +4 +0 +row group 0, column name: /, printed(report))
   end
 
-  # A timed parket result of a build that encodes where +encoders+ says.
-  def parket_timed(seconds, encoders)
-    timed(seconds).tap { |entry| entry[:rounds].first["encoders"] = encoders }
-  end
-
-  def estimated(encoders)
-    ids = %w[WR.base.snappy WR.base.snappy.t0 WR.base.aconv WO.base]
-    report(ids: ids,
-           timed: { %w[parket WR.base.snappy] => parket_timed(0.21, encoders),
-                    %w[parket WR.base.snappy.t0] => parket_timed(0.21, encoders),
-                    %w[parket WR.base.aconv] => parket_timed(0.075, encoders),
-                    %w[parket WO.base] => parket_timed(0.015, encoders) },
-           checks: { %w[parket WR.base.snappy] => check(bytes: 25_900_000),
-                     %w[parket WR.base.snappy.t0] => check(bytes: 25_900_000) })
-  end
-
-  # Without the conversion-only hook: the writers that are given up
-  # before anything is encoded, less as many that are given nothing.
-  def test_parket_is_set_against_its_conversion_estimate_plus_the_serial_floor
-    report = estimated("inline")
+  # parket at `threads: 0` against its conversion-only run plus the serial
+  # floor: the ratio, its table, and the two gates that are stated in it.
+  def test_parket_is_set_against_its_conversion_only_run_plus_the_serial_floor
+    ids = %w[WR.base.snappy WR.base.snappy.t0 WR.base.conv]
+    report = report(ids: ids,
+                    timed: { %w[parket WR.base.snappy] => timed(0.07), %w[parket WR.base.snappy.t0] => timed(0.21),
+                             %w[parket WR.base.conv] => timed(0.06) },
+                    checks: { %w[parket WR.base.snappy] => check(bytes: 25_900_000),
+                              %w[parket WR.base.snappy.t0] => check(bytes: 25_900_000) })
     assert_empty report.failures
-    serial = report.instance_variable_get(:@summary)[1]
-    assert_equal %w[WR.base.aconv WO.base], serial[:write].values_at(:est, :open)
-    assert_in_delta 0.06, serial[:ratios][:conversion_est_s], 1e-9
-    # 123 writers of 16,384 rows: one of them is what a conversion-only
-    # run would open beside its conversion.
-    assert_in_delta 0.06 + (0.015 / 123), serial[:ratios][:conversion_only_est_s], 1e-9
-    assert_in_delta 0.21 / (0.06 + (0.015 / 123) + 0.14), serial[:ratios][:parket_x_estimate_plus_floor], 1e-9
-    assert_nil serial[:ratios][:parket_x_conversion_plus_floor]
+    threaded, serial, conversion = report.instance_variable_get(:@summary)
+    assert_equal ["WR.base.conv", true], [serial[:write][:conv], conversion[:write][:conversion]]
+    assert_in_delta 0.06, serial[:ratios][:conversion_s], 1e-9
+    assert_in_delta 0.21 / (0.06 + 0.14), serial[:ratios][:parket_x_conversion_plus_floor], 1e-9
+    assert_in_delta 0.07 / (0.06 + 0.14), threaded[:ratios][:parket_x_conversion_plus_floor], 1e-9
     text = printed(report)
-    assert_includes text, "== Writing: parket against an estimate of its conversion plus the serial floor =="
-    assert_match(/^WR\.base\.snappy\.t0 +210\.0 +60\.00 +30\.0 +6\.0 +0\.1220 +140\.0 +1\.05 +9\.88$/, text)
+    assert_includes text, "== Writing: parket against its own conversion plus the serial floor =="
+    assert_match(/^WR\.base\.snappy\.t0 +210\.0 +60\.00 +140\.0 +1\.05$/, text)
+    refute_includes text, "estimate"
     # The gates of the run: threads: 0, and the conversion per row.
-    assert_includes text, "  G0t (binds from CP1): 1 of 1 pass"
-    assert_includes text, "    closest WR.base.snappy.t0: x (conversion est. + serial floor) 1.05 (<= 1.30; pin 1.30)"
-    assert_includes text, "    closest WR.base.snappy: conversion ns per row (estimate) 30.00 (<= 57.00; pin 42.86)"
-    assert_includes text, "  G1 (binds from CP3): 1 of 1 pass"
+    assert_includes text, "  G0t: 1 of 1 pass"
+    assert_includes text, "    closest  WR.base.snappy.t0: x (conversion only + serial floor) 1.05 (<= 1.30; pin 1.30)"
+    assert_includes text, "    closest  WR.base.snappy: conversion only, ns per row 30.00 (<= 57.00; pin 42.86)"
+    assert_includes text, "  G1: 1 of 1 pass"
+    # The allocations of the timed reps, per row: two million objects
+    # for two million rows is one too many per row.
+    assert_includes text, "    FAIL     WR.base.snappy: allocations per row 1.00 (<= 0.0010; pin 2000000 per call) " \
+                          "[2000000 per call of 2000000 rows]"
   end
 
-  # An estimate that is no time at all (the noise of two short runs) is none.
-  def test_an_estimate_that_is_not_positive_is_none
-    report = report(ids: %w[WR.base.snappy.t0 WR.base.aconv WO.base],
-                    timed: { %w[parket WR.base.snappy.t0] => timed(0.21), %w[parket WR.base.aconv] => timed(0.015),
-                             %w[parket WO.base] => timed(0.016) },
-                    checks: { %w[parket WR.base.snappy.t0] => check })
-    assert_nil report.instance_variable_get(:@summary).first[:ratios][:conversion_est_s]
-    refute_includes printed(report), "an estimate of its conversion"
+  # What the write costs a thread that only counts, beside its conversion.
+  def test_a_write_beside_a_busy_thread_is_set_against_its_conversion_only_run
+    ids = %w[WB.WC.base.snappy WC.base.conv]
+    spin = ->(lost) { { "elapsed_s" => 0.3, "lost_s" => lost, "samples" => [{ "lost_s" => lost / 2 }, { "lost_s" => lost * 2 }] } }
+    floors = { ["base", "like.snappy", 4, nil] => floor(0.05, 4), ["base", "like.snappy", 0, nil] => floor(0.14, 0) }
+    report = report(ids: ids, floors: floors,
+                    timed: { %w[parket WB.WC.base.snappy] => timed(0.3), %w[parquet-ruby WB.WC.base.snappy] => timed(2.0),
+                             %w[parket WC.base.conv] => timed(0.05) },
+                    checks: { %w[parket WB.WC.base.snappy] => check(bytes: 25_900_000, spin: spin.call(0.06), gvl: nil),
+                              %w[parquet-ruby WB.WC.base.snappy] => check(spin: spin.call(1.9), gvl: nil) })
+    text = printed(report)
+    assert_includes text, "== Writing beside a busy thread (WB) =="
+    assert_match(/^WB\.WC\.base\.snappy +parket +300\.0 +300\.0 +60\.00 +30\.00 to 120\.0 +20% +50\.00 +1\.20$/, text)
+    assert_match(/^WB\.WC\.base\.snappy +parquet-ruby +2000\.0 +2000\.0 +1900\.0 +950\.0 to 3800\.0 +633%$/, text)
+    assert_includes text, "    closest  WB.WC.base.snappy: the other thread's loss over conversion only 1.20 (<= 1.30; pin 1.30) " \
+                          "[60.0 ms lost, the median of 2 writes, against 50.0 ms]"
+    assert_includes text, "    closest  WB.WC.base.snappy: parket over parquet-ruby beside the same thread, medians 0.15 " \
+                          "(<= 0.50; pin 0.21) [300.0 against 2000.0 ms; by the best of each 0.15]"
   end
 
-  # A build that encodes on the calling thread: the ratio to a floor on
-  # threads is marked, and the report says what the mark means.
-  def test_a_build_without_encoder_threads_is_marked_beside_its_ratios
-    text = printed(estimated("inline"))
-    assert_match(/^WR\.base\.snappy +append_rows\(rows\), snappy +210\.0 +2000\.0 +50\.00 +140\.0 +9\.52 .* 4\.20\* +1\.50 /, text)
-    assert_match(/^WR\.base\.snappy\.t0 +append_rows\(rows\), snappy, threads: 0 +210\.0 .* 1\.50 +1\.50 /, text)
-    assert_includes text, "* THIS BUILD ENCODES ON THE CALLING THREAD: it checks `threads:` and ignores it"
-    assert_includes text, "`parket x serial` is the ratio to read"
-
-    threads = printed(estimated("threads"))
-    assert_match(/^WR\.base\.snappy +append_rows\(rows\), snappy +210\.0 .* 4\.20 +1\.50 /, threads)
-    refute_includes threads, "THIS BUILD ENCODES ON THE CALLING THREAD"
+  # The memory of a stream on four times the rows, each over its own loop.
+  def test_a_file_that_grows_is_set_against_the_file_of_a_quarter_of_its_rows
+    ids = %w[WS.base.snappy WS.base.default WS.base.default.x4]
+    loop_check = ->(peak) { { "shape" => { "unit" => "write", "container" => "rows built inside the clock" }, "rss_kb" => peak, "rss_loaded_kb" => 30_000 } }
+    floors = { ["base", "default", 4, nil] => floor(0.05, 4, row_groups: [131_072] * 15 + [33_920]),
+               ["base", "default", 0, nil] => floor(0.14, 0, row_groups: [131_072] * 15 + [33_920]) }
+    floor_checks = { ["base", "default", nil, nil] => { "checksum" => SUM, "schema" => SCHEMA } }
+    written = ->(peak) { check(bytes: 25_900_000, rss_kb: peak, row_group_rows: [131_072] * 15 + [33_920], compression: %w[zstd]) }
+    report = report(ids: ids, floors: floors, floor_checks: floor_checks,
+                    timed: { %w[parquet-ruby WS.base.snappy] => timed(2.4), %w[ruby WS.base.snappy] => timed(0.4, bytes: nil),
+                             %w[parket WS.base.default] => timed(0.6), %w[parket WS.base.default.x4] => timed(2.4),
+                             %w[ruby WS.base.default.x4] => timed(1.6, bytes: nil) },
+                    checks: { %w[parquet-ruby WS.base.snappy] => check, %w[ruby WS.base.snappy] => loop_check.call(40_960),
+                              %w[parket WS.base.default] => written.call(61_440),
+                              %w[parket WS.base.default.x4] => written.call(71_680),
+                              %w[ruby WS.base.default.x4] => loop_check.call(46_080) })
+    _like, default, more = report.instance_variable_get(:@summary)
+    assert_equal ["WS.base.snappy", "WS.base.default.x4", "WS.base.default"],
+                 [default[:write][:loop], more[:write][:loop], more[:write][:base]]
+    assert_in_delta 20.0, default[:ratios][:parket_rss_over_loop_mb], 1e-9
+    assert_in_delta 25.0, more[:ratios][:parket_rss_over_loop_mb], 1e-9
+    text = printed(report)
+    assert_includes text, "== Writing: the memory of a file that grows (G7) =="
+    assert_match(/^WS\.base\.default +2000000 +60\.0 +20\.0 +over the loop$/, text)
+    assert_match(/^WS\.base\.default\.x4 +8000000 +70\.0 +25\.0 +over the loop +1\.25 +1\.17$/, text)
+    assert_includes text, "WS.base.default.x4: RSS over the loop at 4x the rows 1.25 (<= 1.25; pin 1.25) " \
+                          "[25.0 against 20.0 MB (WS.base.default)]"
+    # Against parquet-ruby told nothing, whose stream is the like run's.
+    assert_includes text, "WS.base.default: RSS over the loop, over parquet-ruby's told nothing 0.0446 (<= 0.50; " \
+                          "pin 0.0637) [20.0 against 448.3 MB]"
   end
 
   # What the input does to a number is said where such a case ran.

@@ -62,9 +62,7 @@ class WriteCasesTest < Minitest::Test
   # Section 5 of the specification, case by case.
   def test_every_case_of_the_plan_is_in_the_matrix
     kinds = CASES.map { |found| found.id.split(".").first }.uniq
-    # WO is no case of the plan: the writers a conversion estimate is set
-    # against.
-    assert_equal %w[WA WB WC WF WH WI WO WP WR WS WT], kinds.sort
+    assert_equal %w[WA WB WC WF WH WI WP WR WS WT], kinds.sort
     ids = CASES.map(&:id)
     assert_equal ids.uniq, ids
 
@@ -89,6 +87,11 @@ class WriteCasesTest < Minitest::Test
     end
     %w[WR.pay500k WC.base WT.numeric20m].each { |name| assert_includes ids, "WB.#{name}.snappy" }
     %w[WR WC WA WS].each { |kind| assert_includes ids, "#{kind}.pay500k.snappy.bd3" }
+    # The conversion-only run of every call the gates name one for.
+    %w[WR.base WC.wide WA.pay100k WH.base.str WS.pay500k WT.numeric20m WF.tiny.cols WF.pay20k].each do |name|
+      assert kase("#{name}.conv").write.conversion, name
+    end
+    assert_empty ids.grep(/aconv|\AWO\./), "the estimate of checkpoint 1 is gone: the hook is measured"
   end
 
   # Every comparison runs twice, and each run again without threads.
@@ -121,144 +124,91 @@ class WriteCasesTest < Minitest::Test
       end
       assert kase(found.write.conv).write.conversion, found.id if found.write.conv
       assert_equal %w[ruby], kase(found.write.enum).scans.keys, found.id if found.write.enum
+      assert kase(found.write.loop).scans.key?("ruby"), found.id if found.write.loop
+      assert kase(found.write.base).scans.key?("parket"), found.id if found.write.base
     end
     # What the gates name a conversion-only run for.
     assert_equal "WR.base.conv", kase("WR.base.snappy.t0").write.conv
+    assert_equal "WR.base.conv", kase("WR.base.s10k.snappy").write.conv
     assert_equal "WR.base.conv", kase("WP.WR.base.default.t4").write.conv
     assert_equal "WR.pay500k.conv", kase("WB.WR.pay500k.snappy").write.conv
     assert_equal "WT.numeric20m.conv", kase("WB.WT.numeric20m.default").write.conv
     assert_equal "WH.wide.str.conv", kase("WH.wide.str.default.t0").write.conv
+    assert_equal "WH.wide.fresh.conv", kase("WH.wide.fresh.snappy").write.conv
     assert_equal "WR.pay500k.conv", kase("WI.pay500k.stringio.snappy").write.conv
     assert_equal "WS.base.enum", kase("WS.base.default.t0").write.enum
     assert_nil kase("WR.base.conv").write.conv
+    assert_nil kase("WR.base.pq8m").write.conv, "parquet-ruby alone converts nothing of parket's"
+    # A decimal is read by another route under bigdecimal 3: such a case
+    # is set against the conversion of its own bundle.
+    assert_equal "WR.pay500k.conv.bd3", kase("WR.pay500k.snappy.bd3").write.conv
+    assert_equal "bigdecimal3", kase("WR.pay500k.conv.bd3").bundle
+    assert_nil kase("WS.pay500k.snappy.bd3").write.conv
+    assert_nil kase("WS.pay500k.snappy.bd3").write.enum
   end
 
-  # The conversion estimate of a case and the writers it is set against.
-  def test_a_case_names_its_conversion_estimate_and_the_writers_it_is_set_against
-    CASES.each do |found|
-      next unless found.write.est
-
-      estimate = kase(found.write.est)
-      assert estimate.write.estimate && estimate.write.conversion, found.id
-      assert_equal %w[parket], estimate.scans.keys, found.id
-      assert_empty estimate.floors, found.id
-      opened = kase(found.write.open)
-      assert_equal ["WO", found.write.shape, true], [opened.write.kind, opened.write.shape, opened.write.estimate], found.id
-    end
-    linked = ->(id) { [kase(id).write.est, kase(id).write.open] }
-    assert_equal %w[WR.base.aconv WO.base], linked.call("WR.base.snappy.t0")
-    assert_equal %w[WR.base.aconv WO.base], linked.call("WR.base.s10k.snappy")
-    assert_equal %w[WC.wide.aconv WO.wide], linked.call("WC.wide.default")
-    assert_equal %w[WA.base.aconv WO.base], linked.call("WA.base.zstd.t0")
-    assert_equal %w[WF.tiny.cols.aconv WO.tiny], linked.call("WF.tiny.cols.default")
-    # A stream is set against the loop that builds its rows, and a case
-    # whose rows are Hashes or buffers has no estimate.
-    assert_equal [nil, nil], linked.call("WS.base.snappy")
-    assert_equal [nil, nil], linked.call("WH.base.sym.snappy")
-    assert_nil kase("WR.base.aconv").write.est
-    assert_equal "slices.each { |part| write(like snappy, threads: 0) { w.append_batch(part); w.abort } }, never handing off",
-                 kase("WC.base.aconv").scans.fetch("parket").call
-    assert_equal "Array columns, a hand-off's worth per writer", kase("WC.base.aconv").scans.fetch("parket").given
+  # A stream is set against the loop that builds its rows: its own, or
+  # the one of the case that runs the same loop.
+  def test_a_stream_names_the_loop_that_builds_its_rows
+    loops = ->(id) { kase(id).write.loop }
+    assert_equal "WS.base.snappy", loops.call("WS.base.snappy")
+    assert_equal "WS.base.snappy", loops.call("WS.base.default")
+    assert_equal "WS.base.snappy", loops.call("WS.base.snappy.t0")
+    assert_equal "WS.pay500k.snappy", loops.call("WS.pay500k.pq8m")
+    assert_equal "WS.base.snappy", loops.call("WS.base.default.slow")
+    assert_equal "WS.base.default.x4", loops.call("WS.base.default.x4")
+    assert_equal "WS.base.default.x4", loops.call("WS.base.default.slow.x4")
+    assert_equal "WS.pay500k.snappy.bd3", loops.call("WS.pay500k.snappy.bd3")
+    assert_nil loops.call("WR.base.snappy")
+    assert_nil loops.call("WS.base.enum")
   end
 
-  # A writer of an estimate is given what the builders of a writer hold at
-  # most: the first hand-off of the shape, as the floor cuts it.
-  def test_the_pieces_of_an_estimate_are_the_hand_offs_of_the_floor
-    %w[base numeric strhigh wide fatrow str1k blob basenull20 tiny].each do |name|
-      plan, err, status = wfloor("--shape", name, "--run", "default", "--plan")
-      assert status.success?, err
-      first = plan.first["groups"].first["handoffs"].first
-      assert_equal first, [DATA::HANDOFF_ROWS[name], DATA.shape(name).rows].min, name
+  # G7: the stream and the buffers on four times the rows, as they are
+  # and behind a slow sink, each naming the case it is compared with.
+  def test_the_memory_of_a_file_that_grows_has_its_cases
+    { "WS.base.default.x4" => [4, nil, "WS.base.default", 8_000_000],
+      "WS.base.default.slow" => [nil, 40, nil, 2_000_000],
+      "WS.base.default.slow.x4" => [4, 40, "WS.base.default.slow", 8_000_000],
+      "WT.numeric.default.x4" => [4, nil, "WT.numeric.default", 8_000_000],
+      "WT.numeric.default.slow" => [nil, 40, nil, 2_000_000],
+      "WT.numeric.default.slow.x4" => [4, 40, "WT.numeric.default.slow", 8_000_000] }.each do |id, expected|
+      found = kase(id)
+      write = found.write
+      assert_equal expected, [write.scale, write.sink_delay, write.base, write.shape_of.rows], id
+      assert_equal "default", write.run, id
+      assert_empty found.floors, id
+      refute found.scans.key?("parquet-ruby"), id
+      assert_equal id.include?("slow"), found.scans.fetch("parket").call.end_with?("_write_tuning(sink_delay: 40)"), id
     end
-    shape = DATA.shape("tiny").dup.tap { |copy| copy.rows = 40_000 }
-    slices = DATA.row_slices(shape)
-    assert_equal [16_384, 16_384, 7_232], slices.map(&:size)
-    assert_equal DATA.rows(shape), slices.flatten(1)
-    columns = DATA.batch_slices(shape)
-    assert_equal [16_384, 16_384, 7_232], columns.map { |batch| batch.first.size }
-    assert_equal DATA.rows(shape), columns.flat_map(&:transpose)
+    assert_equal "write { 8000000.times { |i| w << row(i) } }", kase("WS.base.default.x4").scans.fetch("parket").call
+    assert_equal "8000000.times { |i| row(i) }", kase("WS.base.default.x4").scans.fetch("ruby").call
+    # The shape itself is not touched, and the checksum is of the rows of
+    # the case.
+    assert_equal 2_000_000, DATA.shape("base").rows
+    spec = Bench::WriteSpec.new(kind: "WF", shape: "tiny", run: "default", scale: 4)
+    assert_equal [400, "tiny"], [spec.shape_of.rows, spec.shape_of.name]
+    refute_equal DATA.checksum(DATA.shape("tiny")), DATA.checksum(spec.shape_of)
+    assert_equal "400:", DATA.checksum(spec.shape_of)[0, 4]
   end
 
-  # Checkpoint 1: the cases the inline slice of the writer runs have
-  # landed, and fail if they cannot run; every other parket side is
-  # pending: a skip, and never a failure or a missing line.
-  def test_the_landed_cases_are_those_of_the_inline_slice_and_the_rest_are_pending
-    landed = CASES.select { |found| found.scans.key?("parket") && !found.pending?("parket") }
-    CASES.each do |found|
-      assert_equal Bench.landed?(found.id) && found.scans.key?("parket"), landed.include?(found), found.id
-      refute found.pending?("parquet-ruby") || found.pending?("ruby"), found.id
-    end
-    with_parket = CASES.count { |found| found.scans.key?("parket") }
-    assert_operator with_parket, :>, 250
-    assert_equal 169, landed.size
+  # The writer runs every case of the plan: none is pending, so a case
+  # that cannot run fails. A case that is listed as pending is a skip for
+  # the two errors a build raises for what it has not got, and for parket
+  # alone.
+  def test_no_case_is_pending_and_a_listed_one_would_be
+    assert_empty Bench::PENDING
+    assert_empty CASES.select { |found| Bench::RUBY_IMPLS.any? { |impl| found.pending?(impl) } }.map(&:id)
+    assert_operator CASES.count { |found| found.scans.key?("parket") }, :>, 300
+    assert_empty Bench.skip_errors(kase("WR.pay500k.snappy"), "parket")
+    assert_nil Bench.pending_reason("WT.numeric.snappy")
 
-    shapes = %w[base numeric strhigh strmid strlow drift fatrow str1k blob wide basenull20]
-    shapes.each do |name|
-      %w[WR WC].each do |kind|
-        %w[snappy snappy.t0 default default.t0 aconv].each { |run| refute kase("#{kind}.#{name}.#{run}").pending?("parket") }
-      end
-      refute kase("WR.#{name}.s10k.snappy").pending?("parket")
-      refute kase("WO.#{name}").pending?("parket")
-    end
-    %w[WA.base.zstd.t0 WA.wide.default WF.tiny.cols.default.t0 WS.base.snappy WR.base.none WO.tiny].each do |id|
-      refute kase(id).pending?("parket"), id
-    end
-    # Decimals and timestamps, Hash rows, buffers, IO destinations, the
-    # conversion-only hook and everything about threads.
-    %w[WR.pay500k.snappy WR.payrails.default WA.pay100k.snappy WF.pay20k.snappy WH.base.sym.snappy WT.numeric.snappy
-       WT.temporal.default WI.base.file.snappy WR.base.conv WF.tiny.conv WP.WR.base.snappy.t0 WP.WC.base.default.t8
-       WB.WC.base.snappy WT.numeric.snappy.t8 WS.pay500k.snappy WR.pay500k.aconv WO.pay500k].each do |id|
-      assert kase(id).pending?("parket"), id
-    end
-    # Only the shapes named, and not what merely begins like one.
-    refute Bench.landed?("WR.base.conv")
-    refute Bench.landed?("WR.basenull.snappy")
-    refute Bench.landed?("WR.base.snappy.t8")
-
-    assert_equal [NotImplementedError, Parket::UnsupportedError], Bench.skip_errors(kase("WR.pay500k.snappy"), "parket")
-    assert_empty Bench.skip_errors(kase("WR.pay500k.snappy"), "parquet-ruby")
-    assert_empty Bench.skip_errors(kase("WR.base.snappy"), "parket")
-  end
-
-  # What a build that has not got a feature raises in a class of its own
-  # is a skip for the pending case that is about the feature, with what is
-  # missing in front; any other error, and the same error on a case that
-  # has landed, is a failure.
-  def test_a_pending_case_is_skipped_for_what_the_build_says_it_has_not_got
-    hashes = TypeError.new("row 0: expected an Array of 5 values, got a Hash; this writer takes a row as an Array of " \
-                           "its values in the order of the schema")
-    assert_equal "NotImplementedError: Hash rows (step A5): TypeError: #{hashes.message}",
-                 Bench.not_yet(kase("WH.base.sym.snappy"), "parket", hashes)
-    io = TypeError.new("cannot write to StringIO: expected a String path or an object that responds to to_path")
-    assert_match(/\ANotImplementedError: File and IO destinations \(step A6\): TypeError: cannot write to StringIO/,
-                 Bench.not_yet(kase("WI.base.stringio.snappy"), "parket", io))
-    buffer = TypeError.new('column "id": expected an Array, got Parket::Buffer')
-    assert_match(/\ANotImplementedError: Parket::Buffer columns \(step A3\)/,
-                 Bench.not_yet(kase("WT.numeric.snappy"), "parket", buffer))
-    assert_nil Bench.not_yet(kase("WH.base.sym.snappy"), "parket", TypeError.new("no implicit conversion"))
-    assert_nil Bench.not_yet(kase("WH.base.sym.snappy"), "parket", ArgumentError.new(hashes.message))
-    assert_nil Bench.not_yet(kase("WH.base.sym.snappy"), "parquet-ruby", hashes)
-    assert_nil Bench.not_yet(kase("WR.base.snappy"), "parket", hashes), "a landed case fails"
-    assert_nil Bench.not_yet(kase("R1"), "parket", hashes), "a read case fails"
-  end
-
-  # Without encoder threads a build would run a `threads:` case and a
-  # conversion-only case as something else: they are refused before that.
-  def test_a_build_without_encoder_threads_is_not_asked_for_them
-    skip "the build has encoder threads" if Bench.encoder_threads?
-    assert_equal %i[column_bytes grid_rows handoff_bytes handoff_rows protect], Bench.write_tuning.keys.sort
-    assert_match(/\Athe conversion-only hook `_write_tuning\(encode: false\)` \(step A3\): Parket\._write_tuning takes/,
-                 Bench.missing_feature(kase("WR.base.conv")))
-    %w[WP.WR.base.snappy.t1 WT.numeric.snappy.t8 WB.WR.pay500k.default].each do |id|
-      assert_match(/\Aencoder threads \(step A3\): `threads:` is checked and ignored/, Bench.missing_feature(kase(id)), id)
-    end
-    # At `threads: 0`, and where no count is named, there is nothing to miss.
-    %w[WR.base.snappy WR.base.snappy.t0 WP.WR.base.snappy.t0 WR.base.aconv WO.base].each do |id|
-      assert_nil Bench.missing_feature(kase(id)), id
-    end
-    error = assert_raises(NotImplementedError) { Bench.need_writer!(kase("WP.WR.base.snappy.t4")) }
-    assert_match(/\Aencoder threads/, error.message)
-    assert_nil Bench.need_writer!(kase("WR.base.snappy"))
+    listed = [["WT.*.for.{snappy,default}{,.t0}", "Parket::Buffer.for (step A7)"]]
+    assert_equal "Parket::Buffer.for (step A7)", Bench.pending_reason("WT.numeric.for.snappy.t0", listed)
+    assert_nil Bench.pending_reason("WT.numeric.snappy", listed)
+    assert_nil Bench.pending_reason("WT.numeric.for.conv", listed)
+    pending = kase("WT.numeric.snappy").dup.tap { |copy| copy.pending = %w[parket] }
+    assert_equal [NotImplementedError, Parket::UnsupportedError], Bench.skip_errors(pending, "parket")
+    assert_empty Bench.skip_errors(pending, "parquet-ruby")
   end
 
   # In a process of its own, with `Parket.write` taken away: this one may
@@ -310,10 +260,13 @@ class WriteCasesTest < Minitest::Test
   # What `Parket.write` is told in each run.
   def test_a_like_run_pins_what_parquet_ruby_cannot_change
     options = ->(id) { Bench::ParketWrites.options(kase(id).write, kase(id).threads) }
-    assert_equal({ compression: :snappy, dictionary: true, delta: false, row_group_rows: 2_000_000,
+    # One row group: a limit no file reaches, and not the rows of the
+    # file, which would end the row group at the last row.
+    assert_equal({ compression: :snappy, dictionary: true, delta: false, row_group_rows: 1 << 40,
                    row_group_bytes: 1 << 40 }, options.call("WR.base.snappy"))
-    assert_equal({ compression: :uncompressed, dictionary: true, delta: false, row_group_rows: 500_000,
+    assert_equal({ compression: :uncompressed, dictionary: true, delta: false, row_group_rows: 1 << 40,
                    row_group_bytes: 1 << 40, threads: 0 }, options.call("WR.pay500k.none.t0"))
+    assert_equal 1 << 40, options.call("WF.tiny.snappy")[:row_group_rows]
     assert_equal 15_000, options.call("WC.wide.snappy")[:row_group_rows]
     assert_equal({}, options.call("WR.base.default"))
     assert_equal({ threads: 8 }, options.call("WP.WC.base.default.t8"))
@@ -348,8 +301,8 @@ class WriteCasesTest < Minitest::Test
 
   def test_a_decimal_case_runs_again_under_the_bigdecimal_3_bundle
     bundled = CASES.select(&:bundle)
-    assert_equal %w[WA.pay500k.snappy.bd3 WC.pay500k.snappy.bd3 WR.pay500k.snappy.bd3 WS.pay500k.snappy.bd3],
-                 bundled.map(&:id).sort
+    assert_equal %w[WA.pay500k.conv.bd3 WA.pay500k.snappy.bd3 WC.pay500k.conv.bd3 WC.pay500k.snappy.bd3
+                    WR.pay500k.conv.bd3 WR.pay500k.snappy.bd3 WS.pay500k.snappy.bd3], bundled.map(&:id).sort
     assert_equal %w[bigdecimal3], bundled.map(&:bundle).uniq
     assert_equal({ nil => "Gemfile", "bigdecimal3" => "Gemfile.bigdecimal3" }, Bench::GEMFILES)
     Bench::GEMFILES.each_value do |gemfile|
@@ -438,6 +391,26 @@ class WriteCasesTest < Minitest::Test
     assert_equal %i[id age score name cat], hashes.first.keys
     assert_equal [99, 99, 49.5, "user-99", "epsilon"], hashes.last.values
     assert_equal %w[id age score name cat], DATA.hashes(DATA.shape("tiny"), :str).first.keys
+  end
+
+  # String keys as a Hash literal, `JSON.parse` and `Hash#[]=` with an
+  # unfrozen String leave them: interned, whatever the names of the shape
+  # are (those of the wide shape are built, and are not). The keys of the
+  # third kind are frozen and not interned; both are one object per column.
+  def test_the_string_keys_are_interned_and_the_fresh_ones_are_not
+    interned = ->(key) { key.frozen? && key.equal?(-key) }
+    %w[tiny wide].each do |name|
+      shape = DATA.shape(name).dup.tap { |copy| copy.rows = 3 }
+      keyed, fresh = %i[str fresh].map { |keys| DATA.hashes(shape, keys) }
+      assert keyed.first.keys.all?(&interned), name
+      assert fresh.first.keys.none?(&interned), name
+      assert fresh.first.keys.all?(&:frozen?), name
+      assert_equal keyed, fresh, name
+      [keyed, fresh].each { |rows| assert_same rows.first.keys.first, rows.last.keys.first, name }
+    end
+    assert_equal "Hash rows, String keys that are not interned", kase("WH.wide.fresh.snappy").scans.fetch("parket").given
+    assert_equal "WH.wide.sym.snappy", kase("WH.wide.fresh.default").pq_from
+    assert_nil Bench.find_case("WH.base.fresh.snappy"), "only the widest shape: the most a key can cost"
   end
 
   def test_a_long_value_is_a_slice_of_the_text_block_behind_its_row_number

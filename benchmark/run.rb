@@ -434,7 +434,7 @@ module Bench
         progress("round #{round + 1}/#{@options.rounds}", kase.id, impl, Report.skip_word(result["skipped"]))
       else
         entry[:rounds] << result
-        entry[:rss_kb] << rss
+        entry[:rss_kb] << (result["rss_peak_kb"] || rss)
         progress("round #{round + 1}/#{@options.rounds}", kase.id, impl, "#{Report.ms(result['times_s'].min)} ms")
       end
     end
@@ -524,17 +524,49 @@ module Bench
           end
 
           progress("check", kase.id, impl, check["checksum"] || "nothing to read back")
-          out, err, ok, rss = @launcher.measure(*worker(kase, impl, "--probe"))
-          probe = parse(out) if ok
-          next fail_worker({}, [*key, "--probe"], err) unless probe
-          next fail_worker({}, [*key, "--probe"], unverified(probe)) if probe["skipped"]
+          probe = probed(kase, impl, key)
+          next unless probe
 
-          @checks[key] = check.merge("gvl" => probe["gvl"], "rss_loaded_kb" => probe["rss_loaded_kb"], "rss_kb" => rss)
-          # Of a write beside a busy thread: what that thread lost to it.
-          @checks[key]["spin"] = probe["spin"] if probe["spin"]
+          @checks[key] = check.merge(probe)
         end
         check_write_floors(kase) if kase.writes && impl?("floor")
       end
+    end
+
+    # The probe pass of a case: one write in a process of its own, under
+    # `/usr/bin/time`. Returns what it adds to the check, or nil where it
+    # failed.
+    #
+    # In several processes where a gate holds what it measures
+    # (`WriteSpec#probes`): each is one sample of the peak memory and of
+    # the longest stall. The peak reported is then the median, with what
+    # the process held before the write taken from the same process, and
+    # the ticker's numbers are those of the process with the longest
+    # stall; every sample is kept beside them.
+    def probed(kase, impl, key)
+      count = (kase.writes && kase.write.probes) || 1
+      samples = Array.new(count) do
+        out, err, ok, rss = @launcher.measure(*worker(kase, impl, "--probe"))
+        probe = parse(out) if ok
+        next fail_worker({}, [*key, "--probe"], err) && nil unless probe
+        next fail_worker({}, [*key, "--probe"], unverified(probe)) && nil if probe["skipped"]
+
+        # The worker's own reading of its peak where it has one (Linux),
+        # and that of `/usr/bin/time` otherwise.
+        probe.merge("rss_kb" => probe["rss_peak_kb"] || rss)
+      end
+      return nil unless samples.all?
+
+      middle = samples.sort_by { |sample| sample["rss_kb"] || 0 }[samples.size / 2]
+      worst = samples.select { |sample| sample["gvl"] }.max_by { |sample| sample["gvl"]["max_stall_ms"] }
+      found = { "gvl" => worst && worst["gvl"], "rss_loaded_kb" => middle["rss_loaded_kb"], "rss_kb" => middle["rss_kb"] }
+      # Of a write beside a busy thread: what that thread lost to it.
+      found["spin"] = middle["spin"] if middle["spin"]
+      if count > 1
+        found["rss_kb_seen"] = samples.map { |sample| sample["rss_kb"] }
+        found["stalls_ms_seen"] = samples.filter_map { |sample| sample.dig("gvl", "max_stall_ms") }
+      end
+      found
     end
 
     # The floor's file is held to the closed form as the gems' files are:
@@ -823,6 +855,8 @@ module Bench
         rss_peak_mb: peak && (peak / 1024.0).round(1),
         rss_scan_mb: peak && loaded && ((peak - loaded) / 1024.0).round(1),
         rss_peak_timed_mb: timed_peak && (timed_peak / 1024.0).round(1),
+        rss_peaks_mb: check["rss_kb_seen"]&.map { |kb| kb && (kb / 1024.0).round(1) },
+        stalls_ms: check["stalls_ms_seen"],
         checksum: check["checksum"], check: verdict(kase, impl, check),
         shape: check["shape"], gvl: check["gvl"],
         **(kase.writes ? written(rounds, check) : {})

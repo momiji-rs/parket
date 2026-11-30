@@ -22,9 +22,8 @@ if defined?(Parket)
   module FakeWriter
     CODECS = { snappy: "snappy", zstd: "zstd", uncompressed: "none" }.freeze
     Columns = Struct.new(:columns)
-    # What `_write_tuning` holds: the settings of the writer the plan ends
-    # with, `encode:` among them, which is how the harness tells a build
-    # with encoder threads from one that encodes on the calling thread.
+    # What `_write_tuning` holds: settings of the real writer, `encode:`
+    # among them, which a conversion-only run switches off.
     TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
                encode: true }
 

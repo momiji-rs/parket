@@ -45,8 +45,9 @@
 #          its row groups and encodings. `--keep FILE` writes it there and
 #          leaves it, for the floor to copy its layout from.
 # --probe  as above: one write beside the ticker.
-# --spin   one write beside a Ruby thread that only counts, and what that
-#          thread lost to the write.
+# --spin   a few writes beside a Ruby thread that only counts, and what that
+#          thread lost to each. It is what `--probe` runs for a case beside
+#          a busy thread, where a ticker would measure that thread.
 # --digest FILE  writes nothing: reads FILE back as --check does. This is
 #          how the floor's file is held to the same closed form.
 
@@ -105,15 +106,13 @@ module Bench
       head[:bigdecimal] = BigDecimal::VERSION if @case.writes && defined?(BigDecimal::VERSION)
       # parket's own default: what a case that names no count runs on.
       head[:default_threads] = Parket.default_threads if @impl == "parket"
-      # Where the build encodes what a writer is given: on threads of its
-      # own, or on the calling thread whatever `threads:` says. The report
-      # has to say which beside every ratio to a floor on threads.
-      if @impl == "parket" && @case.writes && Parket.respond_to?(:write)
-        require_relative "write_cases"
-        head[:encoders] = Bench.encoder_threads? ? "threads" : "inline"
-      end
       body = measure
       body = counted(body) if @mode == :time && !body[:skipped]
+      # The most this process ever held, where the operating system keeps
+      # count of it: the orchestrator reads the peak from `/usr/bin/time`,
+      # and a machine that has no such tool (many Linux installations) has
+      # this.
+      body[:rss_peak_kb] = peak_kb if peak_kb
       puts JSON.generate(head.merge(body))
     end
 
@@ -126,21 +125,14 @@ module Bench
       # that the worker of a read case starts on the heap it always did.
       require_relative "write_worker"
       extend WritePasses
-      # Before the input is built: a build that cannot write, or that
-      # lacks what a pending case is about, would build two million rows
-      # to learn it.
-      Bench.need_writer!(@case) if @impl == "parket" && @mode != :digest
+      # Before the input is built: a build that cannot write would build
+      # two million rows to learn it.
+      Bench.need_writer! if @impl == "parket" && @mode != :digest
       __send__(:"write_#{@mode}")
     rescue *Bench.skip_errors(@case, @impl) => e
-      { skipped: "#{e.class}: #{e.message}" }
-    rescue StandardError => e
-      # What a build that has not got the feature of a pending write case
-      # raises in a class of its own (`Bench::NOT_YET`); anything else
-      # has failed.
-      reason = @case.writes && Bench.not_yet(@case, @impl, e)
-      raise unless reason
-
-      { skipped: reason }
+      # Of a pending case only, and with what the matrix says it waits for.
+      reason = @case.writes && Bench.pending_reason(@case.id)
+      { skipped: "#{e.class}: #{"#{reason}: " if reason}#{e.message}" }
     ensure
       remove_scratch if @scratch
     end
@@ -208,6 +200,33 @@ module Bench
         return Integer(kb) if kb
       end
       Integer(`ps -o rss= -p #{Process.pid}`.strip, exception: false)
+    rescue SystemCallError
+      nil
+    end
+
+    # The peak resident memory of this process so far in KiB, from the
+    # kernel's own high-water mark (`VmHWM`, Linux), or nil where there is
+    # none to read: macOS keeps it for `getrusage` only, which
+    # `/usr/bin/time -l` prints.
+    def peak_kb
+      return nil unless File.readable?("/proc/self/status")
+
+      kb = File.read("/proc/self/status")[/^VmHWM:\s+(\d+)\s+kB/, 1]
+      kb && Integer(kb)
+    rescue SystemCallError
+      nil
+    end
+
+    # Starts the kernel's high-water mark over at what the process holds
+    # now, where that can be done (Linux: `clear_refs`). The probe pass of
+    # a write does it once its input is built: building twenty million
+    # rows of buffers peaks 150 MB over what is left of it when the write
+    # begins, and without this the peak of the process is that of its
+    # preparation, not of its write. Where it cannot be done (macOS) the
+    # peak is of the whole process, which there is no lower once the
+    # input stands: freed pages stay resident.
+    def reset_peak
+      File.write("/proc/self/clear_refs", "5") if File.writable?("/proc/self/clear_refs")
     rescue SystemCallError
       nil
     end

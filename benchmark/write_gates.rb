@@ -8,15 +8,21 @@
 #   ruby benchmark/write_gates.rb RESULT.json [MORE.json ...]
 #   ruby benchmark/write_gates.rb --pin benchmark/write_gates.json RESULT.json [MORE.json ...]
 #
-# `--pin` writes the measured ratio and the proposed threshold of every gate
+# `--pin` writes the measured value and the proposed threshold of every gate
 # to a data file: what `guard.rb` is to check write runs against once it
 # learns to (the full board, step B2 of the plan). Nothing here compares a
-# run with that file.
+# run with that file. The pins are kept by platform ("arm64-darwin",
+# "x86_64-linux"): `--pin` replaces those of the platform its runs were
+# measured on and keeps the rest. The file names no machine, no processor
+# and no directory, so that it can be committed: it says which commit and
+# which load its numbers were measured under, and nothing of where.
 #
-# A gate is a ratio of two `best` times, or of two file sizes, within one
-# run. Several result files are read as one board, a later file replacing
-# the cases it has in common with an earlier one, but no ratio is ever
-# taken across two of them.
+# A gate is a ratio of two times, of two file sizes or of two peaks of
+# memory within one run, or a count of one run. Several result files are
+# read as one board, a later file replacing the cases it has in common with
+# an earlier one (where it knows as much of them), but nothing is ever
+# compared across two of them: a case that takes a number from another case
+# takes it from the file it is in itself.
 
 require "json"
 
@@ -31,6 +37,35 @@ module Bench
     # condition of checkpoint 1 on `append_rows` and `append_batch`.
     CONVERSION_NS = 38 * 1.5
     BYTES_OVER_FLOOR = 1.01
+    # G7: what a stream write may add to the loop that builds its rows.
+    RSS_MB = 48.0
+    # G7: four times the rows may raise the memory of the write by this.
+    GROWTH = 1.25
+    # G7: the least memory a write is taken to hold on the smaller of two
+    # files, in MB. The budget of the queue: what a writer may hold at any
+    # moment whatever its rows. Under it a ratio compares the noise of two
+    # processes: the peak of one write of the same file moved between
+    # 42.5 and 47.9 MB in ten processes, of which the write's own part is
+    # some twelve, and a write of buffers to a fast sink holds 0.5 MB on
+    # two million rows and 3 on eight.
+    GROWTH_FLOOR_MB = 8.0
+    # G8: the objects a write may allocate per row beyond one per decimal
+    # cell, and the rows from which on a count per row says anything: a
+    # file allocates some sixty objects before its first row (its options,
+    # its writer, what `close` returns), which is more than a thousandth
+    # of a row on a file of fifty thousand.
+    ALLOCS_PER_ROW = 0.001
+    ALLOCS_ROWS = 100_000
+    # G6: the longest a thread that wants to run every millisecond may be
+    # kept waiting by a write of buffers, in ms.
+    STALL_MS = 10.0
+    # G6, "on wide, never the whole write": the longest stall over the
+    # time of the write. A write that never lets go of the GVL stalls the
+    # ticker for all of it: the ratio is then 1 within the ticker's own
+    # millisecond (0.96 to 1.02 were measured on such writes), and a write
+    # that let go once in the middle is far under it (0.29 and 0.35 on the
+    # like runs of the wide shape). Nine tenths or more is the whole write.
+    WHOLE_WRITE = 0.9
 
     # The speed-ups over parquet-ruby the specification's table asks for,
     # by call and then by shape (`nil`: every other shape).
@@ -42,30 +77,42 @@ module Bench
     }.freeze
     GATE_OF = { "WA" => "G1", "WR" => "G1", "WH" => "G1", "WC" => "G2" }.freeze
 
-    # Proposed at checkpoint 1, and not in the specification's table: the
+    # Proposed at checkpoint 1 and measured again with encoder threads at
+    # checkpoints 2 to 4, and not in the specification's table: the
     # speed-up over parquet-ruby that the shapes of long strings can be
     # held to, by run. Their time is the encoder's and the codec's, which
     # both gems share: in a like run parquet-ruby itself is only 1.4 to
-    # 1.6 times the serial floor on them, so no binding reaches the
-    # table's 6, or its 2 for str1k and blob, there. Checkpoint 1 measured
-    # parket at 1.00 to 1.07 times the serial floor and 1.33 to 1.51 times
-    # as fast as parquet-ruby in the like run, of which 0.7 is under 1:
-    # all the like run can carry is G0, faster than parquet-ruby, and what
-    # holds parket there is its distance from the floor (G0t). In a
-    # default run parket's own codec and row groups are in the ratio as
-    # well: 2.42 to 2.61 on fatrow, 2.09 to 2.33 on str1k and 2.42 to 2.46
-    # on blob, encoding on the calling thread, and the numbers here are
-    # 0.7 of the lowest of each.
+    # 1.8 times the serial floor on them, so no binding reaches the
+    # table's 6, or its 2 for str1k and blob, there. A like run of these
+    # shapes is one row group (the fat rows: two) of one column that
+    # carries the bytes, and a column chunk is encoded by one thread:
+    # threads change nothing in it, and parket is at 0.98 to 1.07 times
+    # the floor. Measured there: 1.55 to 1.79 on fatrow, 1.44 to 1.73 on
+    # str1k and 1.38 to 1.71 on blob, of which 0.7 is under 1 for the
+    # last. So all the like run can carry is G0, faster than parquet-ruby.
+    #
+    # In a default run parket's own codec and row groups are in the ratio
+    # as well: 2.79 to 3.13 on fatrow, 2.52 to 2.83 on str1k and 2.48 to
+    # 3.09 on blob, over two platforms (arm64-darwin and x86_64-linux),
+    # the row and the column call, at the default threads. The numbers
+    # here are 0.7 of the lowest of each. Threads buy little there as the
+    # writer stands: the queue holds 8 MiB and a row group of these shapes
+    # is 64 MiB, so one column chunk is encoded at a time.
     PROPOSED = {
       "like" => { "fatrow" => 1.0, "str1k" => 1.0, "blob" => 1.0 },
-      "default" => { "fatrow" => 1.65, "str1k" => 1.45, "blob" => 1.65 }
+      "default" => { "fatrow" => 1.95, "str1k" => 1.75, "blob" => 1.7 }
     }.freeze
 
     # One verdict: +measured+ against +bound+, which it has to reach
     # (:min) or stay under (:max). +room+ is the tolerance it is judged
-    # with, +binds+ the checkpoint from which the gate binds.
-    Verdict = Struct.new(:gate, :id, :what, :measured, :bound, :direction, :room, :binds, :note, keyword_init: true) do
+    # with. A +reported+ verdict is a number the specification asks to be
+    # shown and holds to nothing (buffers on eight threads). +count+ is
+    # the count a ratio was taken from, where a later run is to be held to
+    # the count itself (the allocations of a call, at 0.1%).
+    Verdict = Struct.new(:gate, :id, :what, :measured, :bound, :direction, :room, :note, :reported, :count,
+                         keyword_init: true) do
       def pass?
+        return true if reported
         return false unless measured
 
         direction == :min ? measured >= bound * (1 - room) : measured <= bound * (1 + room)
@@ -73,32 +120,43 @@ module Bench
 
       # Passed, but only with the tolerance.
       def narrow?
-        pass? && (direction == :min ? measured < bound : measured > bound)
+        !reported && pass? && (direction == :min ? measured < bound : measured > bound)
       end
 
-      # The threshold a later run is held to.
+      # How far the measured value is from the bound: above 1 on the right
+      # side of it.
+      def margin
+        return Float::INFINITY unless measured && measured.positive? && bound.positive?
+
+        direction == :min ? measured / bound : bound / measured
+      end
+
+      # The threshold a later run is held to. Of a count, the table's
+      # bound: the count itself is what is pinned.
       def pinned
-        return nil unless measured
+        return nil if reported || !measured
+        return bound if count
 
         direction == :min ? [bound, measured * PIN].max : [bound, measured / PIN].min
       end
 
       def word
-        if !pass? then "FAIL"
+        if reported then "reported"
+        elsif !pass? then "FAIL"
         elsif narrow? then "pass (within #{(room * 100).round}%)"
         else "pass"
         end
       end
 
       def to_h
-        super.merge(pass: pass?, pinned: pinned&.round(4)).compact
+        super.merge(measured: measured&.round(4), pass: pass?, pinned: pinned&.round(4)).compact
       end
     end
 
     module_function
 
     def ok(kase, impl)
-      kase[:results].find { |result| result[:impl] == impl && result[:status] == "ok" }
+      kase && kase[:results].find { |result| result[:impl] == impl && result[:status] == "ok" }
     end
 
     # The cases of the board that have a parket side that ran and wrote a
@@ -107,15 +165,42 @@ module Bench
       cases.select { |kase| kase[:writes] && !kase.dig(:write, :conversion) && ok(kase, "parket") }
     end
 
-    # Every verdict the board allows, in the order of the table.
-    def judge(cases)
+    # A number of a probe pass. The report holds what the worker printed,
+    # with String keys; a result file read back has Symbols throughout.
+    def field(hash, key)
+      hash && (hash[key] || hash[key.to_s])
+    end
+
+    # A case as every other case of its own result file names it.
+    def peers(cases)
+      cases.to_h { |kase| [[kase[:run_file], kase[:id]], kase] }
+    end
+
+    def peer(by_id, kase, id)
+      id && by_id[[kase[:run_file], id]]
+    end
+
+    # A case as it is: on the rows of its shape, at the threads the case
+    # names, alone and to a sink that does not pause.
+    def plain?(kase)
+      !kase[:contended] && !kase.dig(:write, :scale) && !kase.dig(:write, :sink_delay)
+    end
+
+    # Every verdict the board allows, in the order of the table. +all+ is
+    # every case of every result file read, where +cases+ holds one of
+    # each id.
+    def judge(cases, all = cases)
       found = written(cases)
-      by_id = cases.to_h { |kase| [kase[:id], kase] }
+      by_id = peers(all)
       found.flat_map { |kase| across_the_board(kase) } +
-        found.flat_map { |kase| inline(kase, by_id) } +
+        found.flat_map { |kase| inline(kase) } +
         found.flat_map { |kase| speedup(kase) } +
+        found.flat_map { |kase| buffers(kase) } +
         found.flat_map { |kase| stream(kase) } +
         found.flat_map { |kase| tiny(kase) } +
+        found.flat_map { |kase| beside(kase, by_id) + stalls(kase) } +
+        found.flat_map { |kase| memory(kase, by_id) + growth(kase, by_id) } +
+        found.flat_map { |kase| allocations(kase) } +
         found.flat_map { |kase| output(kase) } +
         found.flat_map { |kase| size(kase, by_id) } +
         cases.flat_map { |kase| conversion(kase) }
@@ -126,63 +211,22 @@ module Bench
       ratio = kase[:ratios][:parquet_ruby_over_parket]
       return [] unless ratio
 
-      [Verdict.new(gate: "G0", id: kase[:id], what: "pq/parket", measured: ratio, bound: 1.0, direction: :min, room: 0,
-                   binds: "CP1")]
-    end
-
-    # What the conversion-only run of a case would take, put together from
-    # the estimate: the conversion itself (+pure+, the writers that were
-    # given up less as many that were given nothing) and one of those
-    # empty writers, since the conversion-only run opens a file and ends
-    # it as every write does. On two million rows that is nothing; on a
-    # file of a hundred rows it is nearly all of the run, and a bound
-    # without it would hold parket to a file that costs nothing to open.
-    #
-    # +opened+ is the time of the WO case of the shape and +writers+ how
-    # many writers it opens.
-    def conversion_only_estimate(pure, opened, writers)
-      pure && opened && writers.to_i.positive? ? pure + (opened / writers) : nil
-    end
-
-    # How many writers the conversion estimate of a shape opens: one per
-    # hand-off's worth of its rows.
-    def estimate_writers(shape, rows)
-      require_relative "write_cases" unless defined?(Bench::WriteData)
-      rows.fdiv(Bench::WriteData::HANDOFF_ROWS[shape]).ceil
-    end
-
-    # parket's time over its estimated conversion-only run plus the serial
-    # floor, from the cases of the board; nil where one of them is not
-    # there.
-    def x_estimate_plus_floor(kase, by_id)
-      write = kase[:write]
-      parket = ok(kase, "parket")
-      opened = by_id[write[:open]] && ok(by_id[write[:open]], "parket")
-      serial = kase[:ratios][:serial_floor_s]
-      only = conversion_only_estimate(kase[:ratios][:conversion_est_s], opened && opened[:best_s],
-                                      estimate_writers(write[:shape], write[:rows]))
-      parket && only && serial ? parket[:best_s] / (only + serial) : nil
+      [Verdict.new(gate: "G0", id: kase[:id], what: "pq/parket", measured: ratio, bound: 1.0, direction: :min, room: 0)]
     end
 
     # G0t: at `threads: 0` parket takes no more than 1.3 times its
-    # conversion-only run plus the serial floor. With the conversion-only
-    # hook that run is measured; without it, it is the estimate.
+    # conversion-only run plus the serial floor.
     #
     # Not of a stream case: its rows are built inside the clock, and G4
     # holds it to the loop that builds them.
-    def inline(kase, by_id)
+    def inline(kase)
       return [] unless kase[:threads]&.zero? && kase[:write][:kind] != "WS"
 
-      ratios = kase[:ratios]
-      measured, what = if ratios[:parket_x_conversion_plus_floor]
-                         [ratios[:parket_x_conversion_plus_floor], "x (conversion + serial floor)"]
-                       else
-                         [x_estimate_plus_floor(kase, by_id), "x (conversion est. + serial floor)"]
-                       end
+      measured = kase[:ratios][:parket_x_conversion_plus_floor]
       return [] unless measured
 
-      [Verdict.new(gate: "G0t", id: kase[:id], what: what, measured: measured, bound: 1.3, direction: :max, room: 0,
-                   binds: "CP1")]
+      [Verdict.new(gate: "G0t", id: kase[:id], what: "x (conversion only + serial floor)", measured: measured,
+                   bound: 1.3, direction: :max, room: 0)]
     end
 
     # G1 and G2: the speed-up over parquet-ruby of the row and the column
@@ -191,24 +235,34 @@ module Bench
       write = kase[:write]
       table = SPEEDUP[write[:kind]]
       ratio = kase[:ratios][:parquet_ruby_over_parket]
-      return [] unless table && ratio && kase[:threads].nil? && !kase[:contended]
+      return [] unless table && ratio && kase[:threads].nil? && plain?(kase)
 
       shape = (write[:data] || write[:shape]).to_s
       bound = table.fetch(shape, table[nil])
       proposed = PROPOSED.dig(write[:run], shape)
       [Verdict.new(gate: GATE_OF.fetch(write[:kind]), id: kase[:id], what: "pq/parket", measured: ratio,
-                   bound: proposed || bound, direction: :min, room: TOLERANCE, binds: "CP3",
+                   bound: proposed || bound, direction: :min, room: TOLERANCE,
                    note: (if proposed
-                            "proposed at CP1 in place of the table's #{bound}: the encoder and the codec are most " \
-                            "of the time of both gems on long strings"
+                            "in place of the table's #{bound}: the encoder and the codec are most of the time of " \
+                            "both gems on long strings"
                           end))]
+    end
+
+    # G3: packed buffers against the floor on as many threads. Bound at
+    # the default threads; on eight the ratio is reported.
+    def buffers(kase)
+      ratio = kase[:ratios][:parket_x_floor]
+      return [] unless kase[:write][:kind] == "WT" && ratio && plain?(kase) && !kase[:threads]&.zero?
+
+      [Verdict.new(gate: "G3", id: kase[:id], what: "x floor#{", threads: #{kase[:threads]}" if kase[:threads]}",
+                   measured: ratio, bound: 1.25, direction: :max, room: TOLERANCE, reported: kase[:threads] ? true : nil)]
     end
 
     # G4: a stream, whose rows are built inside the clock, against
     # parquet-ruby and against the loop that builds the rows plus the
     # serial floor.
     def stream(kase)
-      return [] unless kase[:write][:kind] == "WS" && kase[:threads].nil?
+      return [] unless kase[:write][:kind] == "WS" && kase[:threads].nil? && plain?(kase)
 
       ratios = kase[:ratios]
       [[ratios[:parquet_ruby_over_parket], "pq/parket", 2.0, :min],
@@ -216,23 +270,177 @@ module Bench
         next unless measured
 
         Verdict.new(gate: "G4", id: kase[:id], what: what, measured: measured, bound: bound, direction: direction,
-                    room: TOLERANCE, binds: "CP2")
+                    room: TOLERANCE)
       end
     end
 
-    # G5: a file of 100 rows, per file and against the floor.
+    # G5: a file of 100 rows, per file and against the floor, and a file
+    # of 20,000.
     def tiny(kase)
       write = kase[:write]
-      return [] unless write[:kind] == "WF" && write[:shape] == "tiny" && kase[:threads].nil?
+      return [] unless write[:kind] == "WF" && kase[:threads].nil?
 
       ratios = kase[:ratios]
-      [[ratios[:parquet_ruby_over_parket], "pq/parket per file", 8.0, :min],
-       [ratios[:parket_x_floor], "x floor", 4.0, :max]].filter_map do |measured, what, bound, direction|
+      bounds = if write[:shape] == "tiny"
+                 [[ratios[:parquet_ruby_over_parket], "pq/parket per file of 100 rows", 8.0, :min],
+                  [ratios[:parket_x_floor], "x floor", 4.0, :max]]
+               else
+                 [[ratios[:parquet_ruby_over_parket], "pq/parket per file of #{write[:rows]} rows", 4.0, :min]]
+               end
+      bounds.filter_map do |measured, what, bound, direction|
         next unless measured
 
         Verdict.new(gate: "G5", id: kase[:id], what: what, measured: measured, bound: bound, direction: direction,
-                    room: TOLERANCE, binds: "CP1")
+                    room: TOLERANCE)
       end
+    end
+
+    # G6, beside a Ruby thread that never yields: what that thread loses
+    # to the write against parket's conversion-only time, and parket's
+    # time against parquet-ruby's beside the same thread.
+    #
+    # By medians. Beside such a thread a write takes its own time plus a
+    # time slice for every release of the GVL it makes, and the best of
+    # its reps is the one that made none: a number a user sees one time
+    # in a few.
+    def beside(kase, by_id)
+      return [] unless kase[:contended]
+
+      parket = ok(kase, "parket")
+      other = ok(kase, "parquet-ruby") || ok(peer(by_id, kase, kase[:ratios][:parquet_ruby_from]), "parquet-ruby")
+      spin = parket[:spin]
+      lost = field(spin, :lost_s)
+      conversion = kase[:ratios][:conversion_s]
+      found = []
+      if lost && conversion
+        found << Verdict.new(gate: "G6", id: kase[:id], what: "the other thread's loss over conversion only",
+                             measured: lost / conversion, bound: 1.3, direction: :max, room: TOLERANCE,
+                             note: format("%.1f ms lost, the median of %d writes, against %.1f ms", lost * 1e3,
+                                          (field(spin, :samples) || [1]).size, conversion * 1e3))
+      end
+      if other
+        found << Verdict.new(gate: "G6", id: kase[:id], what: "parket over parquet-ruby beside the same thread, medians",
+                             measured: parket[:median_s] / other[:median_s], bound: 0.5, direction: :max,
+                             room: TOLERANCE,
+                             note: format("%.1f against %.1f ms; by the best of each %.2f", parket[:median_s] * 1e3,
+                                          other[:median_s] * 1e3, parket[:best_s] / other[:best_s]))
+      end
+      found
+    end
+
+    # G6, beside a thread that wants to run every millisecond: its longest
+    # stall during a write of twenty million rows of buffers, and on the
+    # wide shape that the stall is not the whole write.
+    def stalls(kase)
+      probe = ok(kase, "parket")[:gvl]
+      write = kase[:write]
+      return [] unless probe && plain?(kase) && !kase[:threads]&.zero?
+
+      stall = field(probe, :max_stall_ms)
+      elapsed = field(probe, :elapsed_s)
+      ticks = "#{field(probe, :ticks)} ticks in #{(elapsed * 1e3).round(1)} ms"
+      if write[:kind] == "WT" && write[:shape] == "numeric20m"
+        [Verdict.new(gate: "G6", id: kase[:id],
+                     what: "the ticker's longest stall in ms#{", threads: #{kase[:threads]}" if kase[:threads]}",
+                     measured: stall, bound: STALL_MS, direction: :max, room: TOLERANCE, note: ticks,
+                     reported: kase[:threads] ? true : nil)]
+      elsif write[:shape] == "wide" && kase[:threads].nil? && elapsed.positive?
+        [Verdict.new(gate: "G6", id: kase[:id], what: "the ticker's longest stall over the time of the write",
+                     measured: stall / (elapsed * 1e3), bound: WHOLE_WRITE, direction: :max, room: 0,
+                     note: "#{stall} ms, #{ticks}")]
+      else
+        []
+      end
+    end
+
+    # G7: what a stream write adds to the loop that builds its rows,
+    # against what parquet-ruby adds told nothing and told to flush every
+    # 8 MiB, and in MiB.
+    #
+    # All three of a default run, which is parket as it is. A like run
+    # tells parket to write parquet-ruby's one row group, however large:
+    # there the file is the row group and the row group is the memory, by
+    # the option the run passes. Against parquet-ruby told nothing, which
+    # writes that row group too, that is like for like and it is judged;
+    # against parquet-ruby cutting a row group every 8 MiB and against the
+    # 48 MiB of parket's own row groups it is not, and the two numbers are
+    # reported.
+    def memory(kase, by_id)
+      write = kase[:write]
+      mine = kase[:ratios][:parket_rss_over_loop_mb]
+      return [] unless write[:kind] == "WS" && kase[:threads].nil? && plain?(kase) && mine
+
+      told_nothing = peer(by_id, kase, kase[:ratios][:parquet_ruby_from])&.dig(:ratios, :parquet_ruby_rss_over_loop_mb)
+      # Not of a case under another bundle: the tuned run is not repeated
+      # there.
+      tuned = (peer(by_id, kase, "WS.#{write[:shape]}.pq8m")&.dig(:ratios, :parquet_ruby_rss_over_loop_mb) unless write[:bundle])
+      held = [mine, 0.0].max
+      like = write[:run] == "like" ? true : nil
+      one_group = ("one row group of #{write[:rows]} rows, as the like run asks: " if like)
+      found = [[told_nothing, "RSS over the loop, over parquet-ruby's told nothing", 0.5, nil],
+               [tuned, "RSS over the loop, over parquet-ruby's at flush_threshold: 8 MiB", 1.0, like]]
+      found.filter_map do |theirs, what, bound, reported|
+        next unless theirs&.positive?
+
+        Verdict.new(gate: "G7", id: kase[:id], what: what, measured: held / theirs, bound: bound, direction: :max,
+                    room: 0, reported: reported, note: "#{one_group if reported}#{mine} against #{theirs} MB")
+      end + [Verdict.new(gate: "G7", id: kase[:id], what: "RSS over the loop in MB", measured: held, bound: RSS_MB,
+                         direction: :max, room: 0, reported: like, note: one_group&.delete_suffix(": "))]
+    end
+
+    # What the write of a case holds by itself, in MB, and what it is
+    # taken over: the peak of the loop that builds its rows where they
+    # are built inside the clock, and otherwise what the process held
+    # when the write began.
+    def own_memory(kase)
+      parket = ok(kase, "parket")
+      return nil unless parket
+
+      if kase[:write][:kind] == "WS"
+        over = kase[:ratios][:parket_rss_over_loop_mb]
+        over && [over, "over the loop"]
+      else
+        parket[:rss_scan_mb] && [parket[:rss_scan_mb], "over the input"]
+      end
+    end
+
+    # G7: at the row groups of the default run, four times the rows raise
+    # the memory of the write by a quarter at most, behind a slow sink too.
+    #
+    # Of the write's own memory, and not of the peak of the process: that
+    # holds the interpreter and, for buffers, the input, which is four
+    # times as large by itself.
+    def growth(kase, by_id)
+      base = peer(by_id, kase, kase.dig(:write, :base))
+      mine = own_memory(kase)
+      theirs = base && own_memory(base)
+      return [] unless mine && theirs
+
+      slow = kase[:write][:sink_delay]
+      floored = theirs.first < GROWTH_FLOOR_MB
+      [Verdict.new(gate: "G7", id: kase[:id],
+                   what: "RSS #{mine.last} at #{kase[:write][:scale]}x the rows#{', behind a slow sink' if slow}",
+                   measured: [mine.first, 0.0].max / [theirs.first, GROWTH_FLOOR_MB].max, bound: GROWTH, direction: :max,
+                   room: 0, note: "#{mine.first} against #{theirs.first} MB (#{base[:id]})" \
+                                  "#{", taken as #{GROWTH_FLOOR_MB} MB: the queue's budget" if floored}")]
+    end
+
+    # G8: the objects a call allocates per row: none for integers, floats,
+    # strings, Times and Dates, and one per BigDecimal cell at most.
+    #
+    # Of the calls whose rows exist before the clock, and of files large
+    # enough for a count per row; the count of a smaller file is reported.
+    def allocations(kase)
+      write = kase[:write]
+      allocs = ok(kase, "parket")[:allocs]
+      return [] unless %w[WR WC WA WH WT].include?(write[:kind]) && allocs && kase[:threads].nil? && plain?(kase)
+
+      decimals = write[:schema].count { |_name, type| type.start_with?("decimal") }
+      [Verdict.new(gate: "G8", id: kase[:id],
+                   what: "allocations per row#{", #{decimals} decimal #{decimals == 1 ? 'column' : 'columns'}" if decimals.positive?}",
+                   measured: allocs / write[:rows], bound: decimals + ALLOCS_PER_ROW, direction: :max, room: 0,
+                   count: allocs, reported: write[:rows] < ALLOCS_ROWS ? true : nil,
+                   note: "#{allocs.round} per call of #{write[:rows]} rows")]
     end
 
     # G9: the file reads back as the closed form, and is no larger than
@@ -240,13 +448,12 @@ module Bench
     def output(kase)
       parket = ok(kase, "parket")
       read = Verdict.new(gate: "G9", id: kase[:id], what: "digest equals the closed form",
-                         measured: parket[:check] == "ok" ? 1.0 : 0.0, bound: 1.0, direction: :min, room: 0,
-                         binds: "CP1")
+                         measured: parket[:check] == "ok" ? 1.0 : 0.0, bound: 1.0, direction: :min, room: 0)
       bytes = kase[:ratios][:parket_bytes_over_floor]
       return [read] unless bytes
 
       [read, Verdict.new(gate: "G9", id: kase[:id], what: "bytes over the floor's", measured: bytes,
-                         bound: BYTES_OVER_FLOOR, direction: :max, room: 0, binds: "CP1")]
+                         bound: BYTES_OVER_FLOOR, direction: :max, room: 0)]
     end
 
     # G10: the file against parquet-ruby's. In a default run that is the
@@ -262,89 +469,166 @@ module Bench
               else 1.0
               end
       from = kase[:ratios][:parquet_ruby_from]
-      note = "parquet-ruby's file of #{from}" if from && from != kase[:id] && by_id.key?(from)
+      note = "parquet-ruby's file of #{from}" if from && from != kase[:id] && peer(by_id, kase, from)
       [Verdict.new(gate: "G10", id: kase[:id], what: "bytes over parquet-ruby's#{' default file' if default}",
-                   measured: ratio, bound: bound, direction: :max, room: 0, binds: "CP1", note: note)]
+                   measured: ratio, bound: bound, direction: :max, room: 0, note: note)]
     end
 
     # The condition of checkpoint 1 on the conversion layer: what the
     # batched calls spend per row of the base shape before anything is
-    # encoded. From the conversion-only run where the build has the hook,
-    # from the estimate where it has not; once per call and shape, at the
-    # case that names no run of its own (the like run under snappy).
+    # encoded, from the conversion-only run; once per call, at the case
+    # that names no run of its own (the like run under snappy).
     def conversion(kase)
       write = kase[:write]
       return [] unless kase[:writes] && %w[WR WC].include?(write[:kind]) && write[:shape] == "base"
-      return [] unless kase[:id] == "#{write[:kind]}.base.snappy"
+      return [] unless kase[:id] == "#{write[:kind]}.base.snappy" && kase[:ratios][:conversion_s]
 
-      seconds = kase[:ratios][:conversion_s] || kase[:ratios][:conversion_est_s]
-      return [] unless seconds
-
-      how = kase[:ratios][:conversion_s] ? "conversion-only run" : "estimate"
-      [Verdict.new(gate: "CP1", id: kase[:id], what: "conversion ns per row (#{how})",
-                   measured: seconds / write[:rows] * 1e9, bound: CONVERSION_NS, direction: :max, room: 0,
-                   binds: "CP1")]
+      [Verdict.new(gate: "CP1", id: kase[:id], what: "conversion only, ns per row",
+                   measured: kase[:ratios][:conversion_s] / write[:rows] * 1e9, bound: CONVERSION_NS, direction: :max,
+                   room: 0)]
     end
 
     def number(value)
-      value >= 100 ? format("%.0f", value) : format("%.2f", value)
+      return "-" unless value
+
+      if value >= 100 then format("%.0f", value)
+      elsif value >= 0.1 then format("%.2f", value)
+      else format("%.4f", value)
+      end
     end
 
     # The lines of the report: per gate how many cases pass, every case
-    # that fails, and the narrowest margins.
+    # that fails, the narrowest margins, and what is only reported.
     def lines(verdicts, narrowest: 5)
       verdicts.group_by(&:gate).flat_map do |gate, found|
-        failed = found.reject(&:pass?)
-        margin = ->(v) { v.direction == :min ? v.measured / v.bound : v.bound / v.measured }
-        close = (found - failed).select { |v| v.what != "digest equals the closed form" }.min_by(narrowest, &margin)
-        head = "  #{gate} (binds from #{found.first.binds}): #{found.size - failed.size} of #{found.size} pass" \
-               "#{', within the tolerance only: ' + found.count(&:narrow?).to_s if found.any?(&:narrow?)}"
+        shown, gated = found.partition(&:reported)
+        failed = gated.reject(&:pass?)
+        close = (gated - failed).reject { |v| v.what == "digest equals the closed form" }.min_by(narrowest, &:margin)
+        head = "  #{gate}: #{gated.size - failed.size} of #{gated.size} pass" \
+               "#{", within the tolerance only: #{gated.count(&:narrow?)}" if gated.any?(&:narrow?)}" \
+               "#{", #{shown.size} reported and not held to the bound" unless shown.empty?}"
         [head,
-         *failed.map { |v| "    FAIL    #{line(v)}" },
-         *close.map { |v| "    #{v.narrow? ? 'narrow ' : 'closest'} #{line(v)}" }]
+         *failed.map { |v| "    FAIL     #{line(v)}" },
+         *close.map { |v| "    #{v.narrow? ? 'narrow  ' : 'closest '} #{line(v)}" },
+         *shown.select { |v| v.gate != "G8" }.map { |v| "    reported #{line(v)}" },
+         *reported_counts(shown.select { |v| v.gate == "G8" })]
       end
+    end
+
+    # The files too small for a count per row, in one line.
+    def reported_counts(shown)
+      return [] if shown.empty?
+
+      counts = shown.map { |v| v.count.round }.minmax
+      ["    reported #{shown.size} files of fewer than #{ALLOCS_ROWS} rows allocate #{counts.uniq.join(' to ')} " \
+       "objects per call, their decimal cells included"]
     end
 
     def line(verdict)
       bound = "#{verdict.direction == :min ? '>=' : '<='} #{number(verdict.bound)}"
-      "#{verdict.id}: #{verdict.what} #{number(verdict.measured)} (#{bound}; pin #{number(verdict.pinned)})" \
-        "#{" [#{verdict.note}]" if verdict.note}"
+      pin = if verdict.pinned.nil? then ""
+            elsif verdict.count then "; pin #{verdict.count.round} per call"
+            else "; pin #{number(verdict.pinned)}"
+            end
+      "#{verdict.id}: #{verdict.what} #{number(verdict.measured)} (#{bound}#{pin})#{" [#{verdict.note}]" if verdict.note}"
     end
 
-    # The board of several result files: the cases of each, a later file
-    # replacing those it shares with an earlier one.
-    def board(paths)
-      paths.each_with_object({}) do |path, cases|
+    # Every case of several result files, each with the file it is from.
+    def all_cases(paths)
+      paths.flat_map do |path|
         run = JSON.parse(File.read(path), symbolize_names: true)
-        run[:cases].each { |kase| cases[kase[:id]] = kase.merge(run_file: File.basename(path)) }
-      end.values
+        run[:cases].map { |kase| kase.merge(run_file: File.basename(path)) }
+      end
     end
 
-    # The data file of `--pin`.
-    def pins(paths, verdicts)
-      stamps = paths.map do |path|
-        stamp = JSON.parse(File.read(path), symbolize_names: true)[:stamp]
-        { file: File.basename(path), started_at: stamp[:started_at], host: stamp[:host], git: stamp[:git],
-          loadavg_before: stamp[:loadavg_before], loadavg_after: stamp[:loadavg_after], params: stamp[:params] }
+    # The board of several result files: one case of each id, a later file
+    # replacing those it shares with an earlier one.
+    #
+    # Unless the later file can judge less of the case: a run of a few
+    # cases (the cases beside a busy thread, measured again on a quieter
+    # machine) may hold a case without the case it borrows parquet-ruby's
+    # time from, or without its conversion-only run, and would take the
+    # gates that are stated in those off the board. Such a case stays as
+    # the earlier file has it.
+    def board(cases)
+      judged = cases.group_by { |kase| kase[:run_file] }.flat_map do |_file, found|
+        marks = judge(found, cases).group_by(&:id).transform_values { |verdicts| verdicts.map { |v| [v.gate, v.what] } }
+        found.map { |kase| [kase, marks.fetch(kase[:id], [])] }
       end
-      { note: "Measured ratios of the write benchmark and the thresholds proposed from them: #{PIN} of the " \
-              "measured ratio, never below the table of the specification (section 5). Written by " \
-              "benchmark/write_gates.rb --pin; nothing checks a run against this file yet (guard.rb, step B2).",
-        tolerance: TOLERANCE, pin: PIN, proposed: PROPOSED, runs: stamps, gates: verdicts.map(&:to_h) }
+      judged.each_with_object({}) do |(kase, marks), found|
+        before = found[kase[:id]]
+        found[kase[:id]] = [kase, marks] unless before && !(before.last - marks).empty?
+      end.values.map(&:first)
+    end
+
+    # The platform a run was measured on, as the pins are kept by it:
+    # "arm64-darwin", "x86_64-linux". From the Ruby its workers ran on,
+    # with the version of the operating system taken off.
+    def platform(stamp)
+      found = (stamp[:worker_ruby] || stamp[:ruby]).to_s[/\[([^\]]+)\]\z/, 1]
+      found&.sub(/[\d.]+\z/, "")
+    end
+
+    # What a result file says of where its numbers come from, without
+    # anything that names the machine: the file's own name holds the host,
+    # and the stamp its processor and the path of every data file and of
+    # the bundle. What is kept is the platform, the commit, the versions
+    # and the load.
+    def origin(path)
+      stamp = JSON.parse(File.read(path), symbolize_names: true)[:stamp]
+      params = (stamp[:params] || {}).slice(:suite, :rounds, :reps, :warmup, :impls, :own_layout)
+      { platform: platform(stamp), started_at: stamp[:started_at], git: stamp[:git],
+        ruby: (stamp[:worker_ruby] || stamp[:ruby]).to_s[/\Aruby [\d.]+/], parket: stamp[:parket],
+        parket_default_threads: stamp[:parket_default_threads], parquet_ruby: stamp.dig(:parquet_ruby, :version),
+        crates: stamp[:crates]&.slice(:parquet), loadavg_before: stamp[:loadavg_before],
+        loadavg_after: stamp[:loadavg_after], cases: stamp.dig(:params, :only)&.size,
+        params: params }.compact
+    end
+
+    PINS_FORMAT = 2
+
+    # The data file of `--pin`: per platform, the runs and the gates. The
+    # ratios of a run are those of its machine (how many cores it has,
+    # how fast its memory is against its processor, what its allocator
+    # does with freed pages), so a later run is held to the pins of its
+    # own platform.
+    def pins(paths, verdicts, before = nil)
+      origins = paths.map { |path| origin(path) }
+      platforms = origins.map { |found| found[:platform] }.uniq
+      abort "write_gates: the runs are of #{platforms.join(' and ')}; pin one platform at a time" unless platforms.size == 1
+
+      kept = before && before[:format] == PINS_FORMAT ? before[:platforms] || {} : {}
+      { format: PINS_FORMAT,
+        note: "Measured values of the write benchmark's gates and the thresholds proposed from them, by platform: " \
+              "#{PIN} of the measured ratio (for a bound from above: the ratio over #{PIN}), never looser than the " \
+              "table of the specification (section 5). A gate with a `count` is to be held to the count, at 0.1%. " \
+              "Written by benchmark/write_gates.rb --pin, which replaces the platform of the runs it is given and " \
+              "keeps the others; nothing checks a run against this file yet (guard.rb, step B2).",
+        tolerance: TOLERANCE, pin: PIN, proposed: PROPOSED,
+        platforms: kept.merge(platforms.first.to_sym => { runs: origins, gates: verdicts.map(&:to_h) }) }
+    end
+
+    # The pins as the file holds them: laid out to be read and compared,
+    # with every gate on a line of its own. A board is fifteen hundred
+    # gates, and one key to a line would be twenty thousand lines.
+    def pins_text(pins)
+      JSON.pretty_generate(pins).gsub(/\{\s*\n\s*"gate":.*?\n\s*\}/m) { |gate| gate.gsub(/\s*\n\s*/, " ") }
     end
 
     def main(argv)
       pin = argv.index("--pin") && argv.slice!(argv.index("--pin"), 2).last
       abort "usage: write_gates.rb [--pin FILE] RESULT.json [MORE.json ...]" if argv.empty?
 
-      verdicts = judge(board(argv))
+      all = all_cases(argv)
+      verdicts = judge(board(all), all)
       puts "== Writing: the gates, from #{argv.map { |path| File.basename(path) }.join(' and ')} =="
       puts lines(verdicts, narrowest: 8)
       if pin
-        File.write(pin, "#{JSON.pretty_generate(pins(argv, verdicts))}\n")
+        before = File.file?(pin) ? JSON.parse(File.read(pin), symbolize_names: true) : nil
+        File.write(pin, "#{pins_text(pins(argv, verdicts, before))}\n")
         puts "pinned: #{pin}"
       end
-      verdicts.select { |verdict| verdict.binds == "CP1" }.all?(&:pass?)
+      verdicts.all?(&:pass?)
     end
   end
 end

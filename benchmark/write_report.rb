@@ -27,8 +27,8 @@ module Bench
              end
       { kind: write.kind, shape: write.shape, data: write.data, run: write.run, codec: write.codec,
         rg_rows: write.rg_rows, flush: write.flush, conversion: write.conversion ? true : false, conv: write.conv,
-        estimate: write.estimate ? true : nil, est: write.est, open: write.open,
-        enum: write.enum, bundle: kase.bundle, schema: write.shape_of.columns, rows: write.shape_of.rows,
+        enum: write.enum, loop: write.loop, scale: write.scale, sink_delay: write.sink_delay, base: write.base,
+        bundle: kase.bundle, schema: write.shape_of.columns, rows: write.shape_of.rows,
         floor_layout_from: from }.compact
     end
 
@@ -40,7 +40,7 @@ module Bench
         bigdecimal: rounds.first["bigdecimal"], row_group_rows: check["row_group_rows"], schema: check["schema"],
         compression: check["compression"], dictionary_groups: check["dictionary_groups"],
         encodings: check["encodings"], chunks: check["chunks"], created_by: check["created_by"],
-        encoders: rounds.first["encoders"], spin: check["spin"] }.compact
+        spin: check["spin"] }.compact
     end
 
     # +threads+ is the `threads:` of parket the floor stands for: 0 and 1
@@ -102,22 +102,18 @@ module Bench
     #   loop behind the Enumerator it is handed;
     # * `x (conversion + floor)`: parket over its own conversion-only run
     #   plus the serial floor, which is what is left for it to lose;
-    # * `x (conversion est. + floor)`: the same against the estimate of
-    #   the conversion that needs no hook of the build (`conversion_estimate`).
+    # * the memory of the write: what the process added to what it held
+    #   when the write began, and for a stream what its peak is over the
+    #   peak of the process that only ran the loop.
     def write_ratios(kase)
       parket = ok_result(kase, "parket")
       pq = parquet_ruby_of(kase)
       floor = kase[:floors].first
       serial = kase[:ratios][:serial_floor_s]
-      loop_s = ok_result(kase, "ruby")&.dig(:best_s)
+      looped = ok_result(summary_of(kase.dig(:write, :loop)), "ruby")
+      loop_s = looped&.dig(:best_s)
       enum_s = ok_result(summary_of(kase.dig(:write, :enum)), "ruby")&.dig(:best_s)
       conversion = ok_result(summary_of(kase.dig(:write, :conv)), "parket")&.dig(:best_s)
-      estimate = conversion_estimate(kase)
-      # The conversion-only run the estimate stands for: with the one
-      # file such a run opens.
-      opened = ok_result(summary_of(kase.dig(:write, :open)), "parket")&.dig(:best_s)
-      writers = kase[:write][:est] ? WriteGates.estimate_writers(kase[:write][:shape], kase[:write][:rows]) : nil
-      only = WriteGates.conversion_only_estimate(estimate, opened, writers)
       {
         parket_x_serial_floor: over(parket&.dig(:best_s), serial),
         parquet_ruby_x_serial_floor: over(pq&.dig(:best_s), serial),
@@ -127,30 +123,20 @@ module Bench
         parket_x_ruby_plus_floor: (over(parket[:best_s], loop_s + serial) if parket && loop_s && serial),
         parquet_ruby_x_ruby_plus_floor: (over(pq[:best_s], enum_s + serial) if pq && enum_s && serial),
         parket_x_conversion_plus_floor: (over(parket[:best_s], conversion + serial) if parket && conversion && serial),
-        parket_x_estimate_plus_floor: (over(parket[:best_s], only + serial) if parket && only && serial),
-        conversion_s: conversion, conversion_est_s: estimate, conversion_only_est_s: only, ruby_loop_s: loop_s,
-        enumerator_loop_s: enum_s,
-        parket_rss_over_loop_mb: rss_over_loop(kase, parket), parquet_ruby_rss_over_loop_mb: rss_over_loop(kase, pq)
+        conversion_s: conversion, ruby_loop_s: loop_s, enumerator_loop_s: enum_s,
+        parket_rss_over_loop_mb: rss_over_loop(looped, parket),
+        # parquet-ruby's own run of the case only: a borrowed time is of
+        # another case, and its memory would be that case's too.
+        parquet_ruby_rss_over_loop_mb: rss_over_loop(looped, ok_result(kase, "parquet-ruby"))
       }
-    end
-
-    # The estimate of what parket spends converting the values of a case,
-    # without a hook of the build: the time of writers that are given the
-    # same input a hand-off's worth each, never hand off and are given up
-    # (the `.aconv` case of the call and data), less the time of as many
-    # writers that are given nothing (the WO case of the shape). nil where
-    # either did not run, or where the difference is no time at all.
-    def conversion_estimate(kase)
-      filled = ok_result(summary_of(kase.dig(:write, :est)), "parket")&.dig(:best_s)
-      empty = ok_result(summary_of(kase.dig(:write, :open)), "parket")&.dig(:best_s)
-      filled && empty && filled > empty ? filled - empty : nil
     end
 
     # What a stream write adds to the peak of the process that only builds
     # the rows: the memory of the write, with the interpreter, the bundle
-    # and the garbage of the loop taken off.
-    def rss_over_loop(kase, result)
-      loop_peak = ok_result(kase, "ruby")&.dig(:rss_peak_mb)
+    # and the garbage of the loop taken off. +looped+ is the result of
+    # that loop.
+    def rss_over_loop(looped, result)
+      loop_peak = looped&.dig(:rss_peak_mb)
       result && result[:rss_peak_mb] && loop_peak ? (result[:rss_peak_mb] - loop_peak).round(1) : nil
     end
 
@@ -332,7 +318,7 @@ module Bench
       return [] if cases.empty?
 
       [write_times(cases), write_files(cases), write_chunks(cases), write_costs(cases), write_streams(cases),
-       write_conversions(cases), write_estimates(cases), write_threads, write_contention(cases), write_gates(cases),
+       write_growth(cases), write_conversions(cases), write_threads, write_contention(cases), write_gates(cases),
        write_legend(cases)]
     end
 
@@ -362,14 +348,11 @@ module Bench
 
         ratios = kase[:ratios]
         floor = kase[:floors].first
-        # Not like for like: parket encoded on the calling thread, the
-        # floor of this column on threads.
-        unlike = ratios[:parket_x_floor] && inline?(kase) && floor[:workers].to_i.positive? ? "*" : ""
         rows << [kase[:id], kase[:title], time_text(ok_result(kase, "parket")) || skip_word(kase, "parket"),
                  parquet_ruby_text(kase), floor ? Report.ms(floor[:best_s]) : "-",
                  ratios[:serial_floor_s] ? Report.ms(ratios[:serial_floor_s]) : "-",
                  Report.ratio(ratios[:parquet_ruby_over_parket]), shape_word(kase),
-                 "#{Report.ratio(ratios[:parket_x_floor])}#{unlike}", Report.ratio(ratios[:parket_x_serial_floor]),
+                 Report.ratio(ratios[:parket_x_floor]), Report.ratio(ratios[:parket_x_serial_floor]),
                  Report.ratio(ratios[:parquet_ruby_x_floor]), Report.ratio(ratios[:parquet_ruby_x_serial_floor])]
       end
       return [] if rows.size == 1
@@ -382,29 +365,7 @@ module Bench
        "case gives parket",
        "(#{Bench.default_threads} where it names none), `serial floor` on one. A time in brackets is borrowed from " \
        "the case named: parquet-ruby has",
-       "one way to write rows, no thread option, and told nothing it writes what the snappy case tells it to.",
-       *inline_note(cases)]
-    end
-
-    # Whether parket's side of the case ran in a build that encodes on the
-    # calling thread whatever `threads:` says.
-    def inline?(kase)
-      ok_result(kase, "parket")&.dig(:encoders) == "inline"
-    end
-
-    # Said under the times, because it changes what two of their columns
-    # mean: a build without encoder threads runs a case at the default
-    # threads and its `.t0` twin through the same code, and its time
-    # beside a floor on threads is no like-for-like ratio.
-    def inline_note(cases)
-      return [] unless cases.any? { |kase| inline?(kase) }
-
-      ["* THIS BUILD ENCODES ON THE CALLING THREAD: it checks `threads:` and ignores it (it has no encoder threads " \
-       "yet), so a case at the default",
-       "  threads and its `.t0` twin ran the same code, and are two measurements of one thing. `parket x floor` with " \
-       "a * sets that against a floor",
-       "  on #{Bench.default_threads} threads, which is not like for like: `parket x serial` is the ratio to read, " \
-       "and the one the gates of this build are judged by."]
+       "one way to write rows, no thread option, and told nothing it writes what the snappy case tells it to."]
     end
 
     def write_files(cases)
@@ -473,10 +434,10 @@ module Bench
         ratios = kase[:ratios]
         serial = ratios[:serial_floor_s]
         [["parket", ratios[:ruby_loop_s], ratios[:parket_x_ruby_plus_floor], ratios[:parket_rss_over_loop_mb]],
-         ["parquet-ruby", ratios[:enumerator_loop_s], ratios[:parquet_ruby_x_ruby_plus_floor],
+         ["parquet-ruby", ratios[:enumerator_loop_s] || ratios[:ruby_loop_s], ratios[:parquet_ruby_x_ruby_plus_floor],
           ratios[:parquet_ruby_rss_over_loop_mb]]].each do |impl, loop_s, x, rss|
           result = ok_result(kase, impl)
-          next unless result && loop_s
+          next unless result && loop_s && kase[:write][:kind] == "WS"
 
           rows << [kase[:id], impl, Report.ms(result[:best_s]), Report.ms(loop_s), serial ? Report.ms(serial) : "-",
                    Report.ratio(x), result[:rss_peak_mb].to_s, rss.to_s]
@@ -490,7 +451,9 @@ module Bench
        "parquet-ruby that loop behind the",
        "Enumerator it is handed. Nothing that is given rows one at a time is faster than the loop plus the serial " \
        "encode, so `x (ruby + floor)`",
-       "is how far a gem is from the best any binding can do here."]
+       "is how far a gem is from the best any binding can do here. `RSS over the loop` is the peak of the process " \
+       "that wrote less the peak of",
+       "the process that only ran parket's loop (for both gems), each one write: what the write itself holds."]
     end
 
     def write_conversions(cases)
@@ -542,42 +505,6 @@ module Bench
        *(rows.size > 1 ? table(rows, right: [1, 2, 3, 4]) : [])]
     end
 
-    # parket against the conversion estimate plus the serial floor: what a
-    # build without the conversion-only hook can be held to.
-    def write_estimates(cases)
-      rows = [["case", "parket ms", "conversion est. ms", "ns per row", "ns per cell", "one empty writer ms",
-               "serial floor ms", "x (est. + floor)", "left over ms"]]
-      cases.each do |kase|
-        ratios = kase[:ratios]
-        parket = ok_result(kase, "parket")
-        estimate = ratios[:conversion_est_s]
-        only = ratios[:conversion_only_est_s]
-        serial = ratios[:serial_floor_s]
-        next unless parket && estimate && only && serial
-
-        per_row = estimate / kase[:write][:rows] * 1e9
-        rows << [kase[:id], Report.ms(parket[:best_s]), Report.ms(estimate), format("%.1f", per_row),
-                 format("%.1f", per_row / kase[:write][:schema].size), Report.ms(only - estimate), Report.ms(serial),
-                 Report.ratio(ratios[:parket_x_estimate_plus_floor]),
-                 Report.ms(parket[:best_s] - only - serial)]
-      end
-      return [] if rows.size == 1
-
-      ["== Writing: parket against an estimate of its conversion plus the serial floor ==",
-       *table(rows, right: [1, 2, 3, 4, 5, 6, 7, 8]),
-       "The estimate needs no hook of the build: the input of the case is appended a hand-off's worth at a time, " \
-       "each to a writer of its own",
-       "that never hands off (`_write_tuning`) and is given up at the end of its block, so nothing is encoded " \
-       "(the `.aconv` case); less the time",
-       "of as many writers that are opened and given up with no row (the WO case of the shape). It is a little " \
-       "high: the builders of a new",
-       "writer grow as they fill, where those of a writer that has handed off start at their last size. `x (est. + " \
-       "floor)` sets",
-       "parket against the conversion-only run the gates name, which opens a file and ends it as every write " \
-       "does: the estimate plus one",
-       "of the empty writers, plus the serial floor. `left over` is parket's time less those three."]
-    end
-
     # The gates of the specification that this run can be judged by.
     def write_gates(cases)
       verdicts = WriteGates.judge(cases)
@@ -614,24 +541,61 @@ module Bench
 
     # What the write costs a Ruby thread that only counts.
     def write_contention(cases)
-      rows = [["case", "impl", "write ms beside it (median)", "alone ms (median)", "the other thread lost s",
-               "of the write"]]
+      rows = [["case", "impl", "write ms beside it (median)", "best", "alone ms (median)", "the other thread lost ms",
+               "(of the writes)", "of the write", "conversion only ms", "lost x conversion"]]
       cases.select { |kase| kase[:contended] }.each do |kase|
         alone = summary_of(kase[:id].sub(/\AWB\./, ""))
+        conversion = kase[:ratios][:conversion_s]
         kase[:results].select { |r| r[:status] == "ok" }.each do |r|
           spin = r[:spin]
           apart = ok_result(alone, r[:impl])
-          rows << [kase[:id], r[:impl], Report.ms(r[:median_s]), apart ? Report.ms(apart[:median_s]) : "",
-                   spin ? format("%.3f", spin["lost_s"]) : "",
-                   spin ? "#{(100 * spin['lost_s'] / spin['elapsed_s']).round}%" : ""]
+          lost = (spin["samples"] || [spin]).map { |sample| sample["lost_s"] }.minmax if spin
+          mine = conversion if r[:impl] == "parket"
+          rows << [kase[:id], r[:impl], Report.ms(r[:median_s]), Report.ms(r[:best_s]),
+                   apart ? Report.ms(apart[:median_s]) : "", spin ? Report.ms(spin["lost_s"]) : "",
+                   lost ? "#{Report.ms(lost[0])} to #{Report.ms(lost[1])}" : "",
+                   spin ? "#{(100 * spin['lost_s'] / spin['elapsed_s']).round}%" : "",
+                   mine ? Report.ms(mine) : "", (Report.ratio(spin["lost_s"] / mine) if spin && mine).to_s]
         end
       end
       return [] if rows.size == 1
 
       ["== Writing beside a busy thread (WB) ==",
-       *table(rows, right: [2, 3, 4, 5]),
+       *table(rows, right: [2, 3, 4, 5, 7, 8, 9]),
        "The other thread only counts. What it lost is the write's time less the time its count would have taken " \
-       "alone, measured in one write."]
+       "alone: the median of",
+       "#{Bench::SPIN_WRITES} writes, each measured alone, with the least and the most of them. A write that " \
+       "converts with the GVL held and encodes",
+       "elsewhere costs the other thread its conversion, which is the run with the encoders switched off, alone."]
+    end
+
+    # The memory of a write on its rows and on four times as many, at the
+    # row groups of the default run, as it is and behind a slow sink.
+    def write_growth(cases)
+      rows = [["case", "rows", "peak RSS MB", "the write's own MB", "of", "x the case on a quarter of the rows",
+               "whole process"]]
+      cases.each do |kase|
+        base = summary_of(kase.dig(:write, :base))
+        mine = WriteGates.own_memory(kase)
+        next unless base && mine
+
+        theirs = WriteGates.own_memory(base)
+        peaks = [kase, base].map { |found| ok_result(found, "parket")&.dig(:rss_peak_mb) }
+        [[base, theirs, nil, nil], [kase, mine, over(mine&.first, theirs&.first), over(*peaks)]].each do |found, own, x, whole|
+          rows << [found[:id], found[:write][:rows].to_s, ok_result(found, "parket")[:rss_peak_mb].to_s,
+                   own ? own.first.to_s : "", own ? own.last : "", Report.ratio(x), Report.ratio(whole)]
+        end
+      end
+      return [] if rows.size == 1
+
+      ["== Writing: the memory of a file that grows (G7) ==",
+       *table(rows, right: [1, 2, 3, 5, 6]),
+       "Each number is of a process that wrote one file. The write's own memory is the peak of the process less what " \
+       "it held when the write began",
+       "(buffers, which exist before the clock) or less the peak of the process that only ran the loop (a stream, " \
+       "whose rows are built inside it).",
+       "A `.slow` case writes behind a sink that pauses #{Bench::SLOW_SINK_MS} ms before every row group: the " \
+       "encoders are ahead of the file throughout."]
     end
 
     # The cases in which parquet-ruby cannot be handed what parket is
@@ -676,7 +640,7 @@ module Bench
                  "closed form leaves garbage, so they lie scattered in the heap. Both gems are"
         lines << "    handed the same rows, but reading them costs more than reading rows allocated in order (an " \
                  "int64 cell 18 ns against 3 ns), which"
-        lines << "    the floor's arrays do not pay: `x floor` and the conversion estimate of these shapes are not " \
+        lines << "    the floor's arrays do not pay: `x floor` and the conversion-only time of these shapes are not " \
                  "to be read against those of base."
       end
       lines

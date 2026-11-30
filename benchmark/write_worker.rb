@@ -115,22 +115,30 @@ module Bench
     end
 
     # The resident size before the write is what the input takes: the
-    # write's own memory is the peak over that.
+    # write's own memory is the peak over that, counted from here where
+    # the kernel lets the count be started over (`Worker#reset_peak`).
     def write_probe
       return write_spin if @case.contended
 
       input
       before_kb = resident_kb
+      reset_peak
       written = nil
       gvl = Bench.gvl_probe { written = write_once }
       { rss_loaded_kb: before_kb, gvl: gvl, bytes: written[:bytes] }
     end
 
+    # What the write costs a Ruby thread that only counts, write by write
+    # (`Bench::SPIN_WRITES` of them), and the median of each number.
     def write_spin
       input
       before_kb = resident_kb
+      reset_peak
       written = nil
-      spin = Bench.spin_probe { written = write_once }
+      samples = Array.new(Bench::SPIN_WRITES) { Bench.spin_probe { written = write_once } }
+      middle = ->(key) { samples.map { |sample| sample[key] }.sort[samples.size / 2] }
+      spin = { elapsed_s: middle.call(:elapsed_s), lost_s: middle.call(:lost_s), spins: middle.call(:spins),
+               spins_per_s_alone: middle.call(:spins_per_s_alone), samples: samples }
       { rss_loaded_kb: before_kb, spin: spin, bytes: written[:bytes] }
     end
   end
