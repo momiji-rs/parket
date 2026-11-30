@@ -12,10 +12,13 @@ use std::{
     thread,
 };
 
-use magnus::{value::Lazy, Error, ExceptionClass, Module, RModule, Ruby};
+use magnus::{rb_sys::AsRawValue, value::Lazy, Error, ExceptionClass, Module, RModule, Ruby};
 use parquet::errors::ParquetError;
 
-use crate::{ffi, source::SourcePath};
+use crate::{
+    ffi::{self, VALUE},
+    source::SourcePath,
+};
 
 pub(crate) static ERROR: Lazy<ExceptionClass> = Lazy::new(|ruby| lookup(ruby, "Error"));
 pub(crate) static FORMAT_ERROR: Lazy<ExceptionClass> =
@@ -26,6 +29,15 @@ pub(crate) static COLUMN_NOT_FOUND_ERROR: Lazy<ExceptionClass> =
     Lazy::new(|ruby| lookup(ruby, "ColumnNotFoundError"));
 pub(crate) static CLOSED_ERROR: Lazy<ExceptionClass> =
     Lazy::new(|ruby| lookup(ruby, "ClosedError"));
+
+/// `Parket::RowError`, the module a value error of the writer is extended
+/// with. `lib/parket/writer.rb` gives it its two readers.
+static ROW_ERROR: Lazy<RModule> = Lazy::new(|ruby| {
+    ruby.class_object()
+        .const_get::<_, RModule>("Parket")
+        .and_then(|module| module.const_get("RowError"))
+        .expect("error::init defines and forces the module before any other code can ask for it")
+});
 
 const SUBCLASSES: [(&str, &Lazy<ExceptionClass>); 4] = [
     ("FormatError", &FORMAT_ERROR),
@@ -53,6 +65,8 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     for (_, class) in SUBCLASSES {
         Lazy::force(class, ruby);
     }
+    module.define_module("RowError")?;
+    Lazy::force(&ROW_ERROR, ruby);
     install_panic_hook();
     Ok(())
 }
@@ -60,6 +74,28 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
 /// The message of every `ClosedError`; `lib/parket/reader.rb` raises the
 /// same text for the accessors it memoizes.
 pub(crate) const CLOSED_MESSAGE: &str = "reader is closed";
+
+/// The messages of the `ClosedError` of a writer, and of the `Error` for
+/// one that is in the middle of another call. A writer that failed says
+/// what it failed with instead.
+pub(crate) const WRITER_CLOSED: &str = "writer is closed";
+pub(crate) const WRITER_ABORTED: &str = "writer was aborted";
+pub(crate) const WRITER_IN_USE: &str = "writer is in use";
+
+/// The exception for a value the writer refused: one of `class`, which is
+/// a class of Ruby's own, that is also a `Parket::RowError` and says which
+/// row of the file the value was for, and which column. `column` is the
+/// name of the column as a String, or `nil` for a fault of the whole row.
+pub(crate) fn row_error(
+    ruby: &Ruby,
+    class: ExceptionClass,
+    message: &str,
+    row: u64,
+    column: VALUE,
+) -> Error {
+    let module = ruby.get_inner(&ROW_ERROR);
+    ffi::row_exception(ruby, class.as_raw(), module.as_raw(), message, row, column)
+}
 
 /// A failure described without any Ruby object, so that a decode worker
 /// (which never holds the GVL) can produce one and hand it to the consumer.

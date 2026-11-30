@@ -12,8 +12,689 @@ mod rows;
 mod schema;
 mod sink;
 
-use magnus::{Error, RModule, Ruby};
+use std::{
+    cell::{Cell, RefCell, RefMut},
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+};
 
-pub(crate) fn init(_ruby: &Ruby, _module: &RModule) -> Result<(), Error> {
+use magnus::{
+    error::ErrorType, function, gc::Marker, method, prelude::*, rb_sys::AsRawValue,
+    typed_data::Obj, DataTypeFunctions, Error, RArray, RModule, RString, Ruby, Symbol, TypedData,
+    Value,
+};
+use parquet::{arrow::parquet_to_arrow_schema, file::metadata::ParquetMetaData};
+
+use crate::{
+    error::{
+        check_stack, guard, to_rb, ScanError, CLOSED_ERROR, ERROR, STACK_HEADROOM,
+        UNSUPPORTED_ERROR, WRITER_ABORTED, WRITER_CLOSED, WRITER_IN_USE,
+    },
+    ffi::{self, VALUE},
+    meta,
+    source::SourcePath,
+};
+
+use self::{
+    cell::{Bad, Reader},
+    column::ColumnBuilder,
+    engine::{Engine, Limits},
+    props::{Level, Options},
+    schema::ColumnSpec,
+    sink::{Sink, Stage},
+};
+
+pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
+    engine::init(ruby, module)?;
+    let class = module.define_class("Writer", ruby.class_object())?;
+    // Writers come from `Parket.write` only. Without this, `Writer.new`
+    // and `dup` would produce an object with no Rust state behind it.
+    class.undef_default_alloc_func();
+
+    class.define_singleton_method("_open_path", function!(Writer::open_path, 9))?;
+
+    class.define_method("<<", method!(Writer::push, 1))?;
+    class.define_method("append_rows", method!(Writer::append_rows, 1))?;
+    class.define_method("append_batch", method!(Writer::append_batch, 1))?;
+    class.define_method("abort", method!(Writer::abort, 0))?;
+    class.define_method("num_rows", method!(Writer::num_rows, 0))?;
+    class.define_method("closed?", method!(Writer::is_closed, 0))?;
+    // Private from the start: `lib/parket/writer.rb` wraps them.
+    class.define_private_method("_close", method!(Writer::close, 1))?;
+    class.define_private_method("_state", method!(Writer::state, 0))?;
+    class.define_private_method("_row_groups", method!(Writer::row_groups, 0))?;
     Ok(())
+}
+
+/// One column of the file being written: what it is, how its values are
+/// read, and those that were read and not handed off yet.
+struct Column {
+    spec: ColumnSpec,
+    reader: Reader,
+    builder: ColumnBuilder,
+}
+
+/// What `close` reports of the file, and what the footer says of it.
+struct Summary {
+    rows: u64,
+    row_groups: usize,
+    bytes: u64,
+    metadata: ParquetMetaData,
+}
+
+/// Where a writer stands.
+enum End {
+    Open,
+    Closed(Summary),
+    /// With the class and the message of what it failed with.
+    Failed(String),
+    Aborted,
+}
+
+/// `End` without what it carries, for the accessors that answer without
+/// asking for the state itself: `closed?`, and `inspect` through `_state`.
+const OPEN: u8 = 0;
+const CLOSED: u8 = 1;
+const FAILED: u8 = 2;
+const ABORTED: u8 = 3;
+
+/// Why a hand-off or a close did not go through.
+enum Fault {
+    /// The sink or the encoder failed. The file is lost, and the writer
+    /// with it.
+    Failed(ScanError),
+    /// This process is not the one that opened the writer, whose number
+    /// this is. The file is that process's, and is left alone.
+    Forked(u32),
+}
+
+impl From<ScanError> for Fault {
+    fn from(error: ScanError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+const NO_ENGINE: &str = "an open writer has no file to write to";
+
+/// Everything of a writer that an append, a close or an abort changes.
+struct Core {
+    columns: Vec<Column>,
+    limits: Limits,
+    /// What a row adds to the raw size of a hand-off whatever its values:
+    /// the bytes, and the bits (booleans and validity).
+    row_bytes: usize,
+    row_bits: usize,
+    /// The rows the builders hold: those since the last hand-off.
+    pending: usize,
+    /// The rows every builder has room for beyond those it holds.
+    spare: usize,
+    /// The rows of the open row group, those of the builders included.
+    group_rows: usize,
+    /// The raw bytes handed off to the open row group.
+    group_bytes: usize,
+    /// The rows of the file so far.
+    rows: u64,
+    /// `None` once the writer is closed, failed or aborted.
+    engine: Option<Engine>,
+    /// The file under its temporary name; `None` once it was renamed or
+    /// removed.
+    stage: Option<Stage>,
+    /// The destination, for the message of a system error.
+    path: SourcePath,
+    end: End,
+}
+
+impl Core {
+    /// The raw bytes of the rows the builders hold: the size of their
+    /// values before any encoding. Fixed-width values count their width,
+    /// a string its bytes and four for its offset, a boolean a bit, and a
+    /// column that may hold nulls a bit per row.
+    fn pending_bytes(&self) -> usize {
+        let data: usize = self
+            .columns
+            .iter()
+            .map(|column| column.builder.data_bytes())
+            .sum();
+        self.row_bytes
+            .saturating_mul(self.pending)
+            .saturating_add(self.row_bits.saturating_mul(self.pending).div_ceil(8))
+            .saturating_add(data)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|column| column.builder.heap_bytes())
+            .sum()
+    }
+
+    /// Hands the rows of the builders off to be encoded, and ends the row
+    /// group if it now has the rows or the raw bytes of one. Row groups
+    /// are cut here and nowhere else, by what was appended alone.
+    fn hand_off(&mut self) -> Result<(), Fault> {
+        let bytes = self.pending_bytes();
+        let rows = self.pending;
+        let Some(engine) = self.engine.as_mut() else {
+            return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
+        };
+        if let Some(pid) = engine.stranger() {
+            return Err(Fault::Forked(pid));
+        }
+        let parts = self
+            .columns
+            .iter_mut()
+            .map(|column| column.builder.take(rows))
+            .collect();
+        self.pending = 0;
+        self.spare = 0;
+        engine.hand_off(parts)?;
+        self.group_bytes = self.group_bytes.saturating_add(bytes);
+        if self.group_rows >= self.limits.row_group_rows
+            || self.group_bytes >= self.limits.row_group_bytes
+        {
+            engine.end_group()?;
+            self.group_rows = 0;
+            self.group_bytes = 0;
+        }
+        Ok(())
+    }
+
+    /// Completes the file: the rows that are left, the footer with `pairs`
+    /// as its key-value metadata, and the rename to the destination.
+    fn finish(&mut self, pairs: Vec<(String, String)>) -> Result<(), Fault> {
+        match self.engine.as_ref().map(Engine::stranger) {
+            Some(None) => {}
+            Some(Some(pid)) => return Err(Fault::Forked(pid)),
+            None => return Err(ScanError::Format(NO_ENGINE.to_owned()).into()),
+        }
+        if self.pending > 0 {
+            self.hand_off()?;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
+        };
+        engine.end_group()?;
+        let (metadata, bytes) = engine.finish(pairs)?;
+        if let Some(stage) = self.stage.as_mut() {
+            stage.publish(engine.file()).map_err(ScanError::from)?;
+        }
+        let summary = Summary {
+            rows: self.rows,
+            row_groups: metadata.num_row_groups(),
+            bytes,
+            metadata,
+        };
+        self.discard(End::Closed(summary));
+        Ok(())
+    }
+
+    /// Gives up everything the writer holds for writing, and leaves it at
+    /// `end`: the encoder and the file, the staged file if it was not
+    /// renamed, and the rows that were not handed off.
+    fn discard(&mut self, end: End) {
+        if let Some(engine) = self.engine.take() {
+            // Under `guard`: after a failure the encoder may be in any
+            // state, and it is arrow-rs that takes it apart.
+            let _ = guard(move || {
+                drop(engine);
+                Ok(())
+            });
+        }
+        if let Some(mut stage) = self.stage.take() {
+            stage.discard();
+        }
+        for column in &mut self.columns {
+            drop(column.builder.take(0));
+        }
+        self.pending = 0;
+        self.spare = 0;
+        self.end = end;
+    }
+}
+
+/// The name of a column as the two Ruby objects it goes by: a frozen
+/// String, the very object the schema has for it, and a Symbol. They are
+/// what a Hash of columns is asked for, and the String is what an error
+/// names its column by.
+struct Key {
+    string: Cell<VALUE>,
+    symbol: Cell<VALUE>,
+}
+
+/// A file being written. The Ruby object holds the schema, the path and
+/// the metadata Hash as instance variables; this is the rest.
+///
+/// Not `wb_protected` and without a `compact` hook: the keys are marked
+/// on every GC and never move.
+#[derive(TypedData)]
+#[magnus(class = "Parket::Writer", mark, size, free_immediately)]
+pub(crate) struct Writer {
+    /// The names of the columns as Ruby objects.
+    ///
+    /// These are the only VALUEs the writer keeps in Rust heap memory.
+    /// The mark hook reports them to the GC, which keeps them alive and
+    /// in place. They are outside `core`, so the hook never has to ask
+    /// for a borrow, and in cells, so they can be set once the writer is
+    /// wrapped: each is made after that, and put here before the next
+    /// Ruby call.
+    keys: Box<[Key]>,
+    /// The rows accepted so far, for `num_rows`, and where the writer
+    /// stands, for `closed?`: both answer from any thread at any time,
+    /// also while another call has `core`.
+    rows: AtomicU64,
+    state: AtomicU8,
+    /// Counts the calls that have ended; see `Call`.
+    epoch: Cell<u64>,
+    core: RefCell<Core>,
+}
+
+impl DataTypeFunctions for Writer {
+    fn mark(&self, marker: &Marker) {
+        for key in &self.keys {
+            ffi::mark(marker, key.string.get());
+            ffi::mark(marker, key.symbol.get());
+        }
+    }
+
+    fn size(&self) -> usize {
+        // `try_borrow`: this hook must neither block nor panic. A writer
+        // that is in a call just reports its fixed part.
+        size_of::<Self>()
+            + self.keys.len() * size_of::<Key>()
+            + self.core.try_borrow().map_or(0, |core| core.heap_bytes())
+    }
+}
+
+/// One call that changes a writer, from `Writer::enter` until it returns:
+/// the only holder of `core` for that long. A second call meanwhile, from
+/// Ruby code that runs inside this one or from another thread that runs
+/// while this one lets Ruby look at its interrupts, finds the writer in
+/// use and raises.
+///
+/// Ruby code that runs inside the call may also capture a continuation,
+/// and calling that later brings the frames of this call back after they
+/// have returned. Such a frame must not go on: the writer has moved on
+/// without it. It must not give the borrow back either, which it did when
+/// it first returned. So each call remembers how many calls had ended
+/// when it began, and one that finds another number is stale.
+struct Call<'a> {
+    writer: &'a Writer,
+    epoch: u64,
+    core: ManuallyDrop<RefMut<'a, Core>>,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if self.writer.epoch.get() == self.epoch {
+            self.writer.epoch.set(self.epoch.wrapping_add(1));
+            // SAFETY: dropped here and nowhere else, once.
+            unsafe { ManuallyDrop::drop(&mut self.core) };
+        }
+    }
+}
+
+/// What a call fails with that a continuation re-entered.
+const REENTERED: &str = "writer re-entered through a continuation after its call had returned";
+
+impl Call<'_> {
+    fn core(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    /// The names of the columns as Ruby objects; see `Writer::keys`.
+    fn keys(&self) -> &[Key] {
+        &self.writer.keys
+    }
+
+    /// The name of column `index`.
+    fn name(&self, index: usize) -> &str {
+        self.core
+            .columns
+            .get(index)
+            .map_or("", |column| column.spec.name.as_str())
+    }
+
+    /// Fails unless the writer is open: what an append asks first. A
+    /// writer that was closed and one that was given up are the same to
+    /// an append, closed; one that failed says what it failed with.
+    fn open(&self, ruby: &Ruby) -> Result<(), Error> {
+        let message = match &self.core.end {
+            End::Open => return Ok(()),
+            End::Closed(_) | End::Aborted => WRITER_CLOSED.to_owned(),
+            End::Failed(text) => format!("writer failed: {text}"),
+        };
+        Err(Error::new(ruby.get_inner(&CLOSED_ERROR), message))
+    }
+
+    /// Makes the rows accepted so far what `num_rows` answers.
+    fn publish(&self) {
+        self.writer.rows.store(self.core.rows, Ordering::Release);
+    }
+
+    /// The exception for a value that was refused in the chunk whose
+    /// first row is row `first` of the file.
+    fn refused(&self, ruby: &Ruby, bad: &Bad, first: u64) -> Error {
+        let columns = &self.core.columns;
+        let column = columns
+            .get(bad.column)
+            .map(|column| (&column.spec, column.reader));
+        let name = column
+            .and_then(|_| self.writer.keys.get(bad.column))
+            .map_or(ffi::NIL, |key| key.string.get());
+        bad.error(ruby, first, columns.len(), column, name)
+    }
+
+    /// Hands the converted rows off, and then lets Ruby act on what it
+    /// has for this thread: a signal, a `Timeout`, a `Thread#kill`, or
+    /// another thread's turn. This is the one place in an append where
+    /// Ruby code may run, and it is outside every conversion: the rows
+    /// handed off are in the file whatever happens next.
+    fn hand_off(&mut self, ruby: &Ruby) -> Result<(), Error> {
+        if let Err(fault) = self.core.hand_off() {
+            return Err(self.fail(ruby, fault));
+        }
+        ruby.thread_check_ints()?;
+        if self.writer.epoch.get() != self.epoch {
+            return Err(Error::new(ruby.exception_runtime_error(), REENTERED));
+        }
+        Ok(())
+    }
+
+    /// The exception for `fault`. A failure of the sink or the encoder is
+    /// raised once, as what it is, and leaves the writer failed: the
+    /// staged file is removed, and every later call says what happened.
+    fn fail(&mut self, ruby: &Ruby, fault: Fault) -> Error {
+        let failure = match fault {
+            Fault::Forked(pid) => {
+                return Error::new(
+                    ruby.get_inner(&ERROR),
+                    format!(
+                        "this writer was opened in process {pid}, and a process forked from it \
+                         cannot write its file; open a writer in this process"
+                    ),
+                );
+            }
+            Fault::Failed(failure) => failure,
+        };
+        let what = match &failure {
+            ScanError::Os { errno, .. } => std::io::Error::from_raw_os_error(*errno).to_string(),
+            ScanError::Format(message) | ScanError::Unsupported(message) => message.clone(),
+            ScanError::Io(message) => message.clone(),
+            ScanError::Closed | ScanError::Forked { .. } => String::new(),
+        };
+        let error = to_rb(ruby, failure.with_path(&self.core.path));
+        // SAFETY: the names are copied before any other call into Ruby.
+        let class = match error.error_type() {
+            ErrorType::Error(class, _) => unsafe { class.name() }.into_owned(),
+            ErrorType::Exception(exception) => unsafe { exception.classname() }.into_owned(),
+            ErrorType::Jump(_) => String::new(),
+        };
+        self.core.discard(End::Failed(format!("{class}: {what}")));
+        self.writer.state.store(FAILED, Ordering::Release);
+        error
+    }
+}
+
+impl Writer {
+    /// `Parket::Writer._open_path`: starts a file at `path`. Everything
+    /// that can be wrong with the arguments is found before anything is
+    /// created.
+    #[allow(clippy::too_many_arguments)]
+    fn open_path(
+        ruby: &Ruby,
+        path: RString,
+        schema: RArray,
+        compression: String,
+        level: Option<Value>,
+        row_group_rows: usize,
+        row_group_bytes: usize,
+        statistics: bool,
+        dictionary: Option<bool>,
+        delta: bool,
+    ) -> Result<Obj<Self>, Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let path = SourcePath {
+            // SAFETY: the bytes are copied out before any other Ruby call
+            // could move or free the string.
+            bytes: unsafe { path.as_slice() }.to_vec(),
+            encoding: ffi::encoding_index(path),
+        };
+        if path.bytes.contains(&0) {
+            // The OS would silently create the part before the null byte.
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                "path contains a null byte",
+            ));
+        }
+        let specs = schema::columns(ruby, schema)?;
+        // An Integer, as `lib/parket/writer.rb` has checked: read as one,
+        // however large, and never converted.
+        let level = level.map(|level| ffi::describe(ruby, level.as_raw()));
+        let level = level.as_ref().map(|level| {
+            let digits = level.number.as_deref().unwrap_or("an Integer that long");
+            Level {
+                value: digits.parse().ok(),
+                digits,
+            }
+        });
+        let options = Options::new(&compression, level, statistics, dictionary, delta)
+            .map_err(|message| Error::new(ruby.exception_arg_error(), message))?;
+        let plan = guard(|| schema::plan(&specs)).map_err(|error| to_rb(ruby, error))?;
+        // Every column gets its builder, and then its reader. A column
+        // without one is of a type that has a place in a file, and that
+        // this writer has no way to take values for.
+        let mut columns = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let builder = ColumnBuilder::new(spec.kind.storage(), spec.nullable);
+            let Some(reader) = Reader::of(spec.kind) else {
+                return Err(Error::new(
+                    ruby.get_inner(&UNSUPPORTED_ERROR),
+                    format!(
+                        "column {:?}: {:?}: parket cannot write {} columns",
+                        spec.name,
+                        spec.type_text(),
+                        spec.kind.to_string().split('(').next().unwrap_or_default(),
+                    ),
+                ));
+            };
+            columns.push(Column {
+                spec: spec.clone(),
+                reader,
+                builder,
+            });
+        }
+        let (row_bytes, row_bits) = columns
+            .iter()
+            .map(|column| column.builder.row_size())
+            .fold((0usize, 0usize), |(bytes, bits), (more, bit)| {
+                (bytes.saturating_add(more), bits + bit)
+            });
+        let (stage, file) = Stage::create(&path.bytes)
+            .map_err(|error| to_rb(ruby, ScanError::from(error).with_path(&path)))?;
+        let engine = Engine::open(Sink::new(file), &plan, &specs, &options)
+            .map_err(|error| to_rb(ruby, error))?;
+        let writer = ruby.obj_wrap(Self {
+            keys: specs
+                .iter()
+                .map(|_| Key {
+                    string: Cell::new(ffi::NIL),
+                    symbol: Cell::new(ffi::NIL),
+                })
+                .collect(),
+            rows: AtomicU64::new(0),
+            state: AtomicU8::new(OPEN),
+            epoch: Cell::new(0),
+            core: RefCell::new(Core {
+                columns,
+                limits: Limits::current(row_group_rows, row_group_bytes),
+                row_bytes,
+                row_bits,
+                pending: 0,
+                spare: 0,
+                group_rows: 0,
+                group_bytes: 0,
+                rows: 0,
+                engine: Some(engine),
+                stage: Some(stage),
+                path,
+                end: End::Open,
+            }),
+        });
+        if let Err(error) = writer.keep_keys(ruby, &specs) {
+            // A writer that cannot be handed out is over, and gives up
+            // its file now rather than when the GC gets to it.
+            if let Ok(mut core) = writer.core.try_borrow_mut() {
+                core.discard(End::Aborted);
+            }
+            writer.state.store(ABORTED, Ordering::Release);
+            ffi::keep_alive(&writer.as_raw());
+            return Err(error);
+        }
+        Ok(writer)
+    }
+
+    /// Makes the Ruby objects of the column names, each kept in `keys`
+    /// before the next is made. Called on a writer that is wrapped: the
+    /// mark hook then already reports what is in the cells.
+    fn keep_keys(&self, ruby: &Ruby, columns: &[ColumnSpec]) -> Result<(), Error> {
+        for (column, key) in columns.iter().zip(&self.keys) {
+            let name = ffi::name_value(ruby, &column.name)?;
+            key.string.set(name);
+            key.symbol.set(ffi::symbol_value(ruby, name)?);
+        }
+        Ok(())
+    }
+
+    /// The writer for the length of one call that changes it.
+    fn enter(&self, ruby: &Ruby) -> Result<Call<'_>, Error> {
+        match self.core.try_borrow_mut() {
+            Ok(core) => Ok(Call {
+                writer: self,
+                epoch: self.epoch.get(),
+                core: ManuallyDrop::new(core),
+            }),
+            Err(_) => Err(Error::new(ruby.get_inner(&ERROR), WRITER_IN_USE)),
+        }
+    }
+
+    /// The writer `rb_self` is. The appends take their receiver as the
+    /// object it is, so that they can return it, and look for the writer
+    /// in it once: each look is a protected call into Ruby.
+    fn of(rb_self: &Value) -> Result<&Self, Error> {
+        <&Self>::try_convert(*rb_self)
+    }
+
+    /// `writer << row`: one row, an Array of its values in the order of
+    /// the schema. Either the row is appended or the writer is as it was.
+    fn push(ruby: &Ruby, rb_self: Value, row: Value) -> Result<Value, Error> {
+        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        call.open(ruby)?;
+        rows::push(ruby, &mut call, row.as_raw())?;
+        Ok(rb_self)
+    }
+
+    /// `writer.append_rows(rows)`: an Array of such rows.
+    fn append_rows(ruby: &Ruby, rb_self: Value, rows: Value) -> Result<Value, Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        call.open(ruby)?;
+        rows::append_rows(ruby, &mut call, rows.as_raw())?;
+        Ok(rb_self)
+    }
+
+    /// `writer.append_batch(columns)`: whole columns of one length.
+    fn append_batch(ruby: &Ruby, rb_self: Value, columns: Value) -> Result<Value, Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        call.open(ruby)?;
+        batch::append_batch(ruby, &mut call, columns.as_raw())?;
+        Ok(rb_self)
+    }
+
+    /// `Writer#_close`: completes the file and returns its rows, its row
+    /// groups and its size in bytes. `pairs` are the key-value metadata,
+    /// as `lib/parket/writer.rb` has checked them. On a writer that was
+    /// closed before, this is what that close returned.
+    fn close(
+        ruby: &Ruby,
+        rb_self: &Self,
+        pairs: Vec<(String, String)>,
+    ) -> Result<(u64, usize, u64), Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let mut call = rb_self.enter(ruby)?;
+        if matches!(call.core.end, End::Open) {
+            if let Err(fault) = call.core().finish(pairs) {
+                return Err(call.fail(ruby, fault));
+            }
+            rb_self.state.store(CLOSED, Ordering::Release);
+        }
+        match &call.core.end {
+            End::Closed(summary) => Ok((summary.rows, summary.row_groups, summary.bytes)),
+            // There is no file to return, and why not is worth saying.
+            End::Aborted => Err(Error::new(ruby.get_inner(&CLOSED_ERROR), WRITER_ABORTED)),
+            _ => Err(call
+                .open(ruby)
+                .err()
+                .unwrap_or_else(|| Error::new(ruby.get_inner(&CLOSED_ERROR), WRITER_CLOSED))),
+        }
+    }
+
+    /// `Writer#abort`: gives the file up. Nothing appears at the
+    /// destination, and what was there stays. On a writer that is not
+    /// open any more this does nothing.
+    fn abort(ruby: &Ruby, rb_self: &Self) -> Result<(), Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let mut call = rb_self.enter(ruby)?;
+        if matches!(call.core.end, End::Open) {
+            call.core().discard(End::Aborted);
+            rb_self.state.store(ABORTED, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn num_rows(&self) -> u64 {
+        self.rows.load(Ordering::Acquire)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) != OPEN
+    }
+
+    /// `Writer#_state`: `:open`, `:closed`, `:failed` or `:aborted`.
+    fn state(ruby: &Ruby, rb_self: &Self) -> Symbol {
+        ruby.to_symbol(match rb_self.state.load(Ordering::Acquire) {
+            OPEN => "open",
+            CLOSED => "closed",
+            FAILED => "failed",
+            _ => "aborted",
+        })
+    }
+
+    /// `Writer#_row_groups`: the row groups of the file that was written,
+    /// as `Reader#_row_groups` returns those of a file it opened, made of
+    /// what the footer was written from.
+    fn row_groups(ruby: &Ruby, rb_self: &Self) -> Result<Value, Error> {
+        check_stack(ruby, STACK_HEADROOM)?;
+        let Ok(core) = rb_self.core.try_borrow() else {
+            return Err(Error::new(ruby.get_inner(&ERROR), WRITER_IN_USE));
+        };
+        let End::Closed(summary) = &core.end else {
+            return Err(Error::new(
+                ruby.get_inner(&CLOSED_ERROR),
+                "the row groups of a file are known once its writer is closed",
+            ));
+        };
+        // The Arrow fields a reader of the file would have for its
+        // columns, by which it reads the statistics: derived from the
+        // Parquet schema as a reader derives them, not taken from the
+        // fields the columns were encoded with.
+        let schema = guard(|| {
+            let parquet = summary.metadata.file_metadata().schema_descr();
+            Ok(parquet_to_arrow_schema(parquet, None)?)
+        })
+        .map_err(|error| to_rb(ruby, error))?;
+        let node = guard(|| Ok(meta::row_groups_of(&summary.metadata, schema.fields())))
+            .map_err(|error| to_rb(ruby, error))?;
+        ffi::to_value(ruby, &node)
+    }
 }

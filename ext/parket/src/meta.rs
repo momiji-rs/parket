@@ -15,7 +15,7 @@ use parquet::{
         ColumnOrder, CompressionCodec, Encoding, LogicalType, SortOrder, Type as PhysicalType,
     },
     file::{
-        metadata::ColumnChunkMetaData,
+        metadata::{ColumnChunkMetaData, ParquetMetaData},
         statistics::{Statistics, ValueStatistics},
     },
     schema::types::{ColumnDescPtr, ColumnDescriptor, Type as ParquetType},
@@ -171,9 +171,15 @@ pub(crate) fn file_info(meta: &ArrowReaderMetadata) -> Node<'_> {
 /// here is sized by one: what is built is in proportion to the metadata
 /// arrow-rs already holds in memory.
 pub(crate) fn row_groups(meta: &ArrowReaderMetadata) -> Node<'_> {
-    let metadata = meta.metadata();
-    let columns = meta.parquet_schema().columns();
-    let plain = plain_columns(meta.schema().fields(), columns.len());
+    row_groups_of(meta.metadata(), meta.schema().fields())
+}
+
+/// `row_groups` for the metadata of a file however it was come by: read
+/// from the file, or returned by the writer that just wrote it. `fields`
+/// are the Arrow fields a reader gives the columns of that file.
+pub(crate) fn row_groups_of<'a>(metadata: &'a ParquetMetaData, fields: &Fields) -> Node<'a> {
+    let columns = metadata.file_metadata().schema_descr().columns();
+    let plain = plain_columns(fields, columns.len());
     let orders = metadata.file_metadata().column_orders();
     let leaves = columns
         .iter()

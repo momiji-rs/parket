@@ -1,6 +1,8 @@
 //! The only module allowed to call raw `rb_*` functions: fixnums, strings,
-//! arrays, hashes, time, system errors, and the protect + yield helpers.
-//! Keeping them in one file keeps the unsafe surface reviewable.
+//! arrays, hashes, time, system errors, and the protect + yield helpers,
+//! and for the write path the other direction: what a Ruby value holds, as
+//! plain Rust data. Keeping them in one file keeps the unsafe surface
+//! reviewable.
 //!
 //! Every raw call that can raise runs inside `protect`, and the closure
 //! handed to `protect` borrows its inputs instead of owning them. A Ruby
@@ -8,24 +10,32 @@
 //! `Drop` has to live in the caller's frame.
 
 use std::{
+    ffi::CStr,
     hint::black_box,
     mem::MaybeUninit,
-    os::raw::{c_char, c_int, c_long},
+    os::raw::{c_char, c_int, c_long, c_void},
+    sync::atomic::{AtomicI32, Ordering},
 };
 
 use magnus::{
+    gc::Marker,
     rb_sys::{protect, AsRawValue, FromRawValue},
     Error, Exception, RModule, RString, Ruby, Value,
 };
 use rb_sys::{
-    rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values, rb_ary_push,
-    rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_eRuntimeError, rb_enc_from_index,
-    rb_enc_get_index, rb_enc_interned_str, rb_enc_str_new, rb_exc_new, rb_exc_raise, rb_funcallv,
-    rb_hash_aset, rb_hash_bulk_insert, rb_hash_new_capa, rb_id2sym, rb_intern2, rb_ll2inum,
-    rb_obj_freeze, rb_obj_freeze_inline, rb_str_new, rb_syserr_new_str, rb_time_timespec_new,
-    rb_ull2inum, rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_stack_check,
-    special_consts::FIXNUM_MAX, timespec, Qfalse, Qnil, Qtrue, FIXABLE, LONG2FIX, RARRAY_CONST_PTR,
-    RARRAY_LEN,
+    rb_absint_size, rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values,
+    rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_big2str, rb_class_name,
+    rb_eRuntimeError, rb_enc_from_index, rb_enc_get, rb_enc_get_index, rb_enc_interned_str,
+    rb_enc_str_coderange, rb_enc_str_new, rb_exc_new, rb_exc_new_str, rb_exc_raise,
+    rb_extend_object, rb_float_value, rb_funcallv, rb_gc_mark, rb_hash_aset, rb_hash_bulk_insert,
+    rb_hash_foreach, rb_hash_lookup2, rb_hash_new_capa, rb_id2sym, rb_integer_pack, rb_intern2,
+    rb_ivar_set, rb_ll2inum, rb_obj_class, rb_obj_freeze, rb_obj_freeze_inline, rb_str_intern,
+    rb_str_new, rb_sym2str, rb_syserr_new_str, rb_time_timespec_new, rb_ull2inum, rb_utf8_encindex,
+    rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_coderange_type, ruby_stack_check,
+    ruby_value_type, special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse, Qnil, Qtrue, Qundef,
+    ENCODING_GET, FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP, INTEGER_PACK_LITTLE_ENDIAN,
+    LONG2FIX, RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P, RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE,
+    RSTRING_LEN, RSTRING_PTR,
 };
 
 pub(crate) use rb_sys::{ID, VALUE};
@@ -34,8 +44,15 @@ pub(crate) use rb_sys::{ID, VALUE};
 pub(crate) const NIL: VALUE = Qnil as VALUE;
 
 pub(crate) fn init(_ruby: &Ruby, _module: &RModule) -> Result<(), Error> {
+    // SAFETY: `_ruby` proves the GVL is held; the call returns a constant
+    // of the interpreter.
+    UTF8.store(unsafe { rb_utf8_encindex() }, Ordering::Relaxed);
     Ok(())
 }
+
+/// The index Ruby has for UTF-8, looked up once: the readers of string
+/// cells compare with it for every value.
+static UTF8: AtomicI32 = AtomicI32::new(0);
 
 /// A Ruby value described as plain Rust data.
 ///
@@ -376,6 +393,12 @@ impl Slots {
         }
     }
 
+    /// How many slots there are.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// What slot `index` holds; `None` past the last slot.
     ///
     /// SAFETY: GVL held, and no call into Ruby was made since `of`.
@@ -560,5 +583,445 @@ pub(crate) fn syserr(ruby: &Ruby, errno: i32, subject: Option<(&[u8], c_int)>) -
         },
         // Building the exception itself failed (NoMemoryError); report that.
         Err(error) => error,
+    }
+}
+
+// What a Ruby value holds, for the write path. None of the readers below
+// raises, allocates or runs Ruby code, unless it says so: a column of
+// plain values is converted without a protect.
+
+/// `true`, `false` and the value that stands for "no value at all", as the
+/// raw immediates.
+pub(crate) const TRUE: VALUE = Qtrue as VALUE;
+pub(crate) const FALSE: VALUE = Qfalse as VALUE;
+const UNDEF: VALUE = Qundef as VALUE;
+
+/// SAFETY, for this and the tests of a type below: `value` is an immediate
+/// or an object that is alive.
+#[inline(always)]
+pub(crate) unsafe fn is_array(value: VALUE) -> bool {
+    RB_TYPE_P(value, ruby_value_type::RUBY_T_ARRAY)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn is_hash(value: VALUE) -> bool {
+    RB_TYPE_P(value, ruby_value_type::RUBY_T_HASH)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn is_string(value: VALUE) -> bool {
+    RB_TYPE_P(value, ruby_value_type::RUBY_T_STRING)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn is_symbol(value: VALUE) -> bool {
+    RB_SYMBOL_P(value)
+}
+
+/// Whether `value` is an Integer that is no fixnum.
+#[inline(always)]
+pub(crate) unsafe fn is_bignum(value: VALUE) -> bool {
+    RB_TYPE_P(value, ruby_value_type::RUBY_T_BIGNUM)
+}
+
+/// The Integer that the fixnum `value` holds; `None` if it is no fixnum.
+#[inline(always)]
+pub(crate) fn fixnum_value(value: VALUE) -> Option<i64> {
+    // A fixnum is its integer shifted left by one, with the lowest bit
+    // set: the arithmetic shift gives the integer back.
+    FIXNUM_P(value).then_some(((value as isize) >> 1) as i64)
+}
+
+/// What `rb_integer_pack` is asked for: the two's complement of the
+/// Integer, least significant byte first.
+const PACK: c_int = (INTEGER_PACK_LITTLE_ENDIAN | INTEGER_PACK_2COMP) as c_int;
+
+/// The Integer `value` in 64 bits of two's complement, and what
+/// `rb_integer_pack` says of its sign: 0 for zero, 1 for a positive
+/// Integer below 2^64 and -1 for a negative one from -2^64 up, in which
+/// case the bits are the low 64 of it; 2 and -2 for one outside of that.
+///
+/// Unlike `rb_num2ll`, this never raises, and it calls no `to_int`.
+///
+/// SAFETY: `value` is an Integer that is alive.
+unsafe fn packed(value: VALUE) -> (c_int, u64) {
+    let mut word = 0u64;
+    let sign = rb_integer_pack(
+        value,
+        (&raw mut word).cast::<c_void>(),
+        1,
+        // `size_t`, which is not `usize` in every binding.
+        size_of::<u64>() as _,
+        0,
+        PACK,
+    );
+    (sign, word)
+}
+
+/// The Integer `value` as an `i64`; `None` if it does not fit.
+///
+/// The sign has to be looked at as well as the bits: the call reports an
+/// overflow of 64 unsigned bits only, so 2^63 comes back as the bits of
+/// -2^63 with a positive sign.
+///
+/// SAFETY: `value` is an Integer that is alive.
+pub(crate) unsafe fn bignum_i64(value: VALUE) -> Option<i64> {
+    let (sign, word) = packed(value);
+    let signed = word as i64;
+    match sign {
+        0 => Some(0),
+        1 if signed >= 0 => Some(signed),
+        -1 if signed < 0 => Some(signed),
+        _ => None,
+    }
+}
+
+/// The Integer `value` as a `u64`; `None` if it does not fit.
+///
+/// SAFETY: `value` is an Integer that is alive.
+pub(crate) unsafe fn bignum_u64(value: VALUE) -> Option<u64> {
+    match packed(value) {
+        (0 | 1, word) => Some(word),
+        _ => None,
+    }
+}
+
+/// The double a flonum holds: `flonum` the other way round. The tag took
+/// the place of the two highest bits of the exponent, and the bit that
+/// follows them says which two they were.
+#[inline(always)]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "a VALUE is not a u64 on every target"
+)]
+fn flonum_value(value: VALUE) -> f64 {
+    const ZERO: u64 = 0x8000_0000_0000_0002;
+    let bits = value as u64;
+    if bits == ZERO {
+        return 0.0;
+    }
+    let follows = bits >> 63;
+    f64::from_bits(((2 - follows) | (bits & !0b11)).rotate_right(3))
+}
+
+/// The double of the Float `value`; `None` if it is no Float.
+///
+/// SAFETY: `value` is an immediate or an object that is alive.
+#[inline(always)]
+pub(crate) unsafe fn float_value(value: VALUE) -> Option<f64> {
+    if FLONUM_P(value) {
+        Some(flonum_value(value))
+    } else if RB_FLOAT_TYPE_P(value) {
+        Some(rb_float_value(value))
+    } else {
+        None
+    }
+}
+
+/// The String of the name of `symbol`, which the Symbol itself keeps: no
+/// allocation.
+///
+/// SAFETY: `symbol` is a Symbol that is alive.
+#[inline(always)]
+pub(crate) unsafe fn symbol_string(symbol: VALUE) -> VALUE {
+    rb_sym2str(symbol)
+}
+
+/// The bytes of a String as they are at one moment. Like `Slots`, the
+/// view is only good until the next call into Ruby.
+#[derive(Clone, Copy)]
+pub(crate) struct Bytes {
+    first: *const u8,
+    len: usize,
+}
+
+impl Bytes {
+    /// SAFETY: GVL held; `string` is a String, kept alive by the caller.
+    #[inline(always)]
+    pub(crate) unsafe fn of(string: VALUE) -> Self {
+        Self {
+            first: RSTRING_PTR(string).cast::<u8>(),
+            len: usize::try_from(RSTRING_LEN(string)).unwrap_or(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Copies the bytes to `target`.
+    ///
+    /// SAFETY: GVL held, and no call into Ruby was made since `of`;
+    /// `target` has room for `len` bytes.
+    #[inline(always)]
+    pub(crate) unsafe fn copy_to(&self, target: *mut u8) {
+        if self.len > 0 && !self.first.is_null() {
+            std::ptr::copy_nonoverlapping(self.first, target, self.len);
+        }
+    }
+
+    /// Whether these are the bytes of `text`.
+    ///
+    /// SAFETY: GVL held, and no call into Ruby was made since `of`.
+    pub(crate) unsafe fn equals(&self, text: &str) -> bool {
+        if self.len == 0 || self.first.is_null() {
+            return text.is_empty();
+        }
+        std::slice::from_raw_parts(self.first, self.len) == text.as_bytes()
+    }
+
+    /// The bytes as text, for a message.
+    ///
+    /// SAFETY: GVL held, and no call into Ruby was made since `of`.
+    unsafe fn text(&self) -> String {
+        if self.len == 0 || self.first.is_null() {
+            return String::new();
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(self.first, self.len)).into_owned()
+    }
+}
+
+const ASCII_ONLY: c_int = ruby_coderange_type::RUBY_ENC_CODERANGE_7BIT as c_int;
+const VALID: c_int = ruby_coderange_type::RUBY_ENC_CODERANGE_VALID as c_int;
+
+/// The index Ruby has for UTF-8, for `is_utf8_text`.
+#[inline(always)]
+pub(crate) fn utf8_index() -> c_int {
+    UTF8.load(Ordering::Relaxed)
+}
+
+/// Whether the bytes of `string` are UTF-8 text as they stand: nothing
+/// but ASCII in an encoding that ASCII is part of, or valid UTF-8 in a
+/// String that says it is UTF-8.
+///
+/// Ruby keeps what it found out about the bytes of a String in the
+/// String, so this scans them only for one that was never asked. It calls
+/// nothing ASCII-only that is not: UTF-16 text of ASCII letters has a zero
+/// byte in every character, and is "valid" here, in an encoding that is
+/// not UTF-8.
+///
+/// SAFETY: GVL held; `string` is a String that is alive.
+#[inline(always)]
+pub(crate) unsafe fn is_utf8_text(string: VALUE, utf8: c_int) -> bool {
+    let range = rb_enc_str_coderange(string);
+    range == ASCII_ONLY || (range == VALID && ENCODING_GET(string) == utf8)
+}
+
+/// The name of the encoding of `string`, for a message.
+pub(crate) fn encoding_name(_ruby: &Ruby, string: VALUE) -> String {
+    // SAFETY: `_ruby` proves the GVL is held, and the caller keeps the
+    // String alive. An encoding and its name live as long as the process.
+    unsafe {
+        let encoding = rb_enc_get(string);
+        if encoding.is_null() || (*encoding).name.is_null() {
+            return "an unknown encoding".to_owned();
+        }
+        CStr::from_ptr((*encoding).name)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// What `hash` holds for `key`; `None` if it has no such key. A default
+/// of the Hash is not asked.
+///
+/// SAFETY: GVL held and inside a protect: a key is compared by `eql?`,
+/// which is Ruby code if someone redefined it for Strings.
+pub(crate) unsafe fn hash_lookup(hash: VALUE, key: VALUE) -> Option<VALUE> {
+    let found = rb_hash_lookup2(hash, key, UNDEF);
+    (found != UNDEF).then_some(found)
+}
+
+/// How many pairs `hash` holds.
+///
+/// SAFETY: GVL held; `hash` is a Hash that is alive.
+pub(crate) unsafe fn hash_size(hash: VALUE) -> usize {
+    RHASH_SIZE(hash)
+}
+
+/// Calls `visit` with every key of `hash`, until it returns `false`.
+///
+/// SAFETY: GVL held and inside a protect, for the Hash raises if it is
+/// changed while it is gone through. `visit` runs in a frame that Ruby
+/// calls: it must neither panic nor call Ruby.
+pub(crate) unsafe fn hash_each_key(hash: VALUE, visit: &mut dyn FnMut(VALUE) -> bool) {
+    unsafe extern "C" fn each(key: VALUE, _value: VALUE, visit: VALUE) -> c_int {
+        // SAFETY: `visit` is the pointer passed below, to a reference that
+        // outlives the iteration.
+        let visit = &mut *(visit as *mut &mut dyn FnMut(VALUE) -> bool);
+        if visit(key) {
+            st_retval::ST_CONTINUE as c_int
+        } else {
+            st_retval::ST_STOP as c_int
+        }
+    }
+    let mut visit = visit;
+    rb_hash_foreach(hash, Some(each), (&raw mut visit) as VALUE);
+}
+
+/// The Symbol with the name the String `name` holds. It is one that the
+/// GC may free, unlike a Symbol made from an ID: the caller has to root
+/// it before its next Ruby call.
+pub(crate) fn symbol_value(_ruby: &Ruby, name: VALUE) -> Result<VALUE, Error> {
+    // SAFETY: `_ruby` proves the GVL is held, the call runs under protect,
+    // and the closure captures only a VALUE.
+    protect(|| unsafe { rb_str_intern(name) })
+}
+
+/// Tells the GC, from the mark hook of a wrapped struct, that the struct
+/// holds `value`: the object then stays alive, and stays where it is.
+pub(crate) fn mark(_marker: &Marker, value: VALUE) {
+    // SAFETY: `_marker` proves that the GC is marking, which is when this
+    // may be called; an immediate is ignored.
+    unsafe { rb_gc_mark(value) }
+}
+
+/// What a value is, for the message of a value that was refused: the name
+/// of its class, and its digits if it is a number.
+pub(crate) struct Described {
+    pub(crate) class: String,
+    pub(crate) number: Option<String>,
+    /// About how many digits an Integer has that is too long to print:
+    /// it then has no `number`.
+    pub(crate) digits: Option<usize>,
+}
+
+/// The most bytes of an Integer whose digits are worked out for a
+/// message: ten thousand digits, give or take. Ruby takes seconds to
+/// print an Integer of a million, and a message shows forty.
+const MOST_PRINTED_BYTES: usize = 4096;
+
+/// About how many decimal digits the Integer `value` has, if it has more
+/// bytes than `MOST_PRINTED_BYTES`: its bits times the decimal digits in
+/// a bit, which is right or one too many.
+///
+/// SAFETY: `value` is an Integer that is alive.
+unsafe fn long_digits(value: VALUE) -> Option<usize> {
+    let mut unused: c_int = 0;
+    let bytes = rb_absint_size(value, &raw mut unused) as usize;
+    let unused = usize::try_from(unused).unwrap_or(0);
+    (bytes > MOST_PRINTED_BYTES).then(|| {
+        let bits = bytes.saturating_mul(8).saturating_sub(unused);
+        (bits as f64 * std::f64::consts::LOG10_2) as usize + 1
+    })
+}
+
+/// Describes `value` without calling a method of it: neither `inspect`
+/// nor `to_s` nor `class`, each of which may be anything.
+pub(crate) fn describe(_ruby: &Ruby, value: VALUE) -> Described {
+    let named = |class: &str, number| Described {
+        class: class.to_owned(),
+        number,
+        digits: None,
+    };
+    if value == NIL {
+        return named("nil", None);
+    }
+    if value == TRUE {
+        return named("true", None);
+    }
+    if value == FALSE {
+        return named("false", None);
+    }
+    if let Some(integer) = fixnum_value(value) {
+        return named("Integer", Some(integer.to_string()));
+    }
+    // SAFETY: `_ruby` proves the GVL is held, and the caller keeps `value`
+    // alive. The two calls that allocate run under protect, in closures
+    // that capture only a VALUE.
+    unsafe {
+        if let Some(float) = float_value(value) {
+            return named("Float", Some(float_text(float)));
+        }
+        if is_bignum(value) {
+            let digits = long_digits(value);
+            let number = match digits {
+                Some(_) => None,
+                None => text_of(protect(|| rb_big2str(value, 10))),
+            };
+            return Described {
+                digits,
+                ..named("Integer", number)
+            };
+        }
+        let class = text_of(protect(|| rb_class_name(rb_obj_class(value))));
+        named(class.as_deref().unwrap_or("an object"), None)
+    }
+}
+
+/// A double as Ruby prints one, as far as that takes no call into Ruby.
+fn float_text(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value.is_infinite() {
+        (if value > 0.0 { "Infinity" } else { "-Infinity" }).to_owned()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// The text of the String a call returned; `None` if the call raised, or
+/// returned something else.
+///
+/// SAFETY: GVL held; no call into Ruby was made since `made` was.
+unsafe fn text_of(made: Result<VALUE, Error>) -> Option<String> {
+    let string = made.ok()?;
+    if !is_string(string) {
+        return None;
+    }
+    let text = Bytes::of(string).text();
+    keep_alive(&string);
+    Some(text)
+}
+
+/// A new exception of `class` with `message`, extended with `module` and
+/// with `@row` and `@column` set: what `Parket::RowError` reads.
+///
+/// The exception is built here rather than by magnus so that it can be
+/// given the module and the two values before anyone sees it. Extending
+/// an object calls no hook of the module.
+pub(crate) fn row_exception(
+    ruby: &Ruby,
+    class: VALUE,
+    module: VALUE,
+    message: &str,
+    row: u64,
+    column: VALUE,
+) -> Error {
+    // SAFETY: GVL held, under protect, and the closure captures only Copy
+    // data and a borrowed string. The exception is on this stack from the
+    // moment it exists.
+    let made = protect(|| unsafe {
+        let text = rb_utf8_str_new(char_ptr(message.as_bytes()), c_len(message.len()));
+        let exception = rb_exc_new_str(class, text);
+        rb_extend_object(exception, module);
+        rb_ivar_set(exception, rb_intern2(char_ptr(b"@row"), 4), uint(row));
+        rb_ivar_set(exception, rb_intern2(char_ptr(b"@column"), 7), column);
+        exception
+    });
+    match made {
+        Ok(raw) => match Exception::from_value(unsafe { Value::from_raw(raw) }) {
+            Some(exception) => exception.into(),
+            None => Error::new(ruby.exception_runtime_error(), message.to_owned()),
+        },
+        // Building the exception itself failed (NoMemoryError); report that.
+        Err(error) => error,
+    }
+}
+
+/// The text of `value` if it is a String or a Symbol: what a column would
+/// be named by it. For a message.
+pub(crate) fn name_text(value: VALUE) -> Option<String> {
+    // SAFETY: the caller holds the GVL and keeps `value` alive; the bytes
+    // are read before any call into Ruby.
+    unsafe {
+        if is_string(value) {
+            Some(Bytes::of(value).text())
+        } else if is_symbol(value) {
+            Some(Bytes::of(symbol_string(value)).text())
+        } else {
+            None
+        }
     }
 }
