@@ -20,6 +20,8 @@
 #   WI  a StringIO or a File as the destination
 #   WP  threads: 0, 1, 4 and 8
 #   WB  a write beside a Ruby thread that never yields
+#   WO  writers opened and given up with no row: what a file costs before
+#       its first row, for the conversion estimates (`.aconv`)
 #
 # and one of two runs:
 #
@@ -54,6 +56,12 @@ module Bench
     # UTC, so that a writer has to ask the cell for its instant.
     RAILS_ZONE = "Asia/Taipei"
     BATCH_ROWS = 65_536
+    # The rows of the first hand-off of a shape under the writer's rule
+    # (16,384 rows, or 4 MiB of raw bytes seen every 1,024 rows, or 8 MiB
+    # in one column of bytes), where they are not 16,384: what the builders
+    # of a writer hold at most, and so what one writer of a conversion
+    # estimate is given. `write_cases_test.rb` holds them to `wfloor --plan`.
+    HANDOFF_ROWS = Hash.new(16_384).merge("wide" => 3072, "fatrow" => 1024, "str1k" => 4096, "blob" => 82).freeze
 
     # +kind+ names the closed forms, +columns+ lists [name, type] with the
     # type as `Parket::Field#to_s` prints it and ` not null` behind a
@@ -277,6 +285,20 @@ module Bench
       end
     end
 
+    # The rows of the shape in the pieces a writer's builders hold at most:
+    # one Array of rows per hand-off.
+    def row_slices(shape, data = shape.kind)
+      rows(shape, data).each_slice(HANDOFF_ROWS[shape.name]).to_a
+    end
+
+    # The same pieces as columns: per hand-off, an Array of its columns.
+    def batch_slices(shape, data = shape.kind)
+      (0...shape.rows).step(HANDOFF_ROWS[shape.name]).map do |from|
+        to = [from + HANDOFF_ROWS[shape.name], shape.rows].min
+        Array.new(shape.width) { |index| column(shape, index, from, to, data) }
+      end
+    end
+
     # The checksum a file of the shape must read back as: one digest per
     # column over the closed form, as `Bench::Check` digests what parket's
     # reader yields.
@@ -310,8 +332,15 @@ module Bench
   # of this one, and +enum+ the case that runs the Enumerator loop a stream
   # case hands parquet-ruby: what the report takes its `x (conversion +
   # floor)` and `x (ruby + floor)` ratios from.
-  WriteSpec = Struct.new(:kind, :shape, :data, :run, :codec, :rg_rows, :flush, :conversion, :conv, :enum,
-                         keyword_init: true) do
+  #
+  # +estimate+ marks a run that leaves no file either and needs no hook of
+  # the build: writers that are given up before anything is encoded
+  # (`ParketWrites.unencoded`). +est+ names the case that is such a run of
+  # this one's call and data, and +open+ the case that opens and gives up
+  # as many writers with no row: the difference of the two is the estimate
+  # of the conversion that `x (conversion est. + floor)` is taken from.
+  WriteSpec = Struct.new(:kind, :shape, :data, :run, :codec, :rg_rows, :flush, :conversion, :conv, :enum, :estimate,
+                         :est, :open, keyword_init: true) do
     def shape_of
       WriteData.shape(shape)
     end
@@ -330,11 +359,13 @@ module Bench
   # The command line of the floor of a write case, without the binary:
   # +name+ is `WriteSpec#floor_name`, +threads+ the `threads:` parket is
   # opened with (0 and 1 both encode on one thread, which `wfloor` calls
-  # `--threads 1`), +like+ a file whose layout is copied.
-  def self.wfloor_arguments(shape, name, threads, like = nil)
+  # `--threads 1`), +like+ a file whose layout is copied, +created_by+ what
+  # the floor's footer names as its writer.
+  def self.wfloor_arguments(shape, name, threads, like = nil, created_by = nil)
     run, codec, groups = name.split(".")
     arguments = ["--shape", shape, "--run", run, "--threads", [threads, 1].max.to_s]
     arguments.push("--codec", codec) if codec
+    arguments.push("--created-by", created_by) if created_by
     if like
       arguments.push("--like", like)
     elsif groups
@@ -344,12 +375,68 @@ module Bench
   end
 
   # A write case of parket that this build cannot run because `Parket.write`
-  # is not there yet. NotImplementedError is what a pending case may raise
+  # is not there yet, or, for a case the matrix still declares pending,
+  # because the build lacks what the case is about and would run something
+  # else in its place without a word (`missing_feature`).
+  # NotImplementedError is what a pending case may raise
   # (`Bench.skip_errors`); a case that is not pending fails on it.
-  def self.need_writer!
-    return if defined?(Parket) && Parket.respond_to?(:write)
+  def self.need_writer!(kase = nil)
+    unless defined?(Parket) && Parket.respond_to?(:write)
+      raise NotImplementedError, "Parket.write is not implemented in this build"
+    end
+    return unless kase&.pending?("parket")
 
-    raise NotImplementedError, "Parket.write is not implemented in this build"
+    missing = missing_feature(kase)
+    raise NotImplementedError, missing if missing
+  end
+
+  # The settings `Parket._write_tuning` has in this build. It is private:
+  # the extension keeps it for its tests and for this harness.
+  def self.write_tuning
+    Parket.respond_to?(:_write_tuning, true) ? Parket.__send__(:_write_tuning) : {}
+  end
+
+  # Whether the build encodes on threads of its own. Asked of the build
+  # and not declared here: the encoder threads and the `encode:` setting
+  # that switches them off arrive in one step (A3 of the plan), and until
+  # then `threads:` is checked and ignored and every hand-off is encoded
+  # on the calling thread, with the GVL held.
+  def self.encoder_threads?
+    write_tuning.key?(:encode)
+  end
+
+  # What a pending case needs that the build has not got, where the build
+  # would not raise for want of it: nil if nothing.
+  def self.missing_feature(kase)
+    return nil if encoder_threads?
+
+    tuning = "Parket._write_tuning takes #{write_tuning.keys.join(', ')}"
+    if kase.write.conversion && !kase.write.estimate
+      "the conversion-only hook `_write_tuning(encode: false)` (step A3): #{tuning}"
+    elsif kase.threads.to_i.positive? || kase.contended
+      "encoder threads (step A3): `threads:` is checked and ignored, and every hand-off is encoded on the " \
+        "calling thread with the GVL held (#{tuning}, and no `encode:`)"
+    end
+  end
+
+  # What a build that cannot run a pending case yet raises where it is
+  # neither NotImplementedError nor Parket::UnsupportedError: the class, a
+  # pattern of the message, and what is missing. Narrow on purpose: any
+  # other error of a pending case is a failure of the harness or of the
+  # build, and is reported as one.
+  NOT_YET = [
+    [TypeError, /takes a row as an Array of its values/, "Hash rows (step A5)"],
+    [TypeError, /\Acannot write to (StringIO|File|Tempfile)\b/, "File and IO destinations (step A6)"],
+    [TypeError, /expected an Array, got Parket::Buffer/, "Parket::Buffer columns (step A3)"]
+  ].freeze
+
+  # The reason a pending parket side is skipped for +error+, or nil where
+  # the error is not one of NOT_YET and the case has failed.
+  def self.not_yet(kase, impl, error)
+    return nil unless impl == "parket" && kase.writes && kase.pending?(impl)
+
+    found = NOT_YET.find { |klass, pattern, _what| error.is_a?(klass) && error.message.match?(pattern) }
+    found && "NotImplementedError: #{found.last}: #{error.class}: #{error.message}"
   end
 
   # parket, through the API of the specification: `Parket.write` with a
@@ -461,9 +548,48 @@ module Bench
     # parket spends on the calling thread with the GVL held.
     def conversion_only(scan)
       Scan.new(:value, "#{scan.call}, _write_tuning(encode: false)", lambda { |path, input|
-        Parket._write_tuning(encode: false)
+        # Private, so through `__send__`; `Bench.need_writer!` has seen to
+        # it that the build has the setting.
+        Parket.__send__(:_write_tuning, encode: false)
         scan.run.call(path, input)
       }, nil, scan.given)
+    end
+
+    # The settings under which a writer never hands off: every row it is
+    # given stays in its builders until it is closed or given up.
+    NO_HANDOFF = { handoff_rows: 1 << 40, handoff_bytes: 1 << 50, column_bytes: (1 << 30) - 1 }.freeze
+
+    # A conversion estimate that needs no hook: the input is appended one
+    # hand-off's worth at a time, each to a writer of its own that never
+    # hands off (NO_HANDOFF, and no row-group limit) and is given up at
+    # the end of its block. Nothing is encoded and no file is left, and
+    # the builders hold what they hold in a real write, a hand-off at most.
+    #
+    # What a call costs beyond the conversion is one open and one abort
+    # per writer, which the WO case of the shape runs alone (+append+
+    # nil): the report takes the difference. The estimate is a little
+    # high: the builders of a new writer grow as they are filled, where
+    # those of a writer that has handed off start at their last size.
+    def unencoded(spec, body, given, &append)
+      schema = WriteData.schema(spec.shape_of)
+      options = { compression: CODECS.fetch(spec.codec), dictionary: true, delta: false, row_group_rows: NO_BYTE_LIMIT,
+                  row_group_bytes: NO_BYTE_LIMIT, threads: 0 }
+      text = "slices.each { |part| write(like #{spec.codec}, threads: 0) { #{body}w.abort } }, never handing off"
+      Scan.new(:value, text, lambda { |path, slices|
+        previous = Parket.__send__(:_write_tuning, **NO_HANDOFF)
+        begin
+          slices.each do |part|
+            Parket.write(path, schema: schema, **options) do |writer|
+              append&.call(writer, part)
+              writer.abort
+            end
+          end
+        ensure
+          Parket.__send__(:_write_tuning, **previous)
+        end
+        # No file, as a conversion-only run leaves none.
+        nil
+      }, nil, given)
     end
 
     # The columns of a shape as packed buffers, for the input of a WT case.
@@ -674,6 +800,13 @@ module Bench
         compression: groups.flat_map { |group| group.columns.map(&:compression) }.uniq.map(&:to_s),
         dictionary_groups: chunks.map { |column| column.count { |chunk| dictionary?(chunk) } },
         encodings: chunks.map { |column| column.flat_map(&:encodings).uniq.map(&:to_s).sort },
+        # Per row group and column: the encodings of the chunk, and its
+        # bytes in the file and decompressed. Two writers that were handed
+        # the same arrays under the same properties write the same bytes,
+        # so this is how a floor is held to parket's file chunk by chunk.
+        chunks: groups.map do |group|
+          group.columns.map { |chunk| [chunk.encodings.map(&:to_s).sort, chunk.compressed_size, chunk.uncompressed_size] }
+        end,
         created_by: file.created_by
       )
     end
@@ -746,11 +879,40 @@ module Bench
   # raises NotImplementedError or Parket::UnsupportedError, and that is a
   # skip (`Bench.skip_errors`). A case named here fails on the same error.
   #
-  # Empty until the first checkpoint that measures a parket side. Each
-  # checkpoint names the cases the writer has to run by then, e.g.
-  # "W[RAC].base.*.t0"; the report lists every case that runs and is still
-  # pending (NOT PENDING), so that the list cannot fall behind unnoticed.
-  LANDED = [].freeze
+  # Each checkpoint names the cases the writer has to run by then; the
+  # report lists every case that runs and is still pending (NOT PENDING),
+  # so that the list cannot fall behind unnoticed. The globs are matched
+  # with braces (`File::FNM_EXTGLOB`).
+  #
+  # Checkpoint 1, on the inline slice of the writer (step A2): a path as
+  # the destination; boolean, integer, float, string and binary columns;
+  # Array rows through `<<` and `append_rows`, Array columns through
+  # `append_batch`. `threads:` is checked and ignored there, so a case at
+  # the default threads and its `.t0` twin run the same code, and both
+  # are listed: the report says so beside their numbers
+  # (`WriteReport#inline_note`).
+  #
+  # Still pending, each for what the build says or `missing_feature`
+  # finds: the payments (decimal and timestamp columns) and `temporal`,
+  # Hash rows (WH), buffers (WT), IO destinations (WI), the hook-based
+  # conversion-only runs (`.conv`), and everything about threads (WP, WB,
+  # `.t8`).
+  LANDED_SHAPES = "{base,numeric,strhigh,strmid,strlow,drift,fatrow,str1k,blob,wide,basenull20}"
+  LANDED_RUNS = "{snappy,zstd,none,default}{,.t0}"
+  LANDED = [
+    "W[RC].#{LANDED_SHAPES}.#{LANDED_RUNS}",
+    "WR.#{LANDED_SHAPES}.s10k.snappy",
+    "WA.{base,wide}.#{LANDED_RUNS}",
+    "WF.tiny{,.cols}.#{LANDED_RUNS}",
+    "WS.base.#{LANDED_RUNS}",
+    # The conversion estimates and the writers they are set against.
+    "W[RC].#{LANDED_SHAPES}.aconv", "WA.{base,wide}.aconv", "WF.tiny{,.cols}.aconv",
+    "WO.{#{LANDED_SHAPES[1..-2]},tiny}"
+  ].freeze
+
+  def self.landed?(id)
+    LANDED.any? { |glob| File.fnmatch(glob, id, File::FNM_EXTGLOB) }
+  end
 
   def self.build_write_cases
     cases = []
@@ -765,6 +927,8 @@ module Bench
       hash[[form, name]] = case form
                            when :rows then -> { data.rows(shape, cells) }
                            when :batches then -> { data.batches(shape, cells) }
+                           when :row_slices then -> { data.row_slices(shape, cells) }
+                           when :batch_slices then -> { data.batch_slices(shape, cells) }
                            when :sym, :str then -> { data.hashes(shape, form) }
                            end
     end
@@ -786,7 +950,7 @@ module Bench
     end
     add = lambda do |id, write, title, suite: :write_full, parket: nil, pq: nil, ruby: nil, input: nil, **rest|
       scans = { "parket" => parket, "parquet-ruby" => pq, "ruby" => ruby }.compact
-      pending = parket && LANDED.none? { |glob| File.fnmatch(glob, id) } ? %w[parket] : nil
+      pending = parket && !Bench.landed?(id) ? %w[parket] : nil
       cases << Case.new(id: id, suite: suite, shape: write.shape, title: title, scans: scans, input: input,
                         writes: true, write: write, pending: pending, floors: rest.delete(:floors) || [], **rest)
     end
@@ -827,6 +991,25 @@ module Bench
       only = write.dup.tap { |copy| copy.conversion = true }
       add.call(id, only, "#{what}, conversion only", parket: ParketWrites.conversion_only(scan), input: input)
     end
+    # The estimate of parket's conversion that needs no hook: writers that
+    # never hand off and are given up, one per hand-off's worth of the
+    # input (`ParketWrites.unencoded`), and for the shape one case of as
+    # many writers with no row.
+    opened = []
+    estimate = lambda do |id, write, what, body, form, name, &append|
+      only = write.dup.tap { |copy| copy.conversion = copy.estimate = true }
+      scan = ParketWrites.unencoded(only, body, "#{form == :row_slices ? 'Array rows' : 'Array columns'}, " \
+                                                "a hand-off's worth per writer", &append)
+      add.call(id, only, "#{what}, conversion estimate: writers given up before anything is encoded", parket: scan,
+               input: inputs[[form, name]])
+      next if opened.include?(name)
+
+      opened << name
+      none = ParketWrites.unencoded(only, "", "nothing: as many writers as the shape has hand-offs")
+      add.call("WO.#{name}", only.dup.tap { |copy| copy.kind = "WO" },
+               "writers opened and given up with no row, one per hand-off of the shape", parket: none,
+               input: inputs[[:row_slices, name]])
+    end
     pk = ParketWrites
     pr = ParquetRubyWrites
 
@@ -845,8 +1028,12 @@ module Bench
       add.call("WR.#{name}.s10k.snappy", like, "append_rows in slices of 10,000, snappy", parket: pk.row_slices(like),
                pq_from: "WR.#{name}.snappy", input: inputs[[:rows, name]], floors: floors.call(like))
       conversion.call("WR.#{name}.conv", like, "append_rows(rows)", pk.rows(like), inputs[[:rows, name]])
+      estimate.call("WR.#{name}.aconv", like, "append_rows(rows)", "w.append_rows(part); ", :row_slices,
+                    name) { |writer, part| writer.append_rows(part) }
       like = spec.call("WC", name, "like", "snappy")
       conversion.call("WC.#{name}.conv", like, "append_batch(columns)", pk.batches(like), inputs[[:batches, name]])
+      estimate.call("WC.#{name}.aconv", like, "append_batch(columns)", "w.append_batch(part); ", :batch_slices,
+                    name) { |writer, part| writer.append_batch(part) }
     end
     CODEC_SHAPES.each do |name|
       # parquet-ruby alone, cutting a row group every 8 MiB it buffers: the
@@ -869,6 +1056,8 @@ module Bench
                                                                      codecs: codecs)
       like = spec.call("WA", name, "like", "snappy")
       conversion.call("WA.#{name}.conv", like, "rows.each { |row| w << row }", pk.each_row(like), inputs[[:rows, name]])
+      estimate.call("WA.#{name}.aconv", like, "rows.each { |row| w << row }", "part.each { |row| w << row }; ",
+                    :row_slices, name) { |writer, part| part.each { |row| writer << row } }
     end
 
     # WH: Hash rows. parquet-ruby takes none; it is given the values of the
@@ -949,6 +1138,10 @@ module Bench
     conversion.call("WF.tiny.conv", like, "a 100-row file, append_rows", pk.rows(like), inputs[[:rows, "tiny"]])
     conversion.call("WF.tiny.cols.conv", like, "a 100-row file, append_batch", pk.batches(like),
                     inputs[[:batches, "tiny"]])
+    estimate.call("WF.tiny.aconv", like, "a 100-row file, append_rows", "w.append_rows(part); ", :row_slices,
+                  "tiny") { |writer, part| writer.append_rows(part) }
+    estimate.call("WF.tiny.cols.aconv", like, "a 100-row file, append_batch", "w.append_batch(part); ", :batch_slices,
+                  "tiny") { |writer, part| writer.append_batch(part) }
     like = spec.call("WF", "pay20k", "like", "snappy")
     conversion.call("WF.pay20k.conv", like, "a 20,000-row file, append_rows", pk.rows(like), inputs[[:rows, "pay20k"]])
 
@@ -1016,10 +1209,11 @@ module Bench
     cases.freeze
   end
 
-  # Names, in each case, the conversion-only run of its call and data and
-  # the Enumerator loop of its stream: the cases whose id is this one's
-  # with the run and the threads taken off, "WR.base.snappy.t0" being a run
-  # of "WR.base" and "WP.WR.base.default.t4" one too.
+  # Names, in each case, the conversion-only run of its call and data, the
+  # conversion estimate with the writers it is set against, and the
+  # Enumerator loop of its stream: the cases whose id is this one's with
+  # the run and the threads taken off, "WR.base.snappy.t0" being a run of
+  # "WR.base" and "WP.WR.base.default.t4" one too.
   def self.link_write_cases(cases)
     ids = cases.to_h { |kase| [kase.id, kase] }
     cases.each do |kase|
@@ -1032,8 +1226,15 @@ module Bench
       # A write to an IO converts as the write of the same rows to a path.
       conv = "WR.#{parts[1]}.conv" if kase.write.kind == "WI"
       enum = "WS.#{parts[1]}.enum"
+      # A stream case has no estimate: its rows are built inside the
+      # clock, and it is set against the loop that builds them.
+      est = conv.sub(/conv\z/, "aconv")
       kase.write = kase.write.dup.tap do |write|
         write.conv = conv if ids.key?(conv)
+        if ids.key?(est)
+          write.est = est
+          write.open = "WO.#{ids[est].id.split('.')[1]}"
+        end
         write.enum = enum if kase.write.kind == "WS" && ids.key?(enum)
       end
     end

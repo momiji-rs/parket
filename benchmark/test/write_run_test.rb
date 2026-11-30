@@ -101,7 +101,7 @@ class WriteWorkerTest < Minitest::Test
   # matrix expects, and builds no input to find out.
   def test_a_parket_side_without_the_writer_is_not_implemented
     [[], ["--check"], ["--probe"], ["--spin"]].each do |mode|
-      result = worker("parket", "WR.base.snappy", *mode, env: NO_WRITER)
+      result = worker("parket", "WR.pay500k.snappy", *mode, env: NO_WRITER)
       assert_equal "NotImplementedError: Parket.write is not implemented in this build", result["skipped"], mode
       assert_equal "write(like snappy) { w.append_rows(rows) }", result["call"]
       refute result.key?("times_s")
@@ -109,14 +109,67 @@ class WriteWorkerTest < Minitest::Test
     assert_empty Dir.children(@out)
   end
 
-  # A case that is not pending and cannot run is a failure, not a skip.
+  # A case that is not pending and cannot run is a failure, not a skip:
+  # one the matrix lists as landed, and one whose flag is taken away.
   def test_only_a_pending_case_may_skip
-    code = 'require "./benchmark/cases"; kase = Bench.find_case("WF.tiny.snappy"); kase.pending = nil; ' \
-           'ARGV.replace(%w[parket WF.tiny.snappy]); load "./benchmark/worker.rb"'
+    refute Bench.find_case("WF.tiny.snappy").pending?("parket")
+    env, command = @launcher.worker("parket", "WF.tiny.snappy", "--out", @out)
+    _out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
+    refute ok
+    assert_includes err, "Parket.write is not implemented in this build (NotImplementedError)"
+
+    code = 'require "./benchmark/cases"; kase = Bench.find_case("WF.pay20k.snappy"); kase.pending = nil; ' \
+           'ARGV.replace(%w[parket WF.pay20k.snappy]); load "./benchmark/worker.rb"'
     env, command = @launcher.bundle("exec", RbConfig.ruby, "-Ilib", "-e", code)
     _out, err, ok = @launcher.capture(env.merge(NO_WRITER), command)
     refute ok
     assert_includes err, "Parket.write is not implemented in this build (NotImplementedError)"
+  end
+
+  # What the writer of this build cannot do yet, each as the skip of a
+  # pending case with what is missing in front of what the build said, and
+  # none of them after building two million rows to find out.
+  def test_a_pending_case_says_what_the_build_has_not_got
+    skip "the build has encoder threads: its pending cases are others" if Bench.encoder_threads?
+    { "WF.pay20k.snappy" => /\AParket::UnsupportedError: column "amount": "decimal\(12, 2\)"/,
+      "WF.tiny.conv" => /\ANotImplementedError: the conversion-only hook `_write_tuning\(encode: false\)` \(step A3\)/,
+      "WP.WR.base.snappy.t4" => /\ANotImplementedError: encoder threads \(step A3\): `threads:` is checked and ignored/,
+      "WB.WC.base.snappy" => /\ANotImplementedError: encoder threads \(step A3\)/ }.each do |id, reason|
+      result = worker("parket", id, "--reps", "1", "--warmup", "0")
+      assert_match reason, result["skipped"], id
+      refute result.key?("times_s"), id
+    end
+    assert_empty Dir.children(@out)
+  end
+
+  # The real writer, where the build has one: a landed case runs, says
+  # where it encodes, and its conversion estimate leaves no file.
+  def test_a_landed_case_runs_on_the_writer_of_this_build
+    timed = worker("parket", "WF.tiny.snappy", "--reps", "1")
+    assert_operator timed["bytes"], :>, 1000
+    assert_equal Bench.encoder_threads? ? "threads" : "inline", timed["encoders"]
+    check = worker("parket", "WF.tiny.default", "--check")
+    assert_equal Bench::WriteData.checksum(Bench::WriteData.shape("tiny")), check["checksum"]
+    # One row group of five column chunks: encodings, bytes, bytes decompressed.
+    assert_equal [5], check["chunks"].map(&:size)
+    assert(check["chunks"].first.all? { |encodings, bytes, raw| encodings.include?("rle") && bytes.positive? && raw.positive? })
+    %w[WF.tiny.aconv WF.tiny.cols.aconv WO.tiny].each do |id|
+      estimate = worker("parket", id, "--reps", "1")
+      assert_nil estimate["bytes"], id
+      assert_operator estimate["times_s"].first, :>, 0, id
+    end
+    assert_empty Dir.children(@out)
+  end
+
+  # In this process: the settings that keep a writer from handing off are
+  # those of the estimate's call alone.
+  def test_the_estimate_puts_the_settings_of_the_writer_back
+    before = Bench.write_tuning
+    refute_empty before
+    scan = Bench.find_case("WF.tiny.aconv").scans.fetch("parket")
+    assert_nil scan.run.call(File.join(@out, "x.parquet"), Bench::WriteData.row_slices(Bench::WriteData.shape("tiny")))
+    assert_equal before, Bench.write_tuning
+    assert_empty Dir.children(@out)
   end
 
   def test_the_probe_reports_the_ticker_and_the_spin_what_a_busy_thread_lost
@@ -174,6 +227,10 @@ class WriteWorkerTest < Minitest::Test
     conversion = worker("parket", "WF.tiny.conv", "--reps", "1", "--warmup", "0", env: env)
     assert_nil conversion["bytes"]
     assert_equal 1, conversion["times_s"].size
+    # The stand-in has the settings of the finished writer.
+    assert_equal "threads", timed["encoders"]
+    estimate = worker("parket", "WF.tiny.aconv", "--reps", "1", "--warmup", "0", env: env)
+    assert_nil estimate["bytes"]
   end
 end
 
@@ -205,6 +262,11 @@ class ParketWritesTest < Minitest::Test
       @rows.concat(columns.transpose)
       self
     end
+
+    def abort
+      @calls << :abort
+      nil
+    end
   end
 
   def setup
@@ -216,7 +278,10 @@ class ParketWritesTest < Minitest::Test
         block.call(recorder)
         :file
       end
-      define_method(:_write_tuning) { |**options| written << [:tuning, options] }
+      define_method(:_write_tuning) do |**options|
+        written << [:tuning, options]
+        { handoff_rows: 16_384 }
+      end
     end
     Parket.singleton_class.prepend(@stand_in)
   end
@@ -295,6 +360,30 @@ class ParketWritesTest < Minitest::Test
     assert_equal "/tmp/x.parquet", @written.last.first
     assert_equal 100, @recorder.rows.size
   end
+
+  # The estimate that needs no hook: one writer per piece of the input,
+  # under settings that never hand off, given up at the end of its block;
+  # and the settings put back whatever happens.
+  def test_a_conversion_estimate_gives_every_writer_up_before_anything_is_encoded
+    shape = Bench::WriteData.shape("tiny")
+    rows = Bench::WriteData.rows(shape)
+    slices = [rows.first(60), rows.last(40)]
+    scan = Bench::ParketWrites.unencoded(spec, "w.append_rows(part); ", "Array rows") { |w, part| w.append_rows(part) }
+    assert_equal "slices.each { |part| write(like snappy, threads: 0) { w.append_rows(part); w.abort } }, never handing off",
+                 scan.call
+    scan.run.call("/tmp/x.parquet", slices)
+    assert_equal [[:tuning, Bench::ParketWrites::NO_HANDOFF], ["/tmp/x.parquet"], ["/tmp/x.parquet"],
+                  [:tuning, { handoff_rows: 16_384 }]], @written.map { |first, second| first == :tuning ? [first, second] : [first] }
+    assert_equal %i[append_rows abort append_rows abort], @recorder.calls
+    assert_equal rows, @recorder.rows
+    options = @written[1].last
+    assert_equal [1 << 40, 1 << 40, 0], options.values_at(:row_group_rows, :row_group_bytes, :threads)
+
+    # With no append: as many writers, opened and given up.
+    @recorder.calls.clear
+    Bench::ParketWrites.unencoded(spec, "", "nothing").run.call("/tmp/x.parquet", slices)
+    assert_equal %i[abort abort], @recorder.calls
+  end
 end
 
 # benchmark/run.rb on write cases, end to end.
@@ -325,28 +414,28 @@ class WriteRunTest < Minitest::Test
   # no failure, and the run is sound.
   def test_a_write_case_runs_with_parquet_ruby_and_the_floor_while_parket_is_not_implemented
     Dir.mktmpdir do |dir|
-      out, err, status, result = run_writes(dir, "--only", "WF.tiny.snappy,WF.tiny.default,WF.tiny.conv",
+      out, err, status, result = run_writes(dir, "--only", "WF.pay20k.snappy,WF.pay20k.default,WF.pay20k.conv",
                                             env: WriteWorkerTest::NO_WRITER)
       assert status.success?, err + out
       assert_equal true, result["sound"]
       assert_empty result["failures"]
       like, default, conversion = result["cases"]
-      assert_equal [true, "WF", "tiny", "like", "snappy"], [like["writes"], *like["write"].values_at("kind", "shape", "run", "codec")]
+      assert_equal [true, "WF", "pay20k", "like", "snappy"], [like["writes"], *like["write"].values_at("kind", "shape", "run", "codec")]
 
       parket = results_of(like, "parket")
       assert_equal "skipped", parket["status"]
       assert_equal "NotImplementedError: Parket.write is not implemented in this build", parket["reason"]
       assert_equal "skipped", results_of(conversion, "parket")["status"]
-      assert_match(/^WF\.tiny\.snappy +parket +write\(like snappy\) \{ w\.append_rows\(rows\) \} +not implemented$/, out)
-      assert_match(/^WF\.tiny\.snappy +a 100-row file, append_rows, snappy +not implemented +\d/, out)
+      assert_match(/^WF\.pay20k\.snappy +parket +write\(like snappy\) \{ w\.append_rows\(rows\) \} +not implemented$/, out)
+      assert_match(/^WF\.pay20k\.snappy +a 20,000-row file, append_rows, snappy +not implemented +\d/, out)
       assert_includes out, "  parket: NotImplementedError: Parket.write is not implemented in this build\n" \
-                           "    WF.tiny.snappy, WF.tiny.default, WF.tiny.conv"
+                           "    WF.pay20k.snappy, WF.pay20k.default, WF.pay20k.conv"
       assert_includes out, "== No failed worker, no wrong or differing checksum"
 
       pq = results_of(like, "parquet-ruby")
       assert_equal %w[ok ok], pq.values_at("status", "check")
       assert_equal like["expected_checksum"], pq["checksum"]
-      assert_equal [100], pq["row_group_rows"]
+      assert_equal [20_000], pq["row_group_rows"]
       assert_operator pq["bytes"], :>, 1000
       assert_kind_of Hash, pq["gvl"]
 
@@ -356,12 +445,12 @@ class WriteRunTest < Minitest::Test
                    like["floors"].map { |floor| floor.values_at("case", "threads", "check") }
       assert_equal %w[one fixed], like["floors"].first.values_at("layout", "policy")
       assert_equal %w[rule sampled], default["floors"].first.values_at("layout", "policy")
-      assert_equal [[100]] * 2, like["floors"].map { |floor| floor["row_group_rows"] }
+      assert_equal [[20_000]] * 2, like["floors"].map { |floor| floor["row_group_rows"] }
       assert_nil like["write"]["floor_layout_from"]
       assert_operator like["ratios"]["parquet_ruby_x_floor"], :>, 2
       assert_operator like["ratios"]["parquet_ruby_bytes_over_floor"], :>, 1
       # parquet-ruby told nothing is its snappy case.
-      assert_equal "WF.tiny.snappy", default["ratios"]["parquet_ruby_from"]
+      assert_equal "WF.pay20k.snappy", default["ratios"]["parquet_ruby_from"]
       assert_operator default["ratios"]["parquet_ruby_x_floor"], :>, 2
       assert_empty Dir.children(File.join(dir, "out")), "every file was removed"
     end
@@ -385,8 +474,8 @@ class WriteRunTest < Minitest::Test
 
   # With a stand-in for the writer the parket side runs: its file gives the
   # floor its layout, it is checked against the closed form, and the
-  # ratios of the report are there. The matrix still says pending, which
-  # the report points out.
+  # ratios of the report are there. The matrix still says pending of the
+  # conversion-only run, which the report points out.
   def test_a_parket_side_that_runs_is_checked_copied_by_the_floor_and_compared
     Dir.mktmpdir do |dir|
       out, err, status, result = run_writes(dir, "--only", "WF.tiny.snappy,WF.tiny.snappy.t0,WF.tiny.default,WF.tiny.conv",
@@ -414,23 +503,40 @@ class WriteRunTest < Minitest::Test
       assert_nil results_of(conversion, "parket")["check"]
       assert_operator serial["ratios"]["parket_x_conversion_plus_floor"], :>, 0
       assert_includes out, "== Writing: parket against its own conversion plus the serial floor =="
-      assert_includes out, "  NOT PENDING WF.tiny.snappy: parket runs it, but the matrix still marks it pending; take " \
+      assert_includes out, "  NOT PENDING WF.tiny.conv: parket runs it, but the matrix still marks it pending; take " \
                            "the flag away in benchmark/write_cases.rb"
+      refute_includes out, "  NOT PENDING WF.tiny.snappy"
       refute_includes out, "== Decode threads"
       refute_includes out, "not implemented"
+      # The stand-in has encoder threads to its name: nothing is marked.
+      refute_includes out, "THIS BUILD ENCODES ON THE CALLING THREAD"
+      # The floor names the writer it stands for, as parket's file does.
+      assert_equal parket["created_by"], result.dig("stamp", "params", "floor_created_by")
+      assert_equal parket["created_by"], like["floors"].first["created_by"]
+      assert_includes out, "== Writing: parket's files against the floor's, chunk by chunk =="
+      assert_includes out, "== Writing: the gates (specification section 5), from the ratios of this run =="
+      assert_match(/^  G0t \(binds from CP1\): \d of 1 pass/, out)
       assert_empty Dir.children(File.join(dir, "out"))
     end
   end
 
   # `--own-layout`: the floor keeps to its own reading of the rules, so
-  # that parket's row groups and file size are held against it instead of
-  # being copied. The stand-in writes one row group of 100 rows, as the
-  # rule does, and a larger file than the floor's, which is noted.
+  # that parket's row groups, encodings and file size are held against it
+  # instead of being copied. The stand-in writes one row group of 100
+  # rows, as the rule does, but a dictionary in every column where the
+  # rule picks DELTA_BINARY_PACKED for the integers and PLAIN for the
+  # floats: the run says which chunks, and is not sound. Its file is
+  # larger than the floor's too, which is noted.
   def test_own_layout_holds_parket_s_file_against_the_floor_s_rules
     Dir.mktmpdir do |dir|
       out, err, status, result = run_writes(dir, "--only", "WF.tiny.default", "--impls", "parket,floor", "--own-layout",
                                             env: { "RUBYOPT" => "-r#{FAKE}" })
-      assert status.success?, err + out
+      assert_equal 1, status.exitstatus, err + out
+      assert_equal false, result["sound"]
+      assert_equal 1, result["failures"].size
+      assert_match(/\Aparket WF\.tiny\.default: 3 of its 5 column chunks are not encoded as the floor's, whose encodings were chosen by its own reading of the rules; the first: row group 0, column id: plain\+rle\+rle_dictionary in \d+ bytes \(\d+ decompressed\) against the floor's delta_binary_packed\+rle in \d+ \(\d+\)\z/,
+                   result["failures"].first)
+      assert_match(/^WF\.tiny\.default +5 +2 +\d +\d+ +row group 0, column id: /, out)
       kase = result["cases"].first
       assert_equal true, result.dig("stamp", "params", "own_layout")
       assert_nil kase["write"]["floor_layout_from"]
@@ -439,6 +545,11 @@ class WriteRunTest < Minitest::Test
       assert_operator kase["ratios"]["parket_bytes_over_floor"], :>, 1.01
       assert_includes out, "  BYTES OVER FLOOR WF.tiny.default: parket's file is"
       assert_includes out, "`wfloor`'s own reading of parket's rules (default): as --own-layout asks."
+      # The floor is told nothing of the file: it names the writer as the
+      # specification has it.
+      assert_match(/\Aparket version \S+ \(parquet-rs version \d+\.\d+\.\d+\)\z/,
+                   result.dig("stamp", "params", "floor_created_by"))
+      assert_includes out, "Against the floor's own reading of the writer's rules (--own-layout)"
     end
   end
 
@@ -561,7 +672,9 @@ class WriteReportTest < Minitest::Test
       checks: { %w[parquet-ruby WR.base.snappy] => check }.merge(checks),
       floors: { ["base", "like.snappy", 4, nil] => floor(0.05, 4), ["base", "like.snappy", 0, nil] => floor(0.14, 0) }.merge(floors),
       floor_checks: { ["base", "like.snappy", nil, nil] => { "checksum" => SUM, "schema" => SCHEMA } }.merge(floor_checks),
-      layouts: {}, failures: [], expected: ids.to_h { |id| [id, SUM] }
+      layouts: {}, failures: [],
+      # A run that leaves no file has nothing to be read back as.
+      expected: ids.to_h { |id| [id, (SUM unless Bench.find_case(id).write.conversion)] }
     }
     Bench::Report.new(cases, results, STAMP, OPTIONS)
   end
@@ -677,6 +790,141 @@ class WriteReportTest < Minitest::Test
     report = report(timed: { %w[parket WR.base.snappy] => timed(0.1) }, checks: { %w[parket WR.base.snappy] => parket })
     assert report.sound?
     assert_includes printed(report), "  BYTES OVER FLOOR WR.base.snappy: parket's file is 1.04x the floor's"
+  end
+
+  # One row group of the base shape: per column the encodings of the
+  # chunk, its bytes and its bytes decompressed.
+  CHUNKS = [[[%w[plain rle rle_dictionary], 5_000_000, 6_000_000]] * 5].freeze
+
+  # parket's side of WR.base.snappy with the chunks it wrote, against a
+  # floor whose file holds +theirs+.
+  def chunked(theirs, mine = CHUNKS, bytes: 25_900_000)
+    floor_checks = { ["base", "like.snappy", nil, nil] => { "checksum" => SUM, "schema" => SCHEMA, "chunks" => theirs } }
+    report(timed: { %w[parket WR.base.snappy] => timed(0.2) }, floor_checks: floor_checks,
+           checks: { %w[parket WR.base.snappy] => check(chunks: mine, bytes: bytes) })
+  end
+
+  def test_a_file_in_the_floor_s_encodings_and_bytes_chunk_by_chunk_is_counted
+    report = chunked(CHUNKS)
+    assert report.sound?
+    text = printed(report)
+    assert_includes text, "== Writing: parket's files against the floor's, chunk by chunk =="
+    assert_includes text, "1 of 1 files have every column chunk in the same encodings and the same bytes"
+    assert_includes text, "Whole files, parket's bytes less the floor's: 0 in 1 file."
+    refute_match(/^WR\.base\.snappy +5 +5 +/, text)
+  end
+
+  # Other bytes under the same encodings: the hand-offs fell elsewhere, or
+  # the pages were cut elsewhere. Listed, and no reason to distrust the run.
+  def test_a_chunk_of_other_bytes_is_listed
+    theirs = [CHUNKS.first.dup.tap { |group| group[3] = [%w[plain rle rle_dictionary], 5_000_100, 6_000_000] }]
+    report = chunked(theirs, bytes: 25_899_900)
+    assert report.sound?
+    text = printed(report)
+    assert_includes text, "0 of 1 files have every column chunk"
+    assert_includes text, "Whole files, parket's bytes less the floor's: -100 in 1 file."
+    assert_match(/^WR\.base\.snappy +5 +5 +4 +-100 +row group 0, column name: plain\+rle\+rle_dictionary in 5000000 bytes \(6000000 decompressed\) against the floor's plain\+rle\+rle_dictionary in 5000100 \(6000000\)$/,
+                 text)
+  end
+
+  # A floor that encodes a chunk otherwise is the floor of another file.
+  def test_a_chunk_the_floor_encodes_otherwise_is_unsound
+    theirs = [CHUNKS.first.dup.tap { |group| group[3] = [%w[plain rle], 7_000_000, 8_000_000] }]
+    report = chunked(theirs)
+    refute report.sound?
+    assert_equal ["parket WR.base.snappy: 1 of its 5 column chunks are not encoded as the floor's, whose encodings " \
+                  "were chosen by its own reading of the rules; the first: row group 0, column name: " \
+                  "plain+rle+rle_dictionary in 5000000 bytes (6000000 decompressed) against the floor's plain+rle in " \
+                  "7000000 (8000000)"], report.failures
+    assert_match(/^WR\.base\.snappy +5 +4 +4 +0 +row group 0, column name: /, printed(report))
+  end
+
+  # A timed parket result of a build that encodes where +encoders+ says.
+  def parket_timed(seconds, encoders)
+    timed(seconds).tap { |entry| entry[:rounds].first["encoders"] = encoders }
+  end
+
+  def estimated(encoders)
+    ids = %w[WR.base.snappy WR.base.snappy.t0 WR.base.aconv WO.base]
+    report(ids: ids,
+           timed: { %w[parket WR.base.snappy] => parket_timed(0.21, encoders),
+                    %w[parket WR.base.snappy.t0] => parket_timed(0.21, encoders),
+                    %w[parket WR.base.aconv] => parket_timed(0.075, encoders),
+                    %w[parket WO.base] => parket_timed(0.015, encoders) },
+           checks: { %w[parket WR.base.snappy] => check(bytes: 25_900_000),
+                     %w[parket WR.base.snappy.t0] => check(bytes: 25_900_000) })
+  end
+
+  # Without the conversion-only hook: the writers that are given up
+  # before anything is encoded, less as many that are given nothing.
+  def test_parket_is_set_against_its_conversion_estimate_plus_the_serial_floor
+    report = estimated("inline")
+    assert_empty report.failures
+    serial = report.instance_variable_get(:@summary)[1]
+    assert_equal %w[WR.base.aconv WO.base], serial[:write].values_at(:est, :open)
+    assert_in_delta 0.06, serial[:ratios][:conversion_est_s], 1e-9
+    # 123 writers of 16,384 rows: one of them is what a conversion-only
+    # run would open beside its conversion.
+    assert_in_delta 0.06 + (0.015 / 123), serial[:ratios][:conversion_only_est_s], 1e-9
+    assert_in_delta 0.21 / (0.06 + (0.015 / 123) + 0.14), serial[:ratios][:parket_x_estimate_plus_floor], 1e-9
+    assert_nil serial[:ratios][:parket_x_conversion_plus_floor]
+    text = printed(report)
+    assert_includes text, "== Writing: parket against an estimate of its conversion plus the serial floor =="
+    assert_match(/^WR\.base\.snappy\.t0 +210\.0 +60\.00 +30\.0 +6\.0 +0\.1220 +140\.0 +1\.05 +9\.88$/, text)
+    # The gates of the run: threads: 0, and the conversion per row.
+    assert_includes text, "  G0t (binds from CP1): 1 of 1 pass"
+    assert_includes text, "    closest WR.base.snappy.t0: x (conversion est. + serial floor) 1.05 (<= 1.30; pin 1.30)"
+    assert_includes text, "    closest WR.base.snappy: conversion ns per row (estimate) 30.00 (<= 57.00; pin 42.86)"
+    assert_includes text, "  G1 (binds from CP3): 1 of 1 pass"
+  end
+
+  # An estimate that is no time at all (the noise of two short runs) is none.
+  def test_an_estimate_that_is_not_positive_is_none
+    report = report(ids: %w[WR.base.snappy.t0 WR.base.aconv WO.base],
+                    timed: { %w[parket WR.base.snappy.t0] => timed(0.21), %w[parket WR.base.aconv] => timed(0.015),
+                             %w[parket WO.base] => timed(0.016) },
+                    checks: { %w[parket WR.base.snappy.t0] => check })
+    assert_nil report.instance_variable_get(:@summary).first[:ratios][:conversion_est_s]
+    refute_includes printed(report), "an estimate of its conversion"
+  end
+
+  # A build that encodes on the calling thread: the ratio to a floor on
+  # threads is marked, and the report says what the mark means.
+  def test_a_build_without_encoder_threads_is_marked_beside_its_ratios
+    text = printed(estimated("inline"))
+    assert_match(/^WR\.base\.snappy +append_rows\(rows\), snappy +210\.0 +2000\.0 +50\.00 +140\.0 +9\.52 .* 4\.20\* +1\.50 /, text)
+    assert_match(/^WR\.base\.snappy\.t0 +append_rows\(rows\), snappy, threads: 0 +210\.0 .* 1\.50 +1\.50 /, text)
+    assert_includes text, "* THIS BUILD ENCODES ON THE CALLING THREAD: it checks `threads:` and ignores it"
+    assert_includes text, "`parket x serial` is the ratio to read"
+
+    threads = printed(estimated("threads"))
+    assert_match(/^WR\.base\.snappy +append_rows\(rows\), snappy +210\.0 .* 4\.20 +1\.50 /, threads)
+    refute_includes threads, "THIS BUILD ENCODES ON THE CALLING THREAD"
+  end
+
+  # What the input does to a number is said where such a case ran.
+  def test_the_report_says_what_the_input_of_a_case_does_to_its_numbers
+    quiet = printed(report(timed: { %w[parket WR.base.snappy] => timed(0.2) },
+                           checks: { %w[parket WR.base.snappy] => check(bytes: 25_900_000) }))
+    refute_includes quiet, "each_slice"
+    refute_includes quiet, "scattered in the heap"
+
+    ids = %w[WR.base.snappy WR.base.s10k.snappy WR.basenull20.snappy]
+    floors = { ["basenull20", "like.snappy", 4, nil] => floor(0.07, 4), ["basenull20", "like.snappy", 0, nil] => floor(0.17, 0) }
+    floor_checks = { ["basenull20", "like.snappy", nil, nil] => { "checksum" => SUM, "schema" => SCHEMA } }
+    text = printed(report(ids: ids, floors: floors, floor_checks: floor_checks,
+                          timed: { %w[parket WR.base.s10k.snappy] => timed(0.22), %w[parket WR.basenull20.snappy] => timed(0.3) },
+                          checks: { %w[parket WR.base.s10k.snappy] => check(bytes: 25_900_000),
+                                    %w[parket WR.basenull20.snappy] => check(bytes: 25_900_000) }))
+    assert_includes text, "The `.s10k` cases time `rows.each_slice(10_000)` on parket's side"
+    assert_includes text, "which slices nothing: 1 case."
+    assert_includes text, "The rows of basenull20 are built while their closed form leaves garbage"
+  end
+
+  def test_a_type_the_build_cannot_write_yet_is_not_implemented
+    assert_equal "not implemented", Bench::Report.skip_word("NotImplementedError: Hash rows (step A5): TypeError: row 0")
+    assert_equal "not implemented", Bench::Report.skip_word('Parket::UnsupportedError: column "amount": "decimal(12, 2)"')
+    assert_equal "skipped", Bench::Report.skip_word("Bench::NoDecodeThreads: no thread")
   end
 
   # A stream case beside the loops that build its rows: parket beside the

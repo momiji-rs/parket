@@ -31,6 +31,13 @@
 //! the extension's reading of a rule shows up as a difference between the
 //! two files and not as an agreement between two copies.
 //!
+//! The footer is the writer's too, as far as the specification says what it
+//! holds: the root of the schema is named `schema`, there is no
+//! `ARROW:schema`, and `--created-by` names the writer the floor stands
+//! for. With those, the file of a writer that follows the rules is the
+//! floor's file byte for byte, and any other size is a difference in what
+//! was written.
+//!
 //! `--threads 1` encodes on the calling thread, column chunk after column
 //! chunk. `--threads K` runs K threads over the (row group, column) tasks
 //! of the file, and the calling thread appends each finished row group to
@@ -45,7 +52,7 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::{make_array, Array, ArrayRef, Decimal128Array, Decimal64Array};
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use parket_bench::shapes::{self, Shape};
 use parket_bench::Res;
@@ -71,6 +78,7 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   wfloor --shape <name> [--rows <n>] [--run like|default] [--codec snappy|zstd|none]
          [--rg-rows <n> | --like <file.parquet>] [--threads <k>]
+         [--created-by <text>]
          [--reps <n>] [--warmup <n>] [--out <dir>] [--keep <file.parquet>] [--plan]
   wfloor --list
 
@@ -87,6 +95,8 @@ const USAGE: &str = "usage:
              this file's footer; it must hold the shape's columns and rows
   --threads  1 encodes on the calling thread (the default); K runs K threads
              over the (row group, column) tasks
+  --created-by  what the footer names as the writer: the name of the writer
+             the floor stands for, so that the two footers are of one length
   --reps     timed reps (default 5); a rep is the mean of as many calls as
              fill 50 ms
   --warmup   untimed calls before them (default 1); 0 also turns the
@@ -113,7 +123,8 @@ const ROW_GROUP_BYTES: usize = 64 << 20;
 /// The rows of a row group's first hand-off that the default run looks at
 /// to choose the encoding of a column chunk.
 const SAMPLE_ROWS: usize = 8192;
-/// A string column keeps its dictionary on a sample shorter than this.
+/// A string column keeps its dictionary where the first hand-off of its row
+/// group has fewer rows than this.
 const MIN_SAMPLE: usize = 4096;
 
 /// A write shorter than this is repeated inside one rep until the rep is
@@ -124,7 +135,12 @@ const MAX_INNER: usize = 10_000;
 const CALIBRATION_PASSES: usize = 3;
 const REP_LONG_ENOUGH: f64 = 0.8;
 
+/// What the footer names as its writer unless `--created-by` says otherwise.
 const CREATED_BY: &str = "parket-bench wfloor";
+/// The name of the root of the Parquet schema, as the specification of the
+/// writer has it (`schema_root("schema")`), and not arrow-rs's own
+/// `arrow_schema`: six bytes of every footer.
+const SCHEMA_ROOT: &str = "schema";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Run {
@@ -234,8 +250,8 @@ enum Width {
 
 struct Measure {
     width: Width,
-    /// A column with a null anywhere carries one bit per row.
-    nulls: bool,
+    /// Where the column is null, if it is anywhere.
+    nulls: Option<NullBuffer>,
 }
 
 impl Measure {
@@ -254,7 +270,10 @@ impl Measure {
         };
         Ok(Measure {
             width,
-            nulls: array.null_count() > 0,
+            nulls: array
+                .nulls()
+                .filter(|nulls| nulls.null_count() > 0)
+                .cloned(),
         })
     }
 
@@ -272,7 +291,24 @@ impl Measure {
             Width::Fixed(width) => width * rows,
             Width::Bytes(offsets) => (offsets[to] - offsets[from]) as usize + 4 * rows,
         };
-        values + if self.nulls { rows.div_ceil(8) } else { 0 }
+        values
+            + if self.null_in(from, to) {
+                rows.div_ceil(8)
+            } else {
+                0
+            }
+    }
+
+    /// Whether a row of `from..to` is null. The validity of a column is a
+    /// bitmap that a writer allocates at the first null it is given, and
+    /// what it holds starts anew at every hand-off: so rows count a bit
+    /// each from the hand-off's first row once one of them is null, and
+    /// nothing in a hand-off without a null, whatever the rest of the
+    /// column holds.
+    fn null_in(&self, from: usize, to: usize) -> bool {
+        self.nulls
+            .as_ref()
+            .is_some_and(|nulls| nulls.slice(from, to - from).null_count() > 0)
     }
 }
 
@@ -410,13 +446,21 @@ fn direct_encoding(data_type: &DataType) -> Encoding {
 /// Whether the default run gives a column chunk a dictionary, from the
 /// first hand-off of its row group.
 ///
-/// A column of bytes keeps its dictionary unless the sample is 4,096 values
-/// or more and at most a tenth of them repeat an earlier one. A fixed-width
-/// column takes one if at most half of the values looked at, every fourth
-/// one, are distinct. A boolean never does. The sample is the first 8,192
-/// rows, and a null in it is not a value.
+/// A column of bytes keeps its dictionary unless the hand-off is 4,096 rows
+/// or more and at most a tenth of the values looked at repeat an earlier
+/// one. A fixed-width column takes one if at most half of the values looked
+/// at, every fourth one, are distinct. A boolean never does. The sample is
+/// the first 8,192 rows, and a null in it is not a value.
+///
+/// The 4,096 are rows of the hand-off (the specification's `n`), nulls
+/// included, and not the values the sample finds in it: a hand-off of 4,500
+/// rows of which a fifth are null is long enough to be looked at.
 fn wants_dictionary(first: &ArrayRef) -> bool {
     let rows = first.len().min(SAMPLE_ROWS);
+    let bytes = matches!(first.data_type(), DataType::Utf8 | DataType::Binary);
+    if bytes && first.len() < MIN_SAMPLE {
+        return true;
+    }
     match first.data_type() {
         DataType::Boolean => false,
         DataType::Utf8 => {
@@ -464,9 +508,6 @@ fn fixed_width(data_type: &DataType) -> Option<usize> {
 /// the repeat that decides it.
 fn repeats<'a>(values: impl Iterator<Item = &'a [u8]>) -> bool {
     let values: Vec<&[u8]> = values.collect();
-    if values.len() < MIN_SAMPLE {
-        return true;
-    }
     let allowed = values.len() / 10;
     let mut seen = HashSet::with_capacity(values.len());
     let mut repeated = 0;
@@ -597,6 +638,8 @@ struct Options {
     rg_rows: Option<usize>,
     like: Option<PathBuf>,
     threads: usize,
+    /// `--created-by`.
+    created_by: Option<String>,
 }
 
 fn plan(table: &Table, options: &Options) -> Res<Plan> {
@@ -653,7 +696,7 @@ fn plan(table: &Table, options: &Options) -> Res<Plan> {
     }
     let properties = |dictionary: bool| {
         let mut builder = WriterProperties::builder()
-            .set_created_by(CREATED_BY.to_string())
+            .set_created_by(options.created_by.clone().unwrap_or(CREATED_BY.to_string()))
             .set_writer_version(WriterVersion::PARQUET_1_0)
             .set_compression(options.codec.compression());
         for (field, encoding) in fields.iter().zip(&direct) {
@@ -667,6 +710,7 @@ fn plan(table: &Table, options: &Options) -> Res<Plan> {
     // No `ARROW:schema` goes into the file: the schema is converted here
     // and handed to the file writer, which knows nothing of Arrow.
     let root = ArrowSchemaConverter::new()
+        .schema_root(SCHEMA_ROOT)
         .convert(&table.schema)?
         .root_schema_ptr();
     Ok(Plan {
@@ -1280,6 +1324,7 @@ fn run(args: &[String]) -> Res<()> {
     let mut rg_rows = None;
     let mut like = None;
     let mut threads = 1;
+    let mut created_by = None;
     let mut reps = 5;
     let mut warmup = 1;
     let mut out = std::env::temp_dir();
@@ -1308,6 +1353,9 @@ fn run(args: &[String]) -> Res<()> {
             "--rg-rows" => rg_rows = Some(count("--rg-rows", args.next(), 1)?),
             "--like" => like = Some(PathBuf::from(args.next().ok_or("--like takes a path")?)),
             "--threads" => threads = count("--threads", args.next(), 1)?,
+            "--created-by" => {
+                created_by = Some(args.next().ok_or("--created-by takes a text")?.clone())
+            }
             "--reps" => reps = count("--reps", args.next(), 1)?,
             "--warmup" => warmup = count("--warmup", args.next(), 0)?,
             "--out" => out = PathBuf::from(args.next().ok_or("--out takes a directory")?),
@@ -1344,6 +1392,7 @@ fn run(args: &[String]) -> Res<()> {
         rg_rows,
         like,
         threads,
+        created_by,
     };
 
     let table = Table::build(&shape);
@@ -1402,6 +1451,7 @@ mod tests {
             rg_rows: None,
             like: None,
             threads,
+            created_by: None,
         }
     }
 
@@ -1565,9 +1615,48 @@ mod tests {
         assert!(sample("base", 20_000, 4), "five labels");
         // 20,000 values drawn 8,192 times: more than a tenth are repeats.
         assert!(sample("strmid", 20_000, 0));
-        // Fewer than 4,096 values say too little to give a dictionary up.
+        // Fewer than 4,096 rows say too little to give a dictionary up.
         assert!(sample("base", 4_000, 3));
         assert!(!sample("base", 4_096, 3));
+        // Rows, not values: of 4,500 rows a fifth are null, and the 3,600
+        // names that are left are looked at all the same.
+        assert!(!sample("basenull20", 4_500, 3));
+        assert!(sample("basenull20", 4_500, 4));
+    }
+
+    /// The validity of a column counts from the hand-off's first row once
+    /// a row of it is null, and not at all before that.
+    #[test]
+    fn a_bit_per_row_is_counted_where_a_hand_off_holds_a_null() {
+        let plain = Table::build(&shape("base", 2_000));
+        let id = Measure::of(&plain.columns[0]).expect("a measure");
+        assert_eq!(id.raw(0, 2_000), 16_000, "nullable, and never null");
+        let nulls = Table::build(&shape("basenull20", 2_000));
+        let column = &nulls.columns[0];
+        let first = (0..2_000).find(|row| column.is_null(*row)).expect("a null");
+        let id = Measure::of(column).expect("a measure");
+        assert_eq!(id.raw(0, first), 8 * first, "no null yet");
+        assert_eq!(
+            id.raw(0, first + 1),
+            8 * (first + 1) + (first + 1).div_ceil(8)
+        );
+    }
+
+    #[test]
+    fn the_footer_names_the_root_and_the_writer_it_is_told() {
+        let table = Table::build(&shape("tiny", 100));
+        let dir = scratch("footer");
+        let path = dir.join("named.parquet");
+        let mut asked = options(Run::Default, 1);
+        asked.created_by = Some("parket version 9.9.9 (parquet-rs version 1.2.3)".to_string());
+        let meta = write(&table, &plan(&table, &asked).expect("a plan"), &path).expect("a file");
+        let file = meta.file_metadata();
+        assert_eq!(
+            file.created_by(),
+            Some("parket version 9.9.9 (parquet-rs version 1.2.3)")
+        );
+        assert_eq!(file.schema_descr().root_schema().name(), "schema");
+        std::fs::remove_dir_all(dir).expect("scratch removed");
     }
 
     #[test]

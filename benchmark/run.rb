@@ -192,6 +192,8 @@ module Bench
       files = read_files
       stamp = stamp_before(files)
       run_layouts
+      # Known once parket has written its first file.
+      stamp[:params][:floor_created_by] = @created_by if @created_by
       @options.rounds.times { |round| run_round(round) }
       run_checks
       stamp[:loadavg_after] = loadavg
@@ -371,12 +373,29 @@ module Bench
           progress("layout", kase.id, impl, Report.skip_word(check["skipped"]))
         else
           @checks[key] = check
+          @created_by ||= floor_created_by(check) if impl == "parket"
           # `--own-layout` holds parket's file against the rules as the
           # floor reads them, instead of handing the floor the file.
           @layouts[kase.id] = path unless impl == "parket" && @options.own_layout
           progress("layout", kase.id, impl, "#{check['row_group_rows'].size} row groups, #{check['bytes']} bytes")
         end
       end
+    end
+
+    # What the floors of this run name as their writer in the footer: the
+    # writer they stand for. A footer names its writer in full, parket's in
+    # 48 bytes and `wfloor`'s own in 19, and on a file of a hundred rows
+    # that difference alone is more than the bytes a floor is held to.
+    #
+    # The floor is told what parket's file says. Under `--own-layout` it
+    # is told nothing of that file: the name is put together here as the
+    # specification of the writer has it, `parket version X (parquet-rs
+    # version Y)`, so that a writer that names itself otherwise shows up
+    # as a difference in bytes.
+    def floor_created_by(check)
+      return check["created_by"] unless @options.own_layout
+
+      "parket version #{check['impl_version']} (parquet-rs version #{crate_versions(%w[parquet])['parquet']})"
     end
 
     # The implementation whose file the floor of a write case copies its
@@ -451,7 +470,7 @@ module Bench
         entry = (@floors[key] ||= { status: "ok", rounds: [], rss_kb: [] })
         next if entry[:rounds].size > round || entry[:status] != "ok"
 
-        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id]),
+        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id], @created_by),
                    "--reps", @options.reps.to_s, "--warmup", @options.warmup.to_s, "--out", @options.out_dir]
         out, err, ok, rss = @launcher.measure(*@launcher.plain(*command))
         result = parse(out) if ok
@@ -531,7 +550,8 @@ module Bench
 
         @floor_checks[checked] = nil
         path = File.join(kept, "floor-#{kase.shape}-#{name}.parquet")
-        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id]), "--keep", path]
+        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id], @created_by),
+                   "--keep", path]
         label = ["wfloor", "#{kase.shape}:#{name}", "--keep"]
         _out, err, ok = @launcher.capture(*@launcher.plain(*command))
         next fail_worker({}, label, err) unless ok
@@ -635,9 +655,11 @@ module Bench
 
     # How a skip is named: a case whose feature the build does not have yet
     # is "not implemented", which is not the same as one that was passed
-    # over on this machine.
+    # over on this machine. A build says so with NotImplementedError or,
+    # of a type it cannot write or read yet, with Parket::UnsupportedError,
+    # which the worker lets pass for a pending case only.
     def self.skip_word(reason)
-      reason.to_s.start_with?("NotImplementedError") ? "not implemented" : "skipped"
+      reason.to_s.start_with?("NotImplementedError", "Parket::UnsupportedError") ? "not implemented" : "skipped"
     end
 
     def self.ms(seconds)
@@ -1152,9 +1174,11 @@ module Bench
         next unless ratio && ratio < 0.97
 
         floor = kase[:floors].first
-        "  BELOW FLOOR #{kase[:id]}: parket takes #{Report.ratio(ratio)}x the time of the arrow-rs decode it wraps " \
+        # A write wraps an encode, and has no plan the floor could exceed.
+        work, more = kase[:writes] ? %w[encode encoded] : %w[decode decoded]
+        "  BELOW FLOOR #{kase[:id]}: parket takes #{Report.ratio(ratio)}x the time of the arrow-rs #{work} it wraps " \
           "(#{floor[:call]}, #{on_threads(floor_workers(floor))}); the " \
-          "floor does more than parket's plan, parket decoded on more threads than the floor, or the run was too " \
+          "floor does more than parket's plan, parket #{more} on more threads than the floor, or the run was too " \
           "noisy to say"
       end
     end

@@ -5,6 +5,8 @@
 # case, what makes a write comparison unfair, and the tables. `run.rb` mixes
 # it into the report.
 
+require_relative "write_gates"
+
 module Bench
   module WriteReport
     # A parket file may be this much larger than the floor's and still be
@@ -25,6 +27,7 @@ module Bench
              end
       { kind: write.kind, shape: write.shape, data: write.data, run: write.run, codec: write.codec,
         rg_rows: write.rg_rows, flush: write.flush, conversion: write.conversion ? true : false, conv: write.conv,
+        estimate: write.estimate ? true : nil, est: write.est, open: write.open,
         enum: write.enum, bundle: kase.bundle, schema: write.shape_of.columns, rows: write.shape_of.rows,
         floor_layout_from: from }.compact
     end
@@ -36,7 +39,8 @@ module Bench
       { bytes: check["bytes"] || rounds.last["bytes"], first_s: rounds.filter_map { |round| round["first_s"] }.min,
         bigdecimal: rounds.first["bigdecimal"], row_group_rows: check["row_group_rows"], schema: check["schema"],
         compression: check["compression"], dictionary_groups: check["dictionary_groups"],
-        encodings: check["encodings"], created_by: check["created_by"], spin: check["spin"] }.compact
+        encodings: check["encodings"], chunks: check["chunks"], created_by: check["created_by"],
+        encoders: rounds.first["encoders"], spin: check["spin"] }.compact
     end
 
     # +threads+ is the `threads:` of parket the floor stands for: 0 and 1
@@ -55,7 +59,8 @@ module Bench
         bytes_seen: rounds.map { |round| round["bytes"] }.uniq, columns: first["columns"],
         first_s: rounds.filter_map { |round| round["first_s"] }.min, inner: rounds.map { |round| round["inner"] },
         rss_peak_mb: peak && (peak / 1024.0).round(1), checksum: check && check["checksum"], check: verdict,
-        schema: check && check["schema"] }.compact.merge(stats(rounds.map { |round| round["times_s"] }))
+        schema: check && check["schema"], chunks: check && check["chunks"],
+        created_by: check && check["created_by"] }.compact.merge(stats(rounds.map { |round| round["times_s"] }))
     end
 
     # How a write floor encoded, for the detail table.
@@ -96,7 +101,9 @@ module Bench
     #   stands beside the loop its caller writes, parquet-ruby beside that
     #   loop behind the Enumerator it is handed;
     # * `x (conversion + floor)`: parket over its own conversion-only run
-    #   plus the serial floor, which is what is left for it to lose.
+    #   plus the serial floor, which is what is left for it to lose;
+    # * `x (conversion est. + floor)`: the same against the estimate of
+    #   the conversion that needs no hook of the build (`conversion_estimate`).
     def write_ratios(kase)
       parket = ok_result(kase, "parket")
       pq = parquet_ruby_of(kase)
@@ -105,6 +112,12 @@ module Bench
       loop_s = ok_result(kase, "ruby")&.dig(:best_s)
       enum_s = ok_result(summary_of(kase.dig(:write, :enum)), "ruby")&.dig(:best_s)
       conversion = ok_result(summary_of(kase.dig(:write, :conv)), "parket")&.dig(:best_s)
+      estimate = conversion_estimate(kase)
+      # The conversion-only run the estimate stands for: with the one
+      # file such a run opens.
+      opened = ok_result(summary_of(kase.dig(:write, :open)), "parket")&.dig(:best_s)
+      writers = kase[:write][:est] ? WriteGates.estimate_writers(kase[:write][:shape], kase[:write][:rows]) : nil
+      only = WriteGates.conversion_only_estimate(estimate, opened, writers)
       {
         parket_x_serial_floor: over(parket&.dig(:best_s), serial),
         parquet_ruby_x_serial_floor: over(pq&.dig(:best_s), serial),
@@ -114,9 +127,23 @@ module Bench
         parket_x_ruby_plus_floor: (over(parket[:best_s], loop_s + serial) if parket && loop_s && serial),
         parquet_ruby_x_ruby_plus_floor: (over(pq[:best_s], enum_s + serial) if pq && enum_s && serial),
         parket_x_conversion_plus_floor: (over(parket[:best_s], conversion + serial) if parket && conversion && serial),
-        conversion_s: conversion, ruby_loop_s: loop_s, enumerator_loop_s: enum_s,
+        parket_x_estimate_plus_floor: (over(parket[:best_s], only + serial) if parket && only && serial),
+        conversion_s: conversion, conversion_est_s: estimate, conversion_only_est_s: only, ruby_loop_s: loop_s,
+        enumerator_loop_s: enum_s,
         parket_rss_over_loop_mb: rss_over_loop(kase, parket), parquet_ruby_rss_over_loop_mb: rss_over_loop(kase, pq)
       }
+    end
+
+    # The estimate of what parket spends converting the values of a case,
+    # without a hook of the build: the time of writers that are given the
+    # same input a hand-off's worth each, never hand off and are given up
+    # (the `.aconv` case of the call and data), less the time of as many
+    # writers that are given nothing (the WO case of the shape). nil where
+    # either did not run, or where the difference is no time at all.
+    def conversion_estimate(kase)
+      filled = ok_result(summary_of(kase.dig(:write, :est)), "parket")&.dig(:best_s)
+      empty = ok_result(summary_of(kase.dig(:write, :open)), "parket")&.dig(:best_s)
+      filled && empty && filled > empty ? filled - empty : nil
     end
 
     # What a stream write adds to the peak of the process that only builds
@@ -135,7 +162,8 @@ module Bench
     # layout it is compared under, or whose file nobody read back.
     def write_faults
       @summary.select { |kase| kase[:writes] }.flat_map do |kase|
-        wrong_schemas(kase) + unlike_layouts(kase) + unlike_properties(kase) + floor_faults(kase)
+        wrong_schemas(kase) + unlike_layouts(kase) + unlike_properties(kase) + unlike_chunks(kase) +
+          floor_faults(kase)
       end.uniq
     end
 
@@ -188,6 +216,55 @@ module Bench
 
     def rows_text(rows)
       rows.size > 6 ? "#{rows.first(3).join(', ')}, ... (#{rows.size} groups)" : rows.join(", ")
+    end
+
+    # parket's file against the floor's, column chunk by column chunk, or
+    # nil where either was not read back or their row groups differ (which
+    # `unlike_layouts` reports): how many chunks there are, how many are
+    # encoded alike, how many are the same bytes compressed and
+    # decompressed, and the first chunk that is not.
+    #
+    # The same bytes is the evidence that goes furthest. A column writer
+    # that is handed the same values in the same pieces under the same
+    # properties writes the same pages, so equal bytes in every chunk say
+    # that the hand-offs fell at the same rows; the file says nothing else
+    # of where they fell.
+    def chunk_comparison(kase)
+      parket = ok_result(kase, "parket")
+      floor = kase[:floors].first
+      mine = parket && parket[:chunks]
+      theirs = floor && floor[:chunks]
+      return nil unless mine && theirs && parket[:row_group_rows] == floor[:row_group_rows]
+
+      pairs = mine.each_with_index.flat_map do |group, index|
+        group.each_with_index.map { |chunk, column| [index, column, chunk, theirs[index][column]] }
+      end
+      unlike = pairs.reject { |_group, _column, a, b| a[0] == b[0] }
+      other_bytes = pairs.reject { |_group, _column, a, b| a == b }
+      { chunks: pairs.size, encoded_alike: pairs.size - unlike.size, same_bytes: pairs.size - other_bytes.size,
+        first_unlike: unlike.first, first_other_bytes: (other_bytes - unlike).first,
+        file_bytes: parket[:bytes] - floor[:bytes] }
+    end
+
+    def chunk_name(kase, found)
+      group, column, mine, theirs = found
+      name = kase[:write][:schema][column][0]
+      "row group #{group}, column #{name}: #{mine[0].join('+')} in #{mine[1]} bytes (#{mine[2]} decompressed) " \
+        "against the floor's #{theirs[0].join('+')} in #{theirs[1]} (#{theirs[2]})"
+    end
+
+    # A floor that encodes a column chunk otherwise than parket did is the
+    # floor of another file. Where the floor copied parket's file it did
+    # not copy it; where it went by its own reading of the rules
+    # (`--own-layout`), the two readings differ, which is what that run is
+    # there to find.
+    def unlike_chunks(kase)
+      found = chunk_comparison(kase)
+      return [] unless found && found[:first_unlike]
+
+      how = @layouts[kase[:id]] ? "copied from that file" : "chosen by its own reading of the rules"
+      ["parket #{kase[:id]}: #{found[:chunks] - found[:encoded_alike]} of its #{found[:chunks]} column chunks are " \
+       "not encoded as the floor's, whose encodings were #{how}; the first: #{chunk_name(kase, found[:first_unlike])}"]
     end
 
     COMPRESSION = { "snappy" => "snappy", "zstd" => "zstd", "none" => "uncompressed" }.freeze
@@ -254,8 +331,9 @@ module Bench
       cases = @summary.select { |kase| kase[:writes] }
       return [] if cases.empty?
 
-      [write_times(cases), write_files(cases), write_costs(cases), write_streams(cases), write_conversions(cases),
-       write_threads, write_contention(cases), write_legend(cases)]
+      [write_times(cases), write_files(cases), write_chunks(cases), write_costs(cases), write_streams(cases),
+       write_conversions(cases), write_estimates(cases), write_threads, write_contention(cases), write_gates(cases),
+       write_legend(cases)]
     end
 
     def bytes_text(bytes)
@@ -284,11 +362,14 @@ module Bench
 
         ratios = kase[:ratios]
         floor = kase[:floors].first
+        # Not like for like: parket encoded on the calling thread, the
+        # floor of this column on threads.
+        unlike = ratios[:parket_x_floor] && inline?(kase) && floor[:workers].to_i.positive? ? "*" : ""
         rows << [kase[:id], kase[:title], time_text(ok_result(kase, "parket")) || skip_word(kase, "parket"),
                  parquet_ruby_text(kase), floor ? Report.ms(floor[:best_s]) : "-",
                  ratios[:serial_floor_s] ? Report.ms(ratios[:serial_floor_s]) : "-",
                  Report.ratio(ratios[:parquet_ruby_over_parket]), shape_word(kase),
-                 Report.ratio(ratios[:parket_x_floor]), Report.ratio(ratios[:parket_x_serial_floor]),
+                 "#{Report.ratio(ratios[:parket_x_floor])}#{unlike}", Report.ratio(ratios[:parket_x_serial_floor]),
                  Report.ratio(ratios[:parquet_ruby_x_floor]), Report.ratio(ratios[:parquet_ruby_x_serial_floor])]
       end
       return [] if rows.size == 1
@@ -301,7 +382,29 @@ module Bench
        "case gives parket",
        "(#{Bench.default_threads} where it names none), `serial floor` on one. A time in brackets is borrowed from " \
        "the case named: parquet-ruby has",
-       "one way to write rows, no thread option, and told nothing it writes what the snappy case tells it to."]
+       "one way to write rows, no thread option, and told nothing it writes what the snappy case tells it to.",
+       *inline_note(cases)]
+    end
+
+    # Whether parket's side of the case ran in a build that encodes on the
+    # calling thread whatever `threads:` says.
+    def inline?(kase)
+      ok_result(kase, "parket")&.dig(:encoders) == "inline"
+    end
+
+    # Said under the times, because it changes what two of their columns
+    # mean: a build without encoder threads runs a case at the default
+    # threads and its `.t0` twin through the same code, and its time
+    # beside a floor on threads is no like-for-like ratio.
+    def inline_note(cases)
+      return [] unless cases.any? { |kase| inline?(kase) }
+
+      ["* THIS BUILD ENCODES ON THE CALLING THREAD: it checks `threads:` and ignores it (it has no encoder threads " \
+       "yet), so a case at the default",
+       "  threads and its `.t0` twin ran the same code, and are two measurements of one thing. `parket x floor` with " \
+       "a * sets that against a floor",
+       "  on #{Bench.default_threads} threads, which is not like for like: `parket x serial` is the ratio to read, " \
+       "and the one the gates of this build are judged by."]
     end
 
     def write_files(cases)
@@ -406,6 +509,88 @@ module Bench
        "Conversion only is the same call with the encoders switched off (`Parket._write_tuning(encode: false)`)."]
     end
 
+    # parket's files held to the floor's, column chunk by column chunk:
+    # how many are the floor's bytes in every chunk, and each that is not.
+    def write_chunks(cases)
+      compared = cases.filter_map { |kase| (found = chunk_comparison(kase)) && [kase, found] }
+      return [] if compared.empty?
+
+      same = compared.select { |_kase, found| found[:same_bytes] == found[:chunks] }
+      rows = [["case", "column chunks", "encoded alike", "same bytes", "file bytes over the floor's",
+               "first chunk that differs"]]
+      (compared - same).each do |kase, found|
+        first = found[:first_unlike] || found[:first_other_bytes]
+        rows << [kase[:id], found[:chunks].to_s, found[:encoded_alike].to_s, found[:same_bytes].to_s,
+                 found[:file_bytes].to_s, chunk_name(kase, first)]
+      end
+      sizes = compared.map { |_kase, found| found[:file_bytes] }.tally.sort_by { |_bytes, count| -count }
+      how = if @options.own_layout
+              "the floor's own reading of the writer's rules (--own-layout): row groups, hand-offs and encodings " \
+                "from the specification, nothing from parket's file"
+            else
+              "floors that copied the row groups and each chunk's encodings from parket's file, and cut the " \
+                "hand-offs by their own reading of the rule"
+            end
+      ["== Writing: parket's files against the floor's, chunk by chunk ==",
+       "Against #{how}.",
+       "#{same.size} of #{compared.size} files have every column chunk in the same encodings and the same bytes, " \
+       "compressed and decompressed, as the floor's:",
+       "a column writer writes the same pages only for the same values in the same pieces, so their hand-offs " \
+       "fell at the same rows.",
+       "Whole files, parket's bytes less the floor's: " \
+       "#{sizes.map { |bytes, count| "#{bytes} in #{count} #{count == 1 ? 'file' : 'files'}" }.join(', ')}.",
+       *(rows.size > 1 ? table(rows, right: [1, 2, 3, 4]) : [])]
+    end
+
+    # parket against the conversion estimate plus the serial floor: what a
+    # build without the conversion-only hook can be held to.
+    def write_estimates(cases)
+      rows = [["case", "parket ms", "conversion est. ms", "ns per row", "ns per cell", "one empty writer ms",
+               "serial floor ms", "x (est. + floor)", "left over ms"]]
+      cases.each do |kase|
+        ratios = kase[:ratios]
+        parket = ok_result(kase, "parket")
+        estimate = ratios[:conversion_est_s]
+        only = ratios[:conversion_only_est_s]
+        serial = ratios[:serial_floor_s]
+        next unless parket && estimate && only && serial
+
+        per_row = estimate / kase[:write][:rows] * 1e9
+        rows << [kase[:id], Report.ms(parket[:best_s]), Report.ms(estimate), format("%.1f", per_row),
+                 format("%.1f", per_row / kase[:write][:schema].size), Report.ms(only - estimate), Report.ms(serial),
+                 Report.ratio(ratios[:parket_x_estimate_plus_floor]),
+                 Report.ms(parket[:best_s] - only - serial)]
+      end
+      return [] if rows.size == 1
+
+      ["== Writing: parket against an estimate of its conversion plus the serial floor ==",
+       *table(rows, right: [1, 2, 3, 4, 5, 6, 7, 8]),
+       "The estimate needs no hook of the build: the input of the case is appended a hand-off's worth at a time, " \
+       "each to a writer of its own",
+       "that never hands off (`_write_tuning`) and is given up at the end of its block, so nothing is encoded " \
+       "(the `.aconv` case); less the time",
+       "of as many writers that are opened and given up with no row (the WO case of the shape). It is a little " \
+       "high: the builders of a new",
+       "writer grow as they fill, where those of a writer that has handed off start at their last size. `x (est. + " \
+       "floor)` sets",
+       "parket against the conversion-only run the gates name, which opens a file and ends it as every write " \
+       "does: the estimate plus one",
+       "of the empty writers, plus the serial floor. `left over` is parket's time less those three."]
+    end
+
+    # The gates of the specification that this run can be judged by.
+    def write_gates(cases)
+      verdicts = WriteGates.judge(cases)
+      return [] if verdicts.empty?
+
+      ["== Writing: the gates (specification section 5), from the ratios of this run ==",
+       *WriteGates.lines(verdicts),
+       "A gate is judged where both sides of its ratio ran. `pin` is the threshold proposed for later runs: " \
+       "#{WriteGates::PIN} of the measured ratio,",
+       "and never looser than the table's. G1 to G6 are judged with #{(WriteGates::TOLERANCE * 100).round}% of " \
+       "room. `ruby benchmark/write_gates.rb --pin FILE RESULT.json` writes them out."]
+    end
+
     # What `threads:` buys a write, per call and run.
     def write_threads
       rows = [["case", "threads:", "parket ms", "x faster than threads: 0", "floor", "floor ms", "x floor"]]
@@ -468,6 +653,35 @@ module Bench
        *by_input.map { |text, found| "    #{text}: #{found.join(', ')}" }]
     end
 
+    # The shapes whose rows are built while their closed form leaves
+    # garbage behind (`Oracle.h` makes a Bignum or two per call): the nulls
+    # of basenull20, the values of strmid, the offsets of the long texts.
+    SCATTERED = %w[basenull20 strmid fatrow str1k blob].freeze
+
+    # What the input of some cases does to their numbers, beyond what the
+    # two gems are handed: said where such a case was measured.
+    def input_notes(cases)
+      measured = cases.select { |kase| ok_result(kase, "parket") && !kase[:write][:conversion] }
+      lines = []
+      sliced = measured.select { |kase| kase[:id].include?(".s10k.") }
+      unless sliced.empty?
+        lines << "  The `.s10k` cases time `rows.each_slice(10_000)` on parket's side, which Ruby does a row at a " \
+                 "time (20 to 40 ms for two million rows here);"
+        lines << "    parquet-ruby's time beside them is that of its one `write_rows` call, which slices nothing: " \
+                 "#{sliced.size} #{sliced.size == 1 ? 'case' : 'cases'}."
+      end
+      scattered = measured.select { |kase| %w[WR WA].include?(kase[:write][:kind]) && SCATTERED.include?(kase[:write][:shape]) }
+      unless scattered.empty?
+        lines << "  The rows of #{scattered.map { |kase| kase[:write][:shape] }.uniq.join(', ')} are built while their " \
+                 "closed form leaves garbage, so they lie scattered in the heap. Both gems are"
+        lines << "    handed the same rows, but reading them costs more than reading rows allocated in order (an " \
+                 "int64 cell 18 ns against 3 ns), which"
+        lines << "    the floor's arrays do not pay: `x floor` and the conversion estimate of these shapes are not " \
+                 "to be read against those of base."
+      end
+      lines
+    end
+
     # What a reader has to know to read the tables: what each run pins,
     # where the gems cannot be configured alike, and what was not equal.
     def write_legend(cases)
@@ -485,6 +699,7 @@ module Bench
       lines << "  What is written exists before the clock starts (rows, Hashes, columns, buffers), except in the WS " \
                "cases, whose rows are built inside it."
       lines.concat(unlike_inputs(cases))
+      lines.concat(input_notes(cases))
       created = cases.flat_map { |kase| kase[:results] }.filter_map { |r| r[:created_by] if r[:impl] == "parquet-ruby" }
       unless created.empty?
         lines << "  parquet-ruby's files say `#{created.tally.max_by(&:last).first}`; parket and the floor link " \

@@ -105,6 +105,13 @@ module Bench
       head[:bigdecimal] = BigDecimal::VERSION if @case.writes && defined?(BigDecimal::VERSION)
       # parket's own default: what a case that names no count runs on.
       head[:default_threads] = Parket.default_threads if @impl == "parket"
+      # Where the build encodes what a writer is given: on threads of its
+      # own, or on the calling thread whatever `threads:` says. The report
+      # has to say which beside every ratio to a floor on threads.
+      if @impl == "parket" && @case.writes && Parket.respond_to?(:write)
+        require_relative "write_cases"
+        head[:encoders] = Bench.encoder_threads? ? "threads" : "inline"
+      end
       body = measure
       body = counted(body) if @mode == :time && !body[:skipped]
       puts JSON.generate(head.merge(body))
@@ -119,12 +126,21 @@ module Bench
       # that the worker of a read case starts on the heap it always did.
       require_relative "write_worker"
       extend WritePasses
-      # Before the input is built: a build that cannot write would build
-      # two million rows to learn it.
-      Bench.need_writer! if @impl == "parket" && @mode != :digest
+      # Before the input is built: a build that cannot write, or that
+      # lacks what a pending case is about, would build two million rows
+      # to learn it.
+      Bench.need_writer!(@case) if @impl == "parket" && @mode != :digest
       __send__(:"write_#{@mode}")
     rescue *Bench.skip_errors(@case, @impl) => e
       { skipped: "#{e.class}: #{e.message}" }
+    rescue StandardError => e
+      # What a build that has not got the feature of a pending write case
+      # raises in a class of its own (`Bench::NOT_YET`); anything else
+      # has failed.
+      reason = @case.writes && Bench.not_yet(@case, @impl, e)
+      raise unless reason
+
+      { skipped: reason }
     ensure
       remove_scratch if @scratch
     end
