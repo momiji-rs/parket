@@ -347,24 +347,29 @@ class WriteInterruptTest < Minitest::Test
   # The waits of a writer are short and many, and each starts with the
   # GVL held, which is cheaper than giving it up for a moment. But the
   # time they hold it for is added up, and a wait is made without it as
-  # soon as that comes to the limit: here each wait is a quarter of the
-  # limit, so none would ever let go if it were counted by itself, and
-  # the other threads would stand still for the whole write.
+  # soon as that comes to the limit: here each wait is half of the limit,
+  # so none would ever let go if it were counted by itself, and the other
+  # threads would stand still for the whole write.
+  #
+  # What tells the two apart is not a share of the free ticks, which
+  # depends on how promptly a loaded machine schedules the other thread
+  # (it used to ask for a tenth and got 19 of 192 once). A writer that
+  # never lets go leaves the other thread only the turn that Ruby's timer
+  # forces every 100 ms, one tick each; one that lets go at every second
+  # or third wait gives it a turn each time, of which there are a dozen
+  # and more.
   def test_waits_that_are_each_too_short_to_let_go_of_the_gvl_do_so_together
-    previous = Parket.__send__(:_tuning, hold_us: 20_000)
+    previous = Parket.__send__(:_tuning, hold_us: 10_000)
     waiting_in(:room, delay: 5) do |options, _rows, _accepted|
       rows = rows(160)
       ticks, elapsed, file = ticks_during do
         Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
       end
-      free = free_ticks(elapsed)
+      forced = (elapsed / 0.1).ceil + 1
 
       assert_equal 40, file.num_row_groups
-      # A wait in five is made with the GVL released; a writer that never
-      # let go would leave the other thread the turn Ruby's timer forces
-      # every 100 ms and no more.
-      assert_operator 10 * ticks, :>=, free,
-                      "#{ticks} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
+      assert_operator ticks, :>, 2 * forced,
+                      "#{ticks} ticks in #{(elapsed * 1000).round} ms, in which the timer alone forces #{forced} turns"
     end
   ensure
     Parket.__send__(:_tuning, **previous) if previous
