@@ -38,8 +38,11 @@ class WriteSinkTest < Minitest::Test
   end
 
   # Everything in the directory of the destination, hidden files too.
+  # Named in UTF-8 whatever the locale is: under LANG=C Ruby hands file
+  # names back as US-ASCII, and a name with other characters in it then
+  # equals no literal of this file.
   def files
-    Dir.children(@dir).sort
+    Dir.children(@dir, encoding: "UTF-8").sort
   end
 
   # The name of a file being written: its destination with a dot before

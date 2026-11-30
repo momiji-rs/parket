@@ -144,7 +144,7 @@ class PackagingTest < Minitest::Test
       # `mod x;` in lib.rs or a mod.rs is a file beside it, and anywhere
       # else a file in the directory named after the declaring one.
       home = %w[lib.rs mod.rs].include?(File.basename(source)) ? File.dirname(source) : source.delete_suffix(".rs")
-      File.read(File.join(@gem, source)).scan(/^\s*(?:pub(?:\([a-z]+\))? )?mod (\w+);/).map { |(name)| [home, name] }
+      File.read(File.join(@gem, source), encoding: "UTF-8").scan(/^\s*(?:pub(?:\([a-z]+\))? )?mod (\w+);/).map { |(name)| [home, name] }
     end
 
     assert_operator declared.size, :>=, 20

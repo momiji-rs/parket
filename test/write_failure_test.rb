@@ -440,7 +440,9 @@ class WriteFailureTest < Minitest::Test
     require "parket"
     out, threads, kind = ARGV
     Parket.__send__(:_write_tuning, handoff_rows: 100, inline_close: false)
-    text = +"héllo"
+    # Escaped: this script is run with `ruby -e`, whose source encoding
+    # is the locale's, and under LANG=C a literal é is a syntax error.
+    text = +"h\u00E9llo"
     raise "not valid to begin with" unless text.valid_encoding?
     Fiddle::Pointer[text][1] = 0xFF
     raise "Ruby saw the change" unless text.valid_encoding?

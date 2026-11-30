@@ -127,7 +127,11 @@ class ReadmeTest < Minitest::Test
     self.class.blocks(markdown).map { |block| run_example(block, "example.md") }
   end
 
-  BLOCKS = blocks(File.read(README))
+  # Read as UTF-8 whatever the locale is: under LANG=C (a non-interactive
+  # SSH shell, many containers) the default would be US-ASCII, and the first
+  # regexp match on a line with a non-ASCII character raises, here, while
+  # the test files are still being loaded.
+  BLOCKS = blocks(File.read(README, encoding: "UTF-8"))
 
   BLOCKS.each do |block|
     define_method(:"test_the_example_at_line_#{block.line}_of_the_readme") do

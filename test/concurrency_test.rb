@@ -477,11 +477,21 @@ class ConcurrencyTest < Minitest::Test
   def test_a_descriptor_count_waits_for_the_threads_of_abandoned_scans
     with_tuning(inline_bytes: 0, readahead_bytes: 1) do
       50.times do |round|
-        Parket.open(fixture("gen", "readme.parquet"), threads: 2) do |f|
-          rows = f.each_row
-          batches = f.each_batch(size: 10)
-          3.times { [rows.next, batches.next] }
-        end
+        # On a thread of its own, so that nothing is left of the two
+        # Enumerators once it has ended. Abandoned on this thread, a stale
+        # copy of a reference to them can stay in its machine stack, which
+        # the GC scans conservatively: on an x86_64 Linux machine that kept
+        # the scans of every round but the first alive, the count below
+        # waited its two seconds out each time, and so did the loop after
+        # it: 200 seconds for a test that then compared nothing with
+        # nothing.
+        Thread.new do
+          Parket.open(fixture("gen", "readme.parquet"), threads: 2) do |f|
+            rows = f.each_row
+            batches = f.each_batch(size: 10)
+            3.times { [rows.next, batches.next] }
+          end
+        end.join
         before = settled_descriptors
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
         sleep 0.001 while Parket.__send__(:_live_workers).positive? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
