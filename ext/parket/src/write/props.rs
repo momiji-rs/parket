@@ -266,6 +266,15 @@ type Seen<T> = HashSet<T, BuildHasherDefault<Mixer>>;
 
 /// Whether more than one in ten of `values` repeats an earlier one. Stops
 /// looking as soon as that many have.
+///
+/// `values` are the values of the rows looked at, without the nulls among
+/// them, and the tenth is a tenth of those: "at most 10% of the rows
+/// examined repeat an earlier value" is read as 10% of the values
+/// examined. A null repeats nothing and is no value to encode, so a
+/// column that is nine tenths null is judged by the tenth that is not;
+/// counted against all the rows, its few values could repeat each other
+/// throughout and still pass for unique. The floor of the benchmark
+/// (`benchmark/tools/src/bin/wfloor.rs`) reads the rule the same way.
 fn repeats_often<'a>(values: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
     let count = values.clone().count();
     let allowed = count / 10;

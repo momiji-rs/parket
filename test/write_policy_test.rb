@@ -215,17 +215,60 @@ class WritePolicyTest < Minitest::Test
   end
 
   # What counts are the values before they are encoded: an int64 is 8
-  # bytes, an int32 4, a float32 4, a boolean a bit, and a column that may
-  # hold nulls a bit more per row. Sixteen rows of these are 16 * 16 bytes
-  # and 16 * 3 bits: 262 bytes.
+  # bytes, an int32 4, a float32 4 and a boolean 1, the byte it is held in
+  # until it is encoded. Sixteen rows of these are 16 * 17 bytes: 272.
   def test_the_raw_bytes_of_fixed_width_values
     schema = { a: "int64 not null", b: :int32, c: "float32 not null", d: :boolean }
     rows = Array.new(160) { |index| [index, index, 0.5, true] }
     with_tuning(handoff_rows: 16) do
-      { 262 => [16] * 10, 263 => [32] * 5, 524 => [32] * 5, 525 => [48, 48, 48, 16] }.each do |row_group_bytes, expected|
+      { 272 => [16] * 10, 273 => [32] * 5, 544 => [32] * 5, 545 => [48, 48, 48, 16] }.each do |row_group_bytes, expected|
         file = Parket.write(@out, schema:, row_group_bytes:) { |w| w.append_rows(rows) }
 
         assert_equal expected, file.row_groups.map(&:num_rows), "#{row_group_bytes} bytes"
+      end
+    end
+  end
+
+  # Where a row group ends depends on the values, not on what the schema
+  # says they might have been: a column that may hold nulls and holds
+  # none counts what a column that may not does.
+  def test_the_raw_bytes_do_not_depend_on_what_is_declared_nullable
+    rows = Array.new(160) { |index| [index, index, 0.5, true, "s"] }
+    nullable = { a: :int64, b: :int32, c: :float32, d: :boolean, e: :string }
+    required = nullable.transform_values { |type| "#{type} not null" }
+    with_tuning(handoff_rows: 16) do
+      # Sixteen rows are 16 * 17 bytes of numbers and 16 * 5 of strings.
+      { 352 => [16] * 10, 353 => [32] * 5, 1000 => [48, 48, 48, 16] }.each do |row_group_bytes, expected|
+        [nullable, required].each do |schema|
+          SHAPES.each do |shape, append|
+            file = Parket.write(@out, schema:, row_group_bytes:) { |w| append.call(w, rows) }
+
+            assert_equal expected, file.row_groups.map(&:num_rows), "#{row_group_bytes} bytes, #{shape}, #{schema[:a]}"
+          end
+        end
+      end
+    end
+  end
+
+  # The validity of a column counts a bit for every row of a hand-off in
+  # which the column has a null, from the first row of the hand-off on,
+  # and nothing in a hand-off in which it has none.
+  def test_the_raw_bytes_of_validity_are_counted_where_there_is_a_null
+    schema = { a: :int64, b: :int64 }
+    # Hand-offs of sixteen rows, 256 bytes each. Column a has a null in
+    # the hand-offs 2 and 3 (rows 32 to 63), column b in hand-off 3: two
+    # bytes more for each column that has one.
+    rows = Array.new(96) { |index| [index == 40 || index == 50 ? nil : index, index == 60 ? nil : index] }
+    with_tuning(handoff_rows: 16) do
+      # 256, 256, 258, 260, 256 and 256 bytes.
+      { 256 => [16] * 6, 258 => [32, 16, 16, 32], 259 => [32, 32, 32], 516 => [48, 32, 16], 517 => [48, 48],
+        770 => [48, 48], 771 => [64, 32], 1030 => [64, 32], 1031 => [80, 16] }.each do |row_group_bytes, expected|
+        SHAPES.each do |shape, append|
+          file = Parket.write(@out, schema:, row_group_bytes:) { |w| append.call(w, rows) }
+
+          assert_equal expected, file.row_groups.map(&:num_rows), "#{row_group_bytes} bytes, #{shape}"
+          assert_equal rows, read_rows
+        end
       end
     end
   end
@@ -548,15 +591,38 @@ class WritePolicyTest < Minitest::Test
 
   # --- the settings of the tests ---------------------------------------
 
-  def test_write_tuning_returns_what_it_replaced
-    defaults = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false }
+  # What the settings are without a mode of the test run that sets some:
+  # `rake test:threaded` has every file written on threads that are
+  # waited for.
+  TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
+             queue_bytes: 8 << 20, open_groups: 4, encode: true, sink_delay: 0, inline_close: true, spawn: true,
+             buffers_only: false }.freeze
 
-    assert_equal defaults, Parket.__send__(:_write_tuning)
-    assert_equal defaults, Parket.__send__(:_write_tuning, handoff_rows: 5, protect: true)
-    assert_equal defaults.merge(handoff_rows: 5, protect: true), Parket.__send__(:_write_tuning, **defaults)
-    assert_equal defaults, Parket.__send__(:_write_tuning)
-    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, queue_rows: 1) }
+  def test_write_tuning_returns_what_it_replaced
+    before = Parket.__send__(:_write_tuning)
+
+    assert_equal TUNING.keys, before.keys
+    assert_equal TUNING.except(:queue_bytes, :inline_close), before.except(:queue_bytes, :inline_close)
+    assert_includes [TUNING.slice(:queue_bytes, :inline_close), { queue_bytes: 1, inline_close: false }],
+                    before.slice(:queue_bytes, :inline_close)
+    assert_equal before, Parket.__send__(:_write_tuning, handoff_rows: 5, protect: true, sink_delay: 7, encode: false)
+    assert_equal before.merge(handoff_rows: 5, protect: true, sink_delay: 7, encode: false),
+                 Parket.__send__(:_write_tuning, **before)
+    assert_equal before, Parket.__send__(:_write_tuning)
     assert_raises(NoMethodError) { Parket._write_tuning }
+  end
+
+  # A call that is refused has set nothing.
+  def test_write_tuning_takes_its_settings_or_none
+    before = Parket.__send__(:_write_tuning)
+
+    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, queue_rows: 1) }
+    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, handoff_rows: 5, queue_rows: 1) }
+    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, "handoff_rows" => 5) }
+    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, 5) }
+    assert_raises(TypeError) { Parket.__send__(:_write_tuning, handoff_rows: 5, queue_bytes: "many") }
+    assert_raises(RangeError) { Parket.__send__(:_write_tuning, handoff_rows: 5, sink_delay: -1) }
+    assert_equal before, Parket.__send__(:_write_tuning)
   end
 
   # A writer goes by the settings it was opened under.

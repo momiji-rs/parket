@@ -26,6 +26,7 @@ pub(super) unsafe fn fill<S: Source>(
     offsets: &mut Vec<i32>,
     data: &mut Vec<u8>,
     validity: &mut Option<Vec<u8>>,
+    nulls: &mut usize,
     source: &S,
     column: usize,
     rows: usize,
@@ -55,6 +56,7 @@ pub(super) unsafe fn fill<S: Source>(
         .map(|marks| marks.as_mut_ptr().add(start - 1));
     let mut refused = None;
     let mut full = false;
+    let mut absent = 0;
     let mut done = 0;
     while done < rows {
         let cell = match source.cell(done, column) {
@@ -70,6 +72,7 @@ pub(super) unsafe fn fill<S: Source>(
                 refused = Some((column, What::Nil, cell));
                 break;
             }
+            absent += 1;
             0
         } else {
             if let Err(what) = append(data, cell, utf8, text) {
@@ -99,6 +102,7 @@ pub(super) unsafe fn fill<S: Source>(
     if let Some(marks) = validity {
         marks.set_len(start - 1 + done);
     }
+    *nulls += absent;
     match refused {
         None => Ok(Filled { rows: done, full }),
         Some((column, what, value)) => Err(Bad {

@@ -11,6 +11,7 @@ use crate::{
 };
 
 use super::{
+    batch,
     cell::{self, cell_of_row, Bad, Source, What},
     column::NoMemory,
     Call, Column, Core,
@@ -86,14 +87,19 @@ unsafe fn convert_columns<S: Source>(
     // The row count at which a column last said it was full.
     let mut filled = None;
     for (index, column) in columns.iter_mut().enumerate() {
-        match cell::fill(
-            column.reader,
-            &mut column.builder,
-            source,
-            index,
-            limit,
-            column_bytes,
-        ) {
+        let outcome = match source.packed(index) {
+            // A column that was given packed is copied, not read.
+            Some(packed) => batch::fill(column.packed, &mut column.builder, &packed, index, limit),
+            None => cell::fill(
+                column.reader,
+                &mut column.builder,
+                source,
+                index,
+                limit,
+                column_bytes,
+            ),
+        };
+        match outcome {
             Ok(done) => {
                 if done.rows < limit {
                     // The row that was refused is not among these.
@@ -252,6 +258,7 @@ pub(super) fn append<S: Source>(
     total: usize,
     source: impl Fn(usize) -> S,
 ) -> Result<(), Error> {
+    call.settle(ruby)?;
     let mut done = 0;
     while done < total {
         let core = call.core();
@@ -276,6 +283,7 @@ pub(super) fn append<S: Source>(
 
 /// `writer << row`.
 pub(super) fn push(ruby: &Ruby, call: &mut Call<'_>, row: VALUE) -> Result<(), Error> {
+    call.settle(ruby)?;
     let core = call.core();
     // Room for all the rows up to the next row at which something may be
     // due, so that it is made once for them and not once for each.

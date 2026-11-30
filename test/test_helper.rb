@@ -188,7 +188,76 @@ module TickerHelper
   end
 end
 
+module WriteHelper
+  # Runs the block with the given settings of Parket._write_tuning, for
+  # the writers opened in it, and puts back what they were.
+  def with_write_tuning(**settings)
+    previous = Parket.__send__(:_write_tuning, **settings)
+    yield
+  ensure
+    Parket.__send__(:_write_tuning, **previous) if previous
+  end
+
+  # The threads of the extension that are alive and none of this test's:
+  # it counts its own from here. A scan or a writer that an earlier test
+  # left unfinished keeps its threads until the GC frees it, so this
+  # collects first and gives those threads a moment to end; what is left
+  # belongs to something that is still referred to.
+  def idle_extension_threads
+    GC.start
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+    sleep 0.001 while Parket.__send__(:_live_workers).positive? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+    Parket.__send__(:_live_workers)
+  end
+
+  # How many threads the extension started during the block, for scans
+  # and for writers alike: the count only goes up, so it does not matter
+  # when it is read, and a thread that has ended still counts.
+  def threads_started
+    before = Parket.__send__(:_started_workers)
+    yield
+    Parket.__send__(:_started_workers) - before
+  end
+
+  # Starts the block on a thread and returns the thread once it is asleep
+  # or over. A block that writes is asleep when its writer waits with the
+  # GVL released: for room to hand rows off, or for its row groups to be
+  # in the file.
+  def asleep(&)
+    thread = Thread.new(&)
+    thread.report_on_exception = false
+    Thread.pass until thread.status == "sleep" || !thread.alive?
+    thread
+  end
+
+  # For a script of ChildProcessHelper: `peak_rss`, the most memory the
+  # process has held so far, in bytes, or nil where there is no way to
+  # ask. Linux keeps the figure in /proc; elsewhere getrusage has it, in
+  # bytes on macOS.
+  PEAK_RSS = <<~'RUBY'
+    def peak_rss
+      if File.readable?("/proc/self/status")
+        kilobytes = File.read("/proc/self/status")[/^VmHWM:\s+(\d+) kB/, 1]
+        return kilobytes && (kilobytes.to_i * 1024)
+      end
+      return nil unless RUBY_PLATFORM.include?("darwin")
+
+      require "fiddle"
+      usage = Fiddle::Pointer.malloc(256, Fiddle::RUBY_FREE)
+      getrusage = Fiddle::Function.new(Fiddle::Handle::DEFAULT["getrusage"], [Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP],
+                                       Fiddle::TYPE_INT)
+      return nil unless getrusage.call(0, usage).zero?
+
+      # Two timevals of sixteen bytes, then ru_maxrss.
+      usage[32, 8].unpack1("q")
+    rescue LoadError, Fiddle::DLError
+      nil
+    end
+  RUBY
+end
+
 Minitest::Test.include(FixtureHelper)
+Minitest::Test.include(WriteHelper)
 Minitest::Test.include(TickerHelper)
 Minitest::Test.include(DescriptorHelper)
 Minitest::Test.include(ChildProcessHelper)

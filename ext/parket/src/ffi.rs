@@ -20,22 +20,23 @@ use std::{
 use magnus::{
     gc::Marker,
     rb_sys::{protect, AsRawValue, FromRawValue},
-    Error, Exception, RModule, RString, Ruby, Value,
+    Error, Exception, RModule, RString, Ruby, TypedData, Value,
 };
 use rb_sys::{
     rb_absint_size, rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values,
     rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_big2str, rb_class_name,
-    rb_eRuntimeError, rb_enc_from_index, rb_enc_get, rb_enc_get_index, rb_enc_interned_str,
-    rb_enc_str_coderange, rb_enc_str_new, rb_exc_new, rb_exc_new_str, rb_exc_raise,
-    rb_extend_object, rb_float_value, rb_funcallv, rb_gc_mark, rb_hash_aset, rb_hash_bulk_insert,
-    rb_hash_foreach, rb_hash_lookup2, rb_hash_new_capa, rb_id2sym, rb_integer_pack, rb_intern2,
-    rb_ivar_set, rb_ll2inum, rb_obj_class, rb_obj_freeze, rb_obj_freeze_inline, rb_str_intern,
-    rb_str_new, rb_sym2str, rb_syserr_new_str, rb_time_timespec_new, rb_ull2inum, rb_utf8_encindex,
-    rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_coderange_type, ruby_stack_check,
-    ruby_value_type, special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse, Qnil, Qtrue, Qundef,
-    ENCODING_GET, FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP, INTEGER_PACK_LITTLE_ENDIAN,
-    LONG2FIX, RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P, RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE,
-    RSTRING_LEN, RSTRING_PTR,
+    rb_data_type_t, rb_eRuntimeError, rb_enc_from_index, rb_enc_get, rb_enc_get_index,
+    rb_enc_interned_str, rb_enc_str_coderange, rb_enc_str_new, rb_exc_new, rb_exc_new_str,
+    rb_exc_raise, rb_extend_object, rb_float_value, rb_funcallv, rb_gc_mark, rb_hash_aset,
+    rb_hash_bulk_insert, rb_hash_foreach, rb_hash_lookup2, rb_hash_new_capa, rb_id2sym,
+    rb_integer_pack, rb_intern2, rb_ivar_get, rb_ivar_set, rb_ll2inum, rb_obj_class, rb_obj_freeze,
+    rb_obj_freeze_inline, rb_obj_is_kind_of, rb_str_intern, rb_str_new, rb_sym2str,
+    rb_syserr_new_str, rb_time_timespec_new, rb_typeddata_is_kind_of, rb_ull2inum,
+    rb_utf8_encindex, rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_coderange_type,
+    ruby_stack_check, ruby_value_type, special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse,
+    Qnil, Qtrue, Qundef, ENCODING_GET, FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP,
+    INTEGER_PACK_LITTLE_ENDIAN, LONG2FIX, RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P,
+    RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE, RSTRING_LEN, RSTRING_PTR, RTYPEDDATA_GET_DATA,
 };
 
 pub(crate) use rb_sys::{ID, VALUE};
@@ -750,6 +751,18 @@ impl Bytes {
         self.len
     }
 
+    /// Where the bytes are; null if there are none.
+    ///
+    /// The pointer is as good as the view: until the next call into Ruby.
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        if self.len == 0 {
+            std::ptr::null()
+        } else {
+            self.first
+        }
+    }
+
     /// Copies the bytes to `target`.
     ///
     /// SAFETY: GVL held, and no call into Ruby was made since `of`;
@@ -1024,4 +1037,64 @@ pub(crate) fn name_text(value: VALUE) -> Option<String> {
             None
         }
     }
+}
+
+/// The Rust value that the Ruby object `value` wraps, if it is one that
+/// wraps a `T`; `None` for every other value, whatever it is.
+///
+/// This is what magnus does to hand a method its receiver as `&T`, minus
+/// the protect it does it under: magnus asks Ruby for the value through a
+/// call that raises for an object of another type, and has to catch that.
+/// The question here is one that is answered and never raised about, and
+/// the answer is the same. For `Writer#<<`, which asks it once per row,
+/// the protect was a quarter of the row: 17 ns of 73.
+///
+/// SAFETY: GVL held; `value` is an immediate or an object that is alive.
+/// The reference is good for as long as the object is: the caller keeps
+/// `value` where the GC finds it for as long as it uses the reference.
+#[inline]
+pub(crate) unsafe fn wrapped<'a, T: TypedData>(value: VALUE) -> Option<&'a T> {
+    // `DataType` is `repr(transparent)` over the struct Ruby is given for
+    // the type, so a reference to the one is a pointer to the other.
+    let data_type = std::ptr::from_ref(T::data_type()).cast::<rb_data_type_t>();
+    if rb_typeddata_is_kind_of(value, data_type) == 0 {
+        return None;
+    }
+    // The object was made by magnus for a `T`: its data is the box of
+    // one. An object whose data was never set has none.
+    RTYPEDDATA_GET_DATA(value).cast::<T>().as_ref()
+}
+
+/// Whether `value` is an instance of `class` or of a class that has it
+/// among its ancestors. Asks no method of `value`.
+///
+/// SAFETY: GVL held; `value` is an immediate or an object that is alive,
+/// and `class` a class.
+pub(crate) unsafe fn is_kind_of(value: VALUE, class: VALUE) -> bool {
+    rb_obj_is_kind_of(value, class) == TRUE
+}
+
+/// What the instance variable `name` ("@data") of `object` holds; `nil`
+/// if it was never set. No method of the object is called for it.
+///
+/// SAFETY: GVL held and inside a protect, for the name is interned;
+/// `object` is alive.
+pub(crate) unsafe fn ivar(object: VALUE, name: &'static str) -> VALUE {
+    rb_ivar_get(
+        object,
+        rb_intern2(char_ptr(name.as_bytes()), c_len(name.len())),
+    )
+}
+
+/// Calls the method `method` of `receiver` without arguments, whatever
+/// the method's visibility.
+///
+/// The method is Ruby code as far as the caller can tell: it may raise,
+/// and it may do anything to any object it can reach.
+///
+/// SAFETY: GVL held and inside a protect whose closure owns nothing with a
+/// destructor.
+pub(crate) unsafe fn call0(receiver: VALUE, method: &'static str) -> VALUE {
+    let method = rb_intern2(char_ptr(method.as_bytes()), c_len(method.len()));
+    rb_funcallv(receiver, method, 0, std::ptr::null())
 }

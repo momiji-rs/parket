@@ -1,28 +1,30 @@
 //! Encoding and assembling the file: one actor per column chunk (a column
-//! within a row group) that takes the hand-offs of its column, the choice
-//! each makes between the two encodings a column has, the splice of
-//! finished row groups into the file in order, and `Parket._write_tuning`.
+//! within a row group) that takes the hand-offs of its column in order, the
+//! choice each makes between the two encodings a column has, the threads
+//! that encode, the splice of finished row groups into the file in their
+//! order, the waits of the thread that appends, and `Parket._write_tuning`.
 //!
-//! Everything here runs on the thread that appends, with the GVL held.
-//! Nothing here needs either: an actor takes plain vectors and calls
-//! arrow-rs, and what an actor does with one hand-off is one call that a
-//! thread without the GVL could make as well.
+//! The thread that appends converts with the GVL held and hands the rows
+//! over; it never holds the GVL around encoding that another thread does.
+//! The encoder threads are not Ruby's: they take plain vectors, call
+//! arrow-rs, and touch no Ruby object. A file written without threads goes
+//! the same way, with the thread that appends doing what an encoder thread
+//! does, one hand-off at a time.
 
 use std::{
+    collections::VecDeque,
     fs::File,
-    io, process,
+    io, mem, process,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 use arrow_schema::FieldRef;
-use magnus::{
-    function,
-    scan_args::{get_kwargs, scan_args},
-    Error, Module, Object, RHash, RModule, Ruby, Value,
-};
+use magnus::{function, prelude::*, Error, RHash, RModule, Ruby, Symbol, TryConvert, Value};
 use parquet::{
     arrow::arrow_writer::{
         compute_leaves, ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory,
@@ -33,7 +35,11 @@ use parquet::{
     },
 };
 
-use crate::error::{guard, ScanError};
+use crate::{
+    error::{block_signals, guard, ScanError},
+    gvl::{self, Blocking},
+    pipeline::{self, LiveWorker},
+};
 
 use super::{
     column::Parts,
@@ -43,9 +49,10 @@ use super::{
 };
 
 pub(crate) fn init(_ruby: &Ruby, module: &RModule) -> Result<(), Error> {
-    // For the tests only, and private for that reason: a hand-off is
-    // sixteen thousand rows and megabytes by default, and no test should
-    // have to write that much to cross one.
+    // For the tests and the benchmark only, and private for that reason: a
+    // hand-off is sixteen thousand rows and megabytes by default, and no
+    // test should have to write that much to cross one, or to make a
+    // thread wait.
     module
         .singleton_class()?
         .define_private_method("_write_tuning", function!(tuning, -1))?;
@@ -77,50 +84,144 @@ static COLUMN_BYTES: AtomicUsize = AtomicUsize::new(8 << 20);
 /// file calls Ruby for its values.
 static PROTECT: AtomicBool = AtomicBool::new(false);
 
+/// The raw bytes that may be handed off and not encoded yet. The thread
+/// that appends waits before a hand-off while there are this many: what
+/// is queued is then never more than this and one hand-off. A budget of
+/// 1 MiB was measured as fast as one of 32 MiB with four threads.
+static QUEUE_BYTES: AtomicUsize = AtomicUsize::new(8 << 20);
+
+/// The row groups that may be open or complete and not in the file yet.
+/// The thread that appends waits before it opens one more. Without the
+/// limit, a sink of 100 MB/s held 734 MiB of a 738 MiB file in memory; a
+/// limit of 2 cost a third of the speed on a fast sink, and 4 nothing.
+static OPEN_GROUPS: AtomicUsize = AtomicUsize::new(4);
+
+/// Whether what is handed off is encoded. A benchmark turns it off to
+/// time the conversion alone: every hand-off is then dropped where it
+/// would have been encoded, and the file gets row groups without rows.
+static ENCODE: AtomicBool = AtomicBool::new(true);
+
+/// A pause before every row group is written to the file, in
+/// milliseconds: a sink that is slower than the encoders. Only a test or
+/// a benchmark sets it. It is what makes "the row groups pile up" and
+/// "the thread that appends is waiting" states they can count on. The
+/// pause is made by whoever writes the row group, and ends early when
+/// the file is given up; in a writer without threads that is the thread
+/// that appends, which holds the GVL through it.
+static SINK_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the rows that `close` hands off are encoded by the thread that
+/// closes when no encoder thread was started before: a file of less than
+/// one hand-off then starts none. Only a test turns it off, to have every
+/// file written on threads.
+static INLINE_CLOSE: AtomicBool = AtomicBool::new(true);
+
+/// Whether a thread may be started. Only a test turns it off, to stand in
+/// for an operating system that refuses one.
+static SPAWN: AtomicBool = AtomicBool::new(true);
+
+/// Whether a writer opens for a column that it reads no values for, if
+/// the column has a packed form: its values can then be appended as a
+/// `Parket::Buffer` and in no other way. Off unless a test or a benchmark
+/// turns it on: a column the writer cannot take a row for is not one it
+/// offers.
+static BUFFERS_ONLY: AtomicBool = AtomicBool::new(false);
+
 /// The most `COLUMN_BYTES` can be set to. A value has at most a gibibyte,
 /// so a column that hands off as soon as it holds this much never holds
 /// more than an Arrow array can address with 32-bit offsets.
 const MOST_COLUMN_BYTES: usize = (1 << 30) - 1;
 
-const TUNING_KEYS: [&str; 5] = [
-    "handoff_rows",
-    "grid_rows",
-    "handoff_bytes",
-    "column_bytes",
-    "protect",
+/// A setting of `Parket._write_tuning`.
+enum Setting {
+    Count(&'static AtomicUsize),
+    Millis(&'static AtomicU64),
+    Flag(&'static AtomicBool),
+}
+
+static SETTINGS: [(&str, Setting); 12] = [
+    ("handoff_rows", Setting::Count(&HANDOFF_ROWS)),
+    ("grid_rows", Setting::Count(&GRID_ROWS)),
+    ("handoff_bytes", Setting::Count(&HANDOFF_BYTES)),
+    ("column_bytes", Setting::Count(&COLUMN_BYTES)),
+    ("protect", Setting::Flag(&PROTECT)),
+    ("queue_bytes", Setting::Count(&QUEUE_BYTES)),
+    ("open_groups", Setting::Count(&OPEN_GROUPS)),
+    ("encode", Setting::Flag(&ENCODE)),
+    ("sink_delay", Setting::Millis(&SINK_DELAY_MS)),
+    ("inline_close", Setting::Flag(&INLINE_CLOSE)),
+    ("spawn", Setting::Flag(&SPAWN)),
+    ("buffers_only", Setting::Flag(&BUFFERS_ONLY)),
 ];
 
 /// `Parket._write_tuning(handoff_rows:, grid_rows:, handoff_bytes:,
-/// column_bytes:, protect:)`: sets the given settings for the writers
-/// opened from now on, and returns all of them as they were before the
-/// call, as a Hash that can be passed back to restore them.
+/// column_bytes:, protect:, queue_bytes:, open_groups:, encode:,
+/// sink_delay:, inline_close:, spawn:, buffers_only:)`: sets the given
+/// settings for the writers opened from now on, and returns all of them as
+/// they were before the call, as a Hash that can be passed back to restore
+/// them.
 fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
-    type Given = (
-        Option<usize>,
-        Option<usize>,
-        Option<usize>,
-        Option<usize>,
-        Option<bool>,
-    );
-    let arguments = scan_args::<(), (), (), (), RHash, ()>(arguments)?;
-    let given = get_kwargs::<_, (), Given, ()>(arguments.keywords, &[], &TUNING_KEYS)?;
-    let (handoff_rows, grid_rows, handoff_bytes, column_bytes, protect) = given.optional;
+    let given = match arguments {
+        [] => None,
+        [keywords] => RHash::from_value(*keywords),
+        _ => None,
+    };
+    if given.is_none() && !arguments.is_empty() {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            "_write_tuning takes keywords only",
+        ));
+    }
+    // Everything is read before anything is set: a call that is refused
+    // has changed nothing.
+    enum New {
+        Count(usize),
+        Millis(u64),
+        Flag(bool),
+    }
+    let mut news = Vec::with_capacity(SETTINGS.len());
+    let mut taken = 0;
+    for (name, setting) in &SETTINGS {
+        let value: Option<Value> = match given {
+            Some(given) => given.get(ruby.to_symbol(name)),
+            None => None,
+        };
+        taken += usize::from(value.is_some());
+        news.push(match (setting, value) {
+            (_, None) => None,
+            (Setting::Count(_), Some(value)) => Some(New::Count(usize::try_convert(value)?)),
+            (Setting::Millis(_), Some(value)) => Some(New::Millis(u64::try_convert(value)?)),
+            (Setting::Flag(_), Some(value)) => Some(New::Flag(bool::try_convert(value)?)),
+        });
+    }
+    if let Some(given) = given {
+        if given.len() != taken {
+            let known: Vec<&str> = SETTINGS.iter().map(|(name, _)| *name).collect();
+            let known = known.join(", ");
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("unknown setting; the settings are {known}"),
+            ));
+        }
+    }
     let previous = ruby.hash_new();
-    let [handoff_rows_key, grid_rows_key, handoff_bytes_key, column_bytes_key, protect_key] =
-        TUNING_KEYS.map(|key| ruby.to_symbol(key));
-    let set = |setting: &AtomicUsize, value: Option<usize>| match value {
-        Some(value) => setting.swap(value, Ordering::Relaxed),
-        None => setting.load(Ordering::Relaxed),
-    };
-    previous.aset(handoff_rows_key, set(&HANDOFF_ROWS, handoff_rows))?;
-    previous.aset(grid_rows_key, set(&GRID_ROWS, grid_rows))?;
-    previous.aset(handoff_bytes_key, set(&HANDOFF_BYTES, handoff_bytes))?;
-    previous.aset(column_bytes_key, set(&COLUMN_BYTES, column_bytes))?;
-    let protected = match protect {
-        Some(protect) => PROTECT.swap(protect, Ordering::Relaxed),
-        None => PROTECT.load(Ordering::Relaxed),
-    };
-    previous.aset(protect_key, protected)?;
+    for ((name, setting), new) in SETTINGS.iter().zip(news) {
+        let key: Symbol = ruby.to_symbol(name);
+        match (setting, new) {
+            (Setting::Count(setting), Some(New::Count(new))) => {
+                previous.aset(key, setting.swap(new, Ordering::Relaxed))?;
+            }
+            (Setting::Count(setting), _) => previous.aset(key, setting.load(Ordering::Relaxed))?,
+            (Setting::Millis(setting), Some(New::Millis(new))) => {
+                previous.aset(key, setting.swap(new, Ordering::Relaxed))?;
+            }
+            (Setting::Millis(setting), _) => previous.aset(key, setting.load(Ordering::Relaxed))?,
+            (Setting::Flag(setting), Some(New::Flag(new))) => {
+                previous.aset(key, setting.swap(new, Ordering::Relaxed))?;
+            }
+            (Setting::Flag(setting), _) => previous.aset(key, setting.load(Ordering::Relaxed))?,
+        }
+    }
     Ok(previous)
 }
 
@@ -136,6 +237,8 @@ pub(crate) struct Limits {
     pub(crate) row_group_rows: usize,
     pub(crate) row_group_bytes: usize,
     pub(crate) protect: bool,
+    /// See `BUFFERS_ONLY`.
+    pub(crate) buffers_only: bool,
 }
 
 impl Limits {
@@ -150,6 +253,7 @@ impl Limits {
             row_group_rows: row_group_rows.max(1),
             row_group_bytes: row_group_bytes.max(1),
             protect: PROTECT.load(Ordering::Relaxed),
+            buffers_only: BUFFERS_ONLY.load(Ordering::Relaxed),
         }
     }
 }
@@ -224,23 +328,707 @@ impl Actor {
     }
 }
 
-const WRONG_WIDTH: &str = "a hand-off does not have the columns of the file";
+/// What a hand-off holds for one column chunk.
+struct Job {
+    /// The rows; `None` for a hand-off that only ends the chunk.
+    parts: Option<Parts>,
+    /// Their raw bytes.
+    bytes: usize,
+    /// Whether the chunk ends with these rows: its row group is complete.
+    last: bool,
+}
 
-/// The file being written, as arrow-rs has it: the file writer, the two
-/// factories its column writers come from, and the actors of the row
-/// group that is open.
+/// One column chunk of a row group that is not in the file yet: the
+/// hand-offs waiting for it, and what they are encoded into.
+struct Seat {
+    /// The hand-offs nobody has started on, oldest first.
+    jobs: VecDeque<Job>,
+    /// Their raw bytes.
+    bytes: usize,
+    /// The encoder of the chunk; `None` while a thread encodes with it,
+    /// and once the chunk is complete. In a box: an encoder is three
+    /// kilobytes, and goes from here to a thread and back with every
+    /// hand-off.
+    actor: Option<Box<Actor>>,
+    /// The chunk, once its last rows are encoded.
+    chunk: Option<Box<ArrowColumnChunk>>,
+}
+
+/// A row group that is not in the file yet.
+struct Group {
+    /// One per column.
+    seats: Vec<Seat>,
+    /// The seats that have hand-offs waiting and no thread at work on
+    /// them: those a thread can take.
+    ready: usize,
+    /// The seats whose chunk is complete.
+    complete: usize,
+}
+
+/// What one thread has taken to encode: every hand-off that was waiting
+/// for one column chunk, and the encoder of the chunk. While a thread has
+/// them, no other thread has anything of that chunk, so its rows are
+/// encoded in the order they were handed off.
+struct Task {
+    /// The row group, by its index in the file.
+    group: usize,
+    column: usize,
+    actor: Box<Actor>,
+    jobs: VecDeque<Job>,
+    bytes: usize,
+}
+
+/// What the encoder threads of a file and the thread that appends to it
+/// share. Everything in it is plain Rust: it holds no Ruby value, and may
+/// be dropped by whichever thread lets go of it last.
+struct Shared {
+    lanes: Vec<Lane>,
+    state: Mutex<State>,
+    /// Signalled for the encoder threads: rows were handed off, or the
+    /// file is over.
+    work: Condvar,
+    /// Signalled for the thread that appends, when it waits: a hand-off
+    /// was encoded, a row group went into the file, an encoder thread
+    /// failed or ended, or Ruby has an interrupt for it.
+    news: Condvar,
+    /// Set, under the lock, when the file is over for whatever reason. An
+    /// encoder thread reads it without the lock between two hand-offs.
+    stopped: AtomicBool,
+    /// See `ENCODE`.
+    encode: bool,
+    /// See `SINK_DELAY_MS`.
+    sink_delay: Duration,
+}
+
+struct State {
+    /// The row groups that are not in the file yet, in the order they go
+    /// there. A row group is taken off the front when it is spliced.
+    groups: VecDeque<Group>,
+    /// The index in the file of the row group at the front.
+    first: usize,
+    /// How many row groups are in the file.
+    spliced: usize,
+    /// The file as arrow-rs has it. `None` while a thread splices a row
+    /// group into it, which is what makes the splices one at a time and
+    /// in order, and for good once the file was finished or given up.
+    file: Option<SerializedFileWriter<Sink>>,
+    /// The raw bytes that were handed off and are not encoded yet.
+    queued: usize,
+    /// The first failure of an encoder thread, until the thread that
+    /// appends takes it to raise it.
+    error: Option<ScanError>,
+    /// Whether the file is over: finished, failed or given up. Nothing
+    /// is encoded or spliced after this.
+    stopped: bool,
+    /// Set by Ruby's unblock function; makes a wait of the thread that
+    /// appends return.
+    interrupted: bool,
+    /// Whether the thread that appends is waiting on `news`.
+    waiting: bool,
+    /// The encoder threads that have not ended.
+    live: usize,
+    /// Those of them that wait for work.
+    idle: usize,
+}
+
+/// What a thread found to do.
+enum Found {
+    Splice(SerializedFileWriter<Sink>, Group),
+    Encode(Task),
+    Nothing,
+}
+
+/// Parts of a file that nothing will be made of any more: what was open
+/// when the file failed or was given up. They are arrow-rs's to take
+/// apart, which is done under `guard`, and outside the lock.
+struct Scrap {
+    groups: VecDeque<Group>,
+    file: Option<SerializedFileWriter<Sink>>,
+    actor: Option<Box<Actor>>,
+    chunk: Option<Box<ArrowColumnChunk>>,
+}
+
+impl Scrap {
+    fn none() -> Self {
+        Self::of(VecDeque::new(), None)
+    }
+
+    fn of(groups: VecDeque<Group>, file: Option<SerializedFileWriter<Sink>>) -> Self {
+        Self {
+            groups,
+            file,
+            actor: None,
+            chunk: None,
+        }
+    }
+}
+
+impl Drop for Scrap {
+    fn drop(&mut self) {
+        let groups = mem::take(&mut self.groups);
+        let file = self.file.take();
+        let actor = self.actor.take();
+        let chunk = self.chunk.take();
+        if groups.is_empty() && file.is_none() && actor.is_none() && chunk.is_none() {
+            return;
+        }
+        // An encoder that failed may be in any state.
+        let _ = guard(move || {
+            drop((groups, actor, chunk));
+            // Last: the file writer writes what it has buffered as it is
+            // dropped, to a sink that by now takes it and writes nothing.
+            drop(file);
+            Ok(())
+        });
+    }
+}
+
+fn wait<'a>(condvar: &Condvar, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    condvar.wait(state).unwrap_or_else(PoisonError::into_inner)
+}
+
+const WRONG_WIDTH: &str = "a hand-off does not have the columns of the file";
+const NO_FILE: &str = "the file of an open writer is not there to be finished";
+const STOPPED: &str = "rows were handed off to a file that is over";
+const DIED: &str = "an encoder thread stopped in the middle of a column chunk";
+
+impl State {
+    /// The next thing for a thread to do: the row group at the front, if
+    /// it is complete and no thread is splicing, or else the hand-offs of
+    /// a column chunk that no thread is at work on. Of those, the chunk
+    /// is of the oldest row group that has any, and within it the one
+    /// with the most bytes waiting: a row group is then complete as soon
+    /// as it can be, and no column is left behind the others.
+    fn find(&mut self) -> Found {
+        if self.stopped {
+            return Found::Nothing;
+        }
+        let complete = self
+            .groups
+            .front()
+            .is_some_and(|group| group.complete == group.seats.len());
+        if complete {
+            if let Some(file) = self.file.take() {
+                match self.groups.pop_front() {
+                    Some(group) => {
+                        self.first += 1;
+                        return Found::Splice(file, group);
+                    }
+                    None => self.file = Some(file),
+                }
+            }
+        }
+        for (at, group) in self.groups.iter_mut().enumerate() {
+            if group.ready == 0 {
+                continue;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for (column, seat) in group.seats.iter().enumerate() {
+                let takes = seat.actor.is_some() && !seat.jobs.is_empty();
+                if takes && best.is_none_or(|(_, bytes)| seat.bytes > bytes) {
+                    best = Some((column, seat.bytes));
+                }
+            }
+            let Some((column, _)) = best else {
+                continue;
+            };
+            let Some(seat) = group.seats.get_mut(column) else {
+                continue;
+            };
+            let Some(actor) = seat.actor.take() else {
+                continue;
+            };
+            group.ready = group.ready.saturating_sub(1);
+            return Found::Encode(Task {
+                group: self.first + at,
+                column,
+                actor,
+                jobs: mem::take(&mut seat.jobs),
+                bytes: mem::take(&mut seat.bytes),
+            });
+        }
+        Found::Nothing
+    }
+
+    /// Ends the file as one that failed with `error`, unless it is over
+    /// already, and returns what was open to be dropped. The first
+    /// failure is the one that is kept.
+    fn fail(&mut self, error: ScanError) -> Scrap {
+        if self.stopped {
+            return Scrap::none();
+        }
+        self.error = Some(error);
+        self.stop()
+    }
+
+    /// Ends the file, and returns what was open to be dropped.
+    fn stop(&mut self) -> Scrap {
+        self.stopped = true;
+        self.queued = 0;
+        Scrap::of(mem::take(&mut self.groups), self.file.take())
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Every update of the state is a few assignments that cannot fail
+        // halfway, and arrow-rs is never called with the lock held, so a
+        // poisoned lock still guards a consistent state.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the thread that appends that something it may be waiting
+    /// for has happened.
+    fn tell(&self, state: &State) {
+        if state.waiting {
+            self.news.notify_all();
+        }
+    }
+
+    /// Ends the file for the threads: they stop at their next hand-off,
+    /// and whatever was waiting is dropped. May be called more than once.
+    fn cancel(&self) {
+        let scrap = {
+            let mut state = self.lock();
+            let scrap = state.stop();
+            self.stopped.store(true, Ordering::Release);
+            scrap
+        };
+        self.work.notify_all();
+        self.news.notify_all();
+        // Outside the lock: the threads need it to learn that they are
+        // done.
+        drop(scrap);
+    }
+
+    /// Does what there is to do for the file, one thing after the other:
+    /// what an encoder thread does for as long as the file is open
+    /// (`linger`), and what the thread that appends does for a file
+    /// without threads, until nothing is left. Calls no Ruby.
+    fn work(&self, linger: bool) {
+        let mut state = self.lock();
+        loop {
+            match state.find() {
+                Found::Splice(file, group) => {
+                    drop(state);
+                    let outcome = self.splice(file, group);
+                    state = self.lock();
+                    let scrap = match outcome {
+                        Ok(file) if state.stopped => Scrap::of(VecDeque::new(), Some(file)),
+                        Ok(file) => {
+                            state.file = Some(file);
+                            state.spliced += 1;
+                            Scrap::none()
+                        }
+                        Err(error) => state.fail(error),
+                    };
+                    state = self.settle(state, scrap);
+                }
+                Found::Encode(task) => {
+                    drop(state);
+                    let (group, column, bytes) = (task.group, task.column, task.bytes);
+                    let outcome = self.encode(task);
+                    state = self.lock();
+                    state.queued = state.queued.saturating_sub(bytes);
+                    let scrap = match outcome {
+                        Ok(done) if state.stopped => done.scrap(),
+                        Ok(done) => {
+                            let first = state.first;
+                            let seat =
+                                state
+                                    .groups
+                                    .get_mut(group.wrapping_sub(first))
+                                    .map(|group| {
+                                        let seat = group.seats.get_mut(column);
+                                        (&mut group.ready, &mut group.complete, seat)
+                                    });
+                            match (seat, done) {
+                                (Some((_, complete, Some(seat))), Done::Chunk(chunk)) => {
+                                    seat.chunk = Some(chunk);
+                                    *complete += 1;
+                                    Scrap::none()
+                                }
+                                (Some((ready, _, Some(seat))), Done::Open(actor)) => {
+                                    seat.actor = Some(actor);
+                                    if !seat.jobs.is_empty() {
+                                        *ready += 1;
+                                    }
+                                    Scrap::none()
+                                }
+                                // Not reached: a row group stays where it
+                                // is while a thread has one of its chunks.
+                                (_, done) => {
+                                    drop(state.fail(ScanError::Format(DIED.to_owned())));
+                                    done.scrap()
+                                }
+                            }
+                        }
+                        Err(error) => state.fail(error),
+                    };
+                    state = self.settle(state, scrap);
+                }
+                Found::Nothing if linger && !state.stopped => {
+                    state.idle += 1;
+                    state = wait(&self.work, state);
+                    state.idle = state.idle.saturating_sub(1);
+                }
+                Found::Nothing => return,
+            }
+        }
+    }
+
+    /// After a step of `work`: wakes whoever the step is news for, and
+    /// drops what it left over, with the lock released for that.
+    fn settle<'a>(&'a self, state: MutexGuard<'a, State>, scrap: Scrap) -> MutexGuard<'a, State> {
+        let stopped = state.stopped;
+        if stopped {
+            self.stopped.store(true, Ordering::Release);
+        }
+        self.tell(&state);
+        drop(state);
+        if stopped {
+            // The file failed: the other threads have nothing left to do.
+            self.work.notify_all();
+        }
+        drop(scrap);
+        self.lock()
+    }
+
+    /// Encodes the hand-offs of `task`, in their order. The encoder and
+    /// the rows are arrow-rs's to work on and to drop, also when it
+    /// fails: all of it under `guard`.
+    fn encode(&self, task: Task) -> Result<Done, ScanError> {
+        let Task {
+            column,
+            mut actor,
+            jobs,
+            ..
+        } = task;
+        guard(move || {
+            let Some(lane) = self.lanes.get(column) else {
+                return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
+            };
+            for job in jobs {
+                // A file that is over needs none of this.
+                if self.stopped.load(Ordering::Acquire) {
+                    return Ok(Done::Open(actor));
+                }
+                if let Some(parts) = job.parts {
+                    if self.encode {
+                        actor.accept(lane, parts)?;
+                    }
+                }
+                if job.last {
+                    return Ok(Done::Chunk(Box::new(actor.close()?)));
+                }
+            }
+            Ok(Done::Open(actor))
+        })
+    }
+
+    /// Writes `group`, whose chunks are complete, into the file as its
+    /// next row group, and gives the file back.
+    fn splice(
+        &self,
+        file: SerializedFileWriter<Sink>,
+        group: Group,
+    ) -> Result<SerializedFileWriter<Sink>, ScanError> {
+        if !self.pause() {
+            // The file is over; whoever ended it drops what is left.
+            return Ok(file);
+        }
+        let mut file = file;
+        guard(move || {
+            let mut writer = file.next_row_group()?;
+            for seat in group.seats {
+                let Some(chunk) = seat.chunk else {
+                    return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
+                };
+                (*chunk).append_to_row_group(&mut writer)?;
+            }
+            writer.close()?;
+            Ok(file)
+        })
+    }
+
+    /// Sleeps for the delay a test asked for, if any. `false` if the file
+    /// is over, which also ends the sleep early.
+    fn pause(&self) -> bool {
+        if self.sink_delay.is_zero() {
+            return true;
+        }
+        let until = Instant::now() + self.sink_delay;
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            state = self
+                .work
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// What became of a task.
+enum Done {
+    /// The chunk goes on: its encoder, for the hand-offs to come.
+    Open(Box<Actor>),
+    /// The chunk is complete.
+    Chunk(Box<ArrowColumnChunk>),
+}
+
+impl Done {
+    /// For a file that is over: this, to be dropped.
+    fn scrap(self) -> Scrap {
+        let mut scrap = Scrap::none();
+        match self {
+            Done::Open(actor) => scrap.actor = Some(actor),
+            Done::Chunk(chunk) => scrap.chunk = Some(chunk),
+        }
+        scrap
+    }
+}
+
+/// An encoder thread. It is never joined and never touches Ruby: all it
+/// holds is Rust memory, which it gives back when the file is over.
+struct Worker {
+    shared: Arc<Shared>,
+    /// The thread's entry in the count of the process; `None` once it
+    /// was taken out.
+    counted: Option<LiveWorker>,
+}
+
+/// The stack of an encoder thread: what a thread gets from Rust by
+/// default. The columns of a file to write are flat, and arrow-rs encodes
+/// them without recursion; the stack is address space, not memory, until
+/// it is touched.
+const WORKER_STACK: usize = 2 << 20;
+
+impl Worker {
+    /// Starts one more encoder thread for `shared`, which the caller has
+    /// counted in `State::live`. `false` if no thread could be had; the
+    /// count is then taken back.
+    fn spawn(shared: &Arc<Shared>) -> bool {
+        // Counted before the thread exists, so that nothing that looks
+        // right after this can miss it.
+        let worker = Worker {
+            shared: Arc::clone(shared),
+            counted: Some(LiveWorker::new()),
+        };
+        if !SPAWN.load(Ordering::Relaxed) {
+            return false;
+        }
+        // If this fails, the closure is dropped right here, and the
+        // worker in it takes itself off the books.
+        let started = thread::Builder::new()
+            .name("parket-encode".to_owned())
+            .stack_size(WORKER_STACK)
+            .spawn(move || worker.run())
+            .is_ok();
+        if started {
+            LiveWorker::started();
+        }
+        started
+    }
+
+    fn run(self) {
+        block_signals();
+        self.shared.work(true);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Off the books of the process before those of the file: whoever
+        // waits for the file's threads to be gone finds the count of the
+        // process already down.
+        drop(self.counted.take());
+        let scrap = {
+            let mut state = self.shared.lock();
+            state.live = state.live.saturating_sub(1);
+            // A thread that ends by a panic had a hand-off in its hands
+            // that will never be encoded, and `guard` did not catch it.
+            // The thread that appends must then get an error, not wait
+            // for a row group that will never be complete.
+            if thread::panicking() {
+                let scrap = state.fail(ScanError::Format(DIED.to_owned()));
+                self.shared.stopped.store(true, Ordering::Release);
+                scrap
+            } else {
+                Scrap::none()
+            }
+        };
+        self.shared.work.notify_all();
+        self.shared.news.notify_all();
+        drop(scrap);
+    }
+}
+
+/// What the thread that appends waits for.
+#[derive(Clone, Copy)]
+enum Want {
+    /// Room for a hand-off: fewer bytes waiting than `queue`, and, if the
+    /// hand-off opens a row group (`opens` is the number opened so far),
+    /// fewer than `most` of them not in the file yet.
+    Room {
+        queue: usize,
+        opens: Option<usize>,
+        most: usize,
+    },
+    /// Every one of the `opened` row groups in the file.
+    Spliced { opened: usize },
+}
+
+impl Want {
+    /// Whether the wait is over: what was waited for is there, or the
+    /// file has failed and there is an error to raise instead.
+    fn met(self, state: &State) -> bool {
+        if state.error.is_some() || state.stopped {
+            return true;
+        }
+        match self {
+            Want::Room { queue, opens, most } => {
+                state.queued < queue
+                    && opens.is_none_or(|opened| opened.saturating_sub(state.spliced) < most)
+            }
+            Want::Spliced { opened } => state.spliced >= opened,
+        }
+    }
+}
+
+/// A wait of the thread that appends, as it is made with the GVL
+/// released.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    want: Want,
+}
+
+impl Blocking for Waiting<'_> {
+    fn block(&self) {
+        let mut state = self.shared.lock();
+        state.waiting = true;
+        while !(mem::take(&mut state.interrupted) || self.want.met(&state)) {
+            state = wait(&self.shared.news, state);
+        }
+        state.waiting = false;
+    }
+
+    fn unblock(&self) {
+        // The flag, rather than a bare notification, because Ruby may
+        // call this before `block` has started to wait.
+        self.shared.lock().interrupted = true;
+        self.shared.news.notify_all();
+    }
+}
+
+/// The wait for the encoder threads of a file that is over.
+struct Leaving<'a> {
+    shared: &'a Shared,
+    until: Instant,
+}
+
+impl Blocking for Leaving<'_> {
+    fn block(&self) {
+        self.shared.gone(self.until, true);
+    }
+
+    fn unblock(&self) {
+        self.shared.lock().interrupted = true;
+        self.shared.news.notify_all();
+    }
+}
+
+impl Shared {
+    /// Waits, with the GVL held, until `want` is met or until `until`.
+    /// Whether it is met.
+    fn linger(&self, want: Want, until: Instant) -> bool {
+        let mut state = self.lock();
+        state.waiting = true;
+        let met = loop {
+            if want.met(&state) {
+                break true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            state = self
+                .news
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        state.waiting = false;
+        met
+    }
+
+    /// Waits until every encoder thread has ended, or until `until`; if
+    /// `interruptible`, which a wait without the GVL has to be, also
+    /// until Ruby's unblock function is called. Whether they are gone.
+    /// Calls no Ruby.
+    fn gone(&self, until: Instant, interruptible: bool) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.live == 0 {
+                return true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if (interruptible && mem::take(&mut state.interrupted)) || left.is_zero() {
+                return false;
+            }
+            state = self
+                .news
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Why a wait of the thread that appends ended without what it was for.
+pub(crate) enum Halt {
+    /// An encoder thread, or the sink, failed. The file is lost.
+    Failed(ScanError),
+    /// Ruby has something for the thread that is to be acted on now: an
+    /// exception raised in it, a kill, a signal. The file is as it was.
+    Raised(Error),
+}
+
+/// The file being written, as the thread that appends has it: the two
+/// factories its column writers come from, the count of its row groups,
+/// and what it shares with the encoder threads.
 pub(crate) struct Engine {
-    file: SerializedFileWriter<Sink>,
+    shared: Arc<Shared>,
     /// Makes the column writers that start with a dictionary.
     dictionary: ArrowRowGroupWriterFactory,
     /// Makes those that write the direct encoding of their column.
     direct: ArrowRowGroupWriterFactory,
-    lanes: Vec<Lane>,
-    /// The actors of the open row group, one per column; `None` between
-    /// two row groups.
-    group: Option<Vec<Actor>>,
     /// How many row groups were opened.
-    groups: usize,
+    opened: usize,
+    /// Whether the last of them takes more rows.
+    open: bool,
+    /// The most encoder threads the file gets; 0 for a file that the
+    /// thread that appends encodes itself.
+    threads: usize,
+    /// See `QUEUE_BYTES` and `OPEN_GROUPS`.
+    queue_bytes: usize,
+    open_groups: usize,
+    /// See `INLINE_CLOSE`.
+    inline_close: bool,
+    /// How long the waits of the thread that appends may add up to with
+    /// the GVL held; see `Engine::wait`.
+    hold: Duration,
+    /// How long they have, since the GVL was last released for one.
+    held: Duration,
+    /// The file writer, from when the footer is written.
+    finished: Option<SerializedFileWriter<Sink>>,
     /// Stops the sink from writing; see `Sink`.
     dead: Arc<AtomicBool>,
     /// The process that opened the file.
@@ -249,21 +1037,37 @@ pub(crate) struct Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Before the fields go: the file writer writes what it has
-        // buffered as it is dropped, and a file is only ever complete by
-        // `finish`. This is also all that the GC does to a writer nobody
-        // closed, apart from freeing it.
+        // Before anything of the file goes: the file writer writes what
+        // it has buffered as it is dropped, and a file is only ever
+        // complete by `finish`.
         self.dead.store(true, Ordering::Release);
+        if self.stranger().is_some() {
+            // A process forked from the one that opened the file. The
+            // encoder threads do not exist here, a lock one of them held
+            // at that moment stays locked for good, and the file is not
+            // this process's: nothing is told, waited for or locked.
+            return;
+        }
+        // This is also all that the GC does to a writer nobody closed,
+        // apart from freeing it: the threads are told, and not waited for.
+        self.shared.cancel();
+        let finished = self.finished.take();
+        let _ = guard(move || {
+            drop(finished);
+            Ok(())
+        });
     }
 }
 
 impl Engine {
-    /// Starts the file of `plan` on `sink`. Nothing is written yet.
+    /// Starts the file of `plan` on `sink`, to be encoded by up to
+    /// `threads` threads. Nothing is written yet, and no thread started.
     pub(crate) fn open(
         sink: Sink,
         plan: &Plan,
         columns: &[ColumnSpec],
         options: &Options,
+        threads: usize,
     ) -> Result<Self, ScanError> {
         guard(|| {
             let dead = sink.dead();
@@ -296,13 +1100,43 @@ impl Engine {
                     },
                 })
                 .collect();
+            let shared = Arc::new(Shared {
+                lanes,
+                state: Mutex::new(State {
+                    groups: VecDeque::new(),
+                    first: 0,
+                    spliced: 0,
+                    file: Some(file),
+                    queued: 0,
+                    error: None,
+                    stopped: false,
+                    interrupted: false,
+                    waiting: false,
+                    live: 0,
+                    idle: 0,
+                }),
+                work: Condvar::new(),
+                news: Condvar::new(),
+                stopped: AtomicBool::new(false),
+                encode: ENCODE.load(Ordering::Relaxed),
+                sink_delay: Duration::from_millis(SINK_DELAY_MS.load(Ordering::Relaxed)),
+            });
+            let open_groups = OPEN_GROUPS.load(Ordering::Relaxed).max(1);
             Ok(Self {
-                file,
+                shared,
                 dictionary,
                 direct,
-                lanes,
-                group: None,
-                groups: 0,
+                opened: 0,
+                open: false,
+                // More threads than there can be column chunks in the
+                // making at once would have nothing to do.
+                threads: threads.min(columns.len().saturating_mul(open_groups)),
+                queue_bytes: QUEUE_BYTES.load(Ordering::Relaxed).max(1),
+                open_groups,
+                inline_close: INLINE_CLOSE.load(Ordering::Relaxed),
+                hold: pipeline::hold(),
+                held: Duration::ZERO,
+                finished: None,
                 dead,
                 pid: process::id(),
             })
@@ -315,80 +1149,290 @@ impl Engine {
         (process::id() != self.pid).then_some(self.pid)
     }
 
-    /// The file the bytes go to.
-    pub(crate) fn file(&self) -> &File {
-        self.file.inner().file()
+    /// The file the bytes went to, once the footer is written.
+    pub(crate) fn file(&self) -> Option<&File> {
+        self.finished.as_ref().map(|file| file.inner().file())
+    }
+
+    /// Waits until there is room for the next hand-off: until fewer raw
+    /// bytes than the queue takes are waiting to be encoded, and, if the
+    /// hand-off opens a row group, until fewer row groups than may be are
+    /// waiting to go into the file. An `Ok` means the hand-off can be
+    /// made; nothing was changed either way.
+    pub(crate) fn make_room(&mut self, ruby: &Ruby) -> Result<(), Halt> {
+        let want = Want::Room {
+            queue: self.queue_bytes,
+            opens: (!self.open).then_some(self.opened),
+            most: self.open_groups,
+        };
+        self.wait(ruby, want)
+    }
+
+    /// Waits until every row group that was opened is in the file. The
+    /// last of them has to be ended first.
+    pub(crate) fn drain(&mut self, ruby: &Ruby) -> Result<(), Halt> {
+        let want = Want::Spliced {
+            opened: self.opened,
+        };
+        self.wait(ruby, want)
+    }
+
+    /// Waits until `want` is met.
+    ///
+    /// A wait starts with the GVL held: giving it up costs nothing while
+    /// no other Ruby thread wants it, and a whole time slice, about
+    /// 100 ms, as soon as one does. But the waits of a writer come one
+    /// after the other, as many as it hands off, and each is short: held
+    /// through all of them, the GVL would be held for as long as the
+    /// encoders are behind, which is the whole write for a caller that
+    /// converts faster than they encode. So the time of the waits with
+    /// the GVL held is added up, and once it comes to `hold`, the next
+    /// wait is made with the GVL released, which lets every other Ruby
+    /// thread run and starts the sum over.
+    ///
+    /// A wait with the GVL released ends when Ruby has an interrupt for
+    /// this thread. One that is to be acted on now comes back as
+    /// `Halt::Raised`; one that Ruby defers leaves the wait to go on.
+    fn wait(&mut self, ruby: &Ruby, want: Want) -> Result<(), Halt> {
+        loop {
+            {
+                let mut state = self.shared.lock();
+                if let Some(error) = state.error.take() {
+                    return Err(Halt::Failed(error));
+                }
+                if state.stopped {
+                    return Err(Halt::Failed(ScanError::Format(STOPPED.to_owned())));
+                }
+                if want.met(&state) {
+                    return Ok(());
+                }
+            }
+            if self.held < self.hold {
+                let started = Instant::now();
+                let met = self.shared.linger(want, started + (self.hold - self.held));
+                self.held += started.elapsed();
+                if met {
+                    continue;
+                }
+            }
+            let waiting = Waiting {
+                shared: &self.shared,
+                want,
+            };
+            let outcome = gvl::without_gvl(ruby, &waiting);
+            self.held = Duration::ZERO;
+            outcome.map_err(Halt::Raised)?;
+        }
     }
 
     /// Takes one hand-off: the rows of every column since the last, in
-    /// the order of the columns. They go to the row group that is open,
-    /// and open one if none is.
-    pub(crate) fn hand_off(&mut self, parts: Vec<Parts>) -> Result<(), ScanError> {
-        guard(|| {
-            if self.group.is_none() {
-                self.group = Some(self.open_group()?);
-            }
-            let actors = match self.group.as_mut() {
-                Some(actors) if actors.len() == parts.len() && self.lanes.len() == parts.len() => {
-                    actors
-                }
-                _ => return Err(ScanError::Format(WRONG_WIDTH.to_owned())),
-            };
-            for ((actor, lane), parts) in actors.iter_mut().zip(&self.lanes).zip(parts) {
-                actor.accept(lane, parts)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// The actors of the next row group. Each gets a column writer of
-    /// either factory, and drops one of them at its first hand-off.
-    fn open_group(&mut self) -> Result<Vec<Actor>, ScanError> {
-        let index = self.groups;
-        self.groups += 1;
-        let dictionary = self.dictionary.create_column_writers(index)?;
-        let direct = self.direct.create_column_writers(index)?;
-        if dictionary.len() != self.lanes.len() || direct.len() != self.lanes.len() {
+    /// the order of the columns; `None` for a hand-off without rows,
+    /// which only ends the row group. They go to the row group that is
+    /// open, and open one if none is. `last` says that the row group
+    /// ends with them, and `closing` that the hand-off is the one `close`
+    /// makes.
+    ///
+    /// The rows are encoded by the encoder threads, of which one more is
+    /// started if none is idle and the file may have more. A file
+    /// without threads has them encoded here, before this returns, and so
+    /// has a file that is closed before it started a thread: one of less
+    /// than a hand-off, which is written sooner than a thread is started
+    /// and waited for.
+    pub(crate) fn hand_off(
+        &mut self,
+        parts: Option<Vec<Parts>>,
+        last: bool,
+        closing: bool,
+    ) -> Result<(), ScanError> {
+        if parts
+            .as_ref()
+            .is_some_and(|parts| parts.len() != self.shared.lanes.len())
+        {
             return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
         }
-        Ok(self
+        let fresh = match self.open {
+            true => None,
+            false => Some(guard(|| self.new_group())?),
+        };
+        let width = self.shared.lanes.len();
+        let jobs: Vec<Job> = match parts {
+            Some(parts) => parts
+                .into_iter()
+                .map(|parts| Job {
+                    bytes: parts.raw_bytes(),
+                    parts: Some(parts),
+                    last,
+                })
+                .collect(),
+            None => (0..width)
+                .map(|_| Job {
+                    parts: None,
+                    bytes: 0,
+                    last,
+                })
+                .collect(),
+        };
+        let mut state = self.shared.lock();
+        if state.stopped {
+            let error = state
+                .error
+                .take()
+                .unwrap_or_else(|| ScanError::Format(STOPPED.to_owned()));
+            drop(state);
+            // The column writers of a row group that never was.
+            drop(Scrap::of(fresh.into_iter().collect(), None));
+            return Err(error);
+        }
+        if let Some(group) = fresh {
+            state.groups.push_back(group);
+            self.opened += 1;
+            self.open = true;
+        }
+        let Some(group) = state.groups.back_mut() else {
+            return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
+        };
+        let mut bytes = 0usize;
+        for (seat, job) in group.seats.iter_mut().zip(jobs) {
+            if seat.actor.is_some() && seat.jobs.is_empty() {
+                group.ready += 1;
+            }
+            bytes = bytes.saturating_add(job.bytes);
+            seat.bytes = seat.bytes.saturating_add(job.bytes);
+            seat.jobs.push_back(job);
+        }
+        state.queued = state.queued.saturating_add(bytes);
+        if last {
+            self.open = false;
+        }
+        let inline = self.threads == 0 || (closing && self.inline_close && state.live == 0);
+        let start = !inline && state.idle == 0 && state.live < self.threads;
+        if start {
+            state.live += 1;
+        }
+        let wake = state.idle > 0;
+        drop(state);
+        if wake {
+            self.shared.work.notify_all();
+        }
+        // No thread to be had for a file that has none: the rows are
+        // encoded here, as if none had been asked for.
+        let alone = start && !Worker::spawn(&self.shared) && self.shared.lock().live == 0;
+        if inline || alone {
+            self.shared.work(false);
+            if let Some(error) = self.shared.lock().error.take() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the row group that is open, if one is, without more rows.
+    pub(crate) fn end_group(&mut self, closing: bool) -> Result<(), ScanError> {
+        if !self.open {
+            return Ok(());
+        }
+        self.hand_off(None, true, closing)
+    }
+
+    /// The seats of the next row group. Each gets a column writer of
+    /// either factory, and drops one of them at its first hand-off.
+    /// Calls arrow-rs, so under `guard`.
+    fn new_group(&self) -> Result<Group, ScanError> {
+        let width = self.shared.lanes.len();
+        let dictionary = self.dictionary.create_column_writers(self.opened)?;
+        let direct = self.direct.create_column_writers(self.opened)?;
+        if dictionary.len() != width || direct.len() != width {
+            return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
+        }
+        let seats = self
+            .shared
             .lanes
             .iter()
             .zip(dictionary.into_iter().zip(direct))
-            .map(|(lane, (dictionary, direct))| Actor::new(lane.choice, dictionary, direct))
-            .collect())
-    }
-
-    /// Ends the row group that is open, if one is: closes its chunks and
-    /// splices them into the file.
-    pub(crate) fn end_group(&mut self) -> Result<(), ScanError> {
-        guard(|| {
-            let Some(actors) = self.group.take() else {
-                return Ok(());
-            };
-            let mut group = self.file.next_row_group()?;
-            for actor in actors {
-                actor.close()?.append_to_row_group(&mut group)?;
-            }
-            group.close()?;
-            Ok(())
+            .map(|(lane, (dictionary, direct))| Seat {
+                jobs: VecDeque::new(),
+                bytes: 0,
+                actor: Some(Box::new(Actor::new(lane.choice, dictionary, direct))),
+                chunk: None,
+            })
+            .collect();
+        Ok(Group {
+            seats,
+            ready: 0,
+            complete: 0,
         })
     }
 
     /// Writes the footer, with `pairs` as the key-value metadata of the
     /// file, and returns what the footer says together with the size of
-    /// the file. The row group that was open has to be ended first.
+    /// the file. Every row group has to be in the file: `drain` comes
+    /// first. The encoder threads have nothing left to do, and are told
+    /// so; the footer is written here.
     pub(crate) fn finish(
         &mut self,
         pairs: Vec<(String, String)>,
     ) -> Result<(ParquetMetaData, u64), ScanError> {
+        let file = {
+            let mut state = self.shared.lock();
+            if let Some(error) = state.error.take() {
+                return Err(error);
+            }
+            let file = state.file.take();
+            let scrap = state.stop();
+            self.shared.stopped.store(true, Ordering::Release);
+            drop(state);
+            drop(scrap);
+            file
+        };
+        self.shared.work.notify_all();
+        let Some(file) = file else {
+            return Err(ScanError::Format(NO_FILE.to_owned()));
+        };
+        let file = self.finished.insert(file);
         guard(|| {
             for (key, value) in pairs {
-                self.file
-                    .append_key_value_metadata(KeyValue::new(key, value));
+                file.append_key_value_metadata(KeyValue::new(key, value));
             }
-            let metadata = self.file.finish()?;
-            Ok((metadata, self.file.bytes_written() as u64))
+            let metadata = file.finish()?;
+            Ok((metadata, file.bytes_written() as u64))
         })
+    }
+
+    /// Ends the file for its encoder threads and waits, within limits,
+    /// until they are gone: a writer that has returned from `close` or
+    /// `abort`, or that has failed, is then not still at work.
+    ///
+    /// A thread stops at its next hand-off, so the wait is usually over
+    /// in the time one takes to encode, and it starts with the GVL held.
+    /// What is left of it after `hold` is made with the GVL released,
+    /// ends when Ruby has an interrupt for this thread, and is given up
+    /// after `LEAVE_WAIT` in any case: a thread that is still at work
+    /// then is left to finish what it is in the middle of, and takes
+    /// itself off the books when it is done. It writes nothing more: the
+    /// sink is dead by then.
+    ///
+    /// No Ruby code runs here. The writer may be ending in an exception
+    /// or a `break` that is yet to be resumed; see
+    /// `gvl::without_gvl_or_interrupts`.
+    pub(crate) fn leave(&mut self, ruby: &Ruby) {
+        // In a forked child there are no threads to wait for, and the
+        // lock may be held by one that no longer exists.
+        if self.stranger().is_some() {
+            return;
+        }
+        self.dead.store(true, Ordering::Release);
+        self.shared.cancel();
+        // An interrupt that was signalled while the writer waited is the
+        // writer's, and has been acted on or will be. It is not to end
+        // the wait below before that has begun.
+        self.shared.lock().interrupted = false;
+        if self.shared.gone(Instant::now() + self.hold, false) {
+            return;
+        }
+        let leaving = Leaving {
+            shared: &self.shared,
+            until: Instant::now() + pipeline::LEAVE_WAIT,
+        };
+        gvl::without_gvl_or_interrupts(ruby, &leaving);
     }
 }

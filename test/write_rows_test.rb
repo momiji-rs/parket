@@ -543,7 +543,7 @@ class WriteRowsTest < Minitest::Test
       { nil => "nil", 5 => "Integer", "a" => "String", :a => "Symbol", Object.new => "Object" }.each do |batch, got|
         error = assert_raises(TypeError) { w.append_batch(batch) }
 
-        assert_equal "append_batch takes a Hash of column name to Array or an Array of Arrays, got #{got}",
+        assert_equal "append_batch takes a Hash of column name to column or an Array of columns, got #{got}",
                      error.message
         refute_kind_of Parket::RowError, error
       end
@@ -595,12 +595,12 @@ class WriteRowsTest < Minitest::Test
         .each do |batch, got|
         error = assert_raises(TypeError) { w.append_batch(batch) }
 
-        assert_equal %(column "b": expected an Array, got #{got}), error.message
+        assert_equal %(column "b": expected an Array or a Parket::Buffer, got #{got}), error.message
         assert_raises(TypeError) { w.append_batch({ "a" => batch[0], "b" => batch[1] }) }
       end
       error = assert_raises(TypeError) { w.append_batch([7, ["x"]]) }
 
-      assert_equal 'column "a": expected an Array, got Integer', error.message
+      assert_equal 'column "a": expected an Array or a Parket::Buffer, got Integer', error.message
       error = assert_raises(ArgumentError) { w.append_batch([[1, 2, 3], %w[x y]]) }
 
       assert_equal 'column "b" has 2 values and column "a" has 3', error.message

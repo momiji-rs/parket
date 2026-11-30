@@ -2,8 +2,8 @@
 
 require "tmpdir"
 
-# The suite again, in the ways of reading a file that `rake test` does not
-# take by itself. Each task runs what the `test` task of the Rakefile runs
+# The suite again, in the ways of reading and of writing a file that
+# `rake test` does not take by itself. Each task runs what the `test` task of the Rakefile runs
 # (the same files, and TEST= and TESTOPTS= mean the same), with something
 # added to the environment.
 #
@@ -18,6 +18,13 @@ module ParketTestModes
     # Every scan on decode threads, however small the file, and with one
     # byte of room to read ahead, so that every decode thread also goes
     # through waiting for room. PARKET_FORCE_BUDGET sets another budget.
+    #
+    # And every file written on encoder threads, however small: the rows
+    # that a close hands off go to a thread as well, and with one byte of
+    # room for rows that are not encoded yet, every hand-off waits for
+    # the one before it. A writer that was asked for no threads
+    # (`threads: 0`) still has none.
+    #
     # A process that cannot load parket (gem, cargo's helpers) is left
     # alone.
     threads: <<~'RUBY',
@@ -27,6 +34,7 @@ module ParketTestModes
         nil
       else
         Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: Integer(ENV.fetch("PARKET_FORCE_BUDGET", "1")))
+        Parket.__send__(:_write_tuning, inline_close: false, queue_bytes: 1)
       end
     RUBY
 
@@ -219,12 +227,12 @@ module ParketTestModes
 end
 
 namespace :test do
-  desc "Run the tests with every scan decoded on the calling thread (PARKET_THREADS=0)"
+  desc "Run the tests with every scan decoded, and every file encoded, on the calling thread (PARKET_THREADS=0)"
   task inline: :compile do
     ParketTestModes.run("PARKET_THREADS" => "0")
   end
 
-  desc "Run the tests with every scan forced onto decode threads, with no room to read ahead"
+  desc "Run the tests with every scan and every write forced onto threads, with no room to run ahead"
   task threaded: :compile do
     ParketTestModes.preloaded(:threads) { |rubyopt| ParketTestModes.run("RUBYOPT" => rubyopt) }
   end

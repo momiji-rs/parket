@@ -122,12 +122,10 @@ module Parket
         dictionary = dictionary_setting(dictionary)
         delta = flag(delta, "delta")
         pairs = metadata_seed(metadata)
-        # Every hand-off is encoded by the thread that appends, whatever
-        # the count: it is checked, and has no other effect.
-        Parket.__send__(:check_threads, threads, "threads") unless threads.nil?
+        threads = threads.nil? ? Parket.default_threads : Parket.__send__(:check_threads, threads, "threads")
         raise ArgumentError, "fsync: true is not available for a path" if flag(fsync, "fsync")
 
-        writer = _open_path(path, native, codec, level, rows, bytes, statistics, dictionary, delta)
+        writer = _open_path(path, native, codec, level, rows, bytes, statistics, dictionary, delta, threads)
         writer.__send__(:set_up, schema, path, pairs)
         writer
       end
@@ -366,8 +364,13 @@ module Parket
     #                     writes the differences between them.
     # metadata::          a Hash of String or Symbol to String, which
     #                     Writer#metadata starts as.
-    # threads::           as for Parket.open: +nil+ is
-    #                     Parket.default_threads.
+    # threads::           how many threads encode and compress what was
+    #                     appended, beside the thread that appends: +nil+
+    #                     is Parket.default_threads, as for Parket.open,
+    #                     and 0 has the thread that appends do it all. They
+    #                     are started when the file has enough rows to hand
+    #                     one some, and a small file is written without.
+    #                     The file is the same bytes whatever the number.
     def write(destination, **options)
       writer = Writer.__send__(:open, destination, **options)
       return writer unless block_given?
@@ -389,14 +392,17 @@ module Parket
     # Closes the writer of a block that returned. A block that aborted it
     # has no file to return, and one that closed it gets the same file.
     def finish(writer)
+      closed = false
       return nil if writer.__send__(:_state) == :aborted
 
-      writer.close
-    rescue Exception
-      # Whatever the close failed with, the block form leaves no writer
-      # behind for the GC to clean up after.
-      writer.abort
-      raise
+      file = writer.close
+      closed = true
+      file
+    ensure
+      # Whatever the close was left by, an exception or the thread being
+      # killed while it waited for the encoder threads, the block form
+      # leaves no writer behind for the GC to clean up after.
+      writer.abort unless closed
     end
   end
 end

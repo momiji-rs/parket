@@ -36,9 +36,10 @@ use crate::{
 };
 
 use self::{
+    batch::Element,
     cell::{Bad, Reader},
     column::ColumnBuilder,
-    engine::{Engine, Limits},
+    engine::{Engine, Halt, Limits},
     props::{Level, Options},
     schema::ColumnSpec,
     sink::{Sink, Stage},
@@ -51,7 +52,7 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     // and `dup` would produce an object with no Rust state behind it.
     class.undef_default_alloc_func();
 
-    class.define_singleton_method("_open_path", function!(Writer::open_path, 9))?;
+    class.define_singleton_method("_open_path", function!(Writer::open_path, 10))?;
 
     class.define_method("<<", method!(Writer::push, 1))?;
     class.define_method("append_rows", method!(Writer::append_rows, 1))?;
@@ -71,6 +72,9 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
 struct Column {
     spec: ColumnSpec,
     reader: Reader,
+    /// What the elements of a `Parket::Buffer` of the column are; `None`
+    /// for a column that takes none.
+    packed: Option<Element>,
     builder: ColumnBuilder,
 }
 
@@ -120,12 +124,13 @@ const NO_ENGINE: &str = "an open writer has no file to write to";
 struct Core {
     columns: Vec<Column>,
     limits: Limits,
-    /// What a row adds to the raw size of a hand-off whatever its values:
-    /// the bytes, and the bits (booleans and validity).
-    row_bytes: usize,
-    row_bits: usize,
     /// The rows the builders hold: those since the last hand-off.
     pending: usize,
+    /// Whether those rows are to be handed off before any more are
+    /// converted: a hand-off that was due, and that an interrupt came
+    /// before. The next call makes it first, so that the rows of a
+    /// hand-off are the same whether or not a wait was cut short.
+    owed: bool,
     /// The rows every builder has room for beyond those it holds.
     spare: usize,
     /// The rows of the open row group, those of the builders included.
@@ -146,19 +151,13 @@ struct Core {
 
 impl Core {
     /// The raw bytes of the rows the builders hold: the size of their
-    /// values before any encoding. Fixed-width values count their width,
-    /// a string its bytes and four for its offset, a boolean a bit, and a
-    /// column that may hold nulls a bit per row.
+    /// values before any encoding; see `ColumnBuilder::raw_bytes`. They
+    /// depend on the values alone: a column that is declared nullable
+    /// and holds no null counts what one that is not does.
     fn pending_bytes(&self) -> usize {
-        let data: usize = self
-            .columns
-            .iter()
-            .map(|column| column.builder.data_bytes())
-            .sum();
-        self.row_bytes
-            .saturating_mul(self.pending)
-            .saturating_add(self.row_bits.saturating_mul(self.pending).div_ceil(8))
-            .saturating_add(data)
+        self.columns.iter().fold(0usize, |bytes, column| {
+            bytes.saturating_add(column.builder.raw_bytes(self.pending))
+        })
     }
 
     fn heap_bytes(&self) -> usize {
@@ -168,18 +167,28 @@ impl Core {
             .sum()
     }
 
-    /// Hands the rows of the builders off to be encoded, and ends the row
-    /// group if it now has the rows or the raw bytes of one. Row groups
-    /// are cut here and nowhere else, by what was appended alone.
-    fn hand_off(&mut self) -> Result<(), Fault> {
-        let bytes = self.pending_bytes();
-        let rows = self.pending;
+    /// The engine of an open writer, in the process that opened it.
+    fn engine(&mut self) -> Result<&mut Engine, Fault> {
         let Some(engine) = self.engine.as_mut() else {
             return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
         };
-        if let Some(pid) = engine.stranger() {
-            return Err(Fault::Forked(pid));
+        match engine.stranger() {
+            Some(pid) => Err(Fault::Forked(pid)),
+            None => Ok(engine),
         }
+    }
+
+    /// Hands the rows of the builders off to be encoded, and ends the row
+    /// group with them if it now has the rows or the raw bytes of one, or
+    /// if the file is `closing`. Row groups are cut here and nowhere
+    /// else, by what was appended alone.
+    ///
+    /// Waits for nothing: the room for the hand-off was waited for
+    /// before, see `Engine::make_room`.
+    fn hand_off(&mut self, closing: bool) -> Result<(), Fault> {
+        let bytes = self.pending_bytes();
+        let rows = self.pending;
+        self.engine()?;
         let parts = self
             .columns
             .iter_mut()
@@ -187,52 +196,49 @@ impl Core {
             .collect();
         self.pending = 0;
         self.spare = 0;
-        engine.hand_off(parts)?;
+        self.owed = false;
         self.group_bytes = self.group_bytes.saturating_add(bytes);
-        if self.group_rows >= self.limits.row_group_rows
-            || self.group_bytes >= self.limits.row_group_bytes
-        {
-            engine.end_group()?;
+        let last = closing
+            || self.group_rows >= self.limits.row_group_rows
+            || self.group_bytes >= self.limits.row_group_bytes;
+        if last {
             self.group_rows = 0;
             self.group_bytes = 0;
         }
+        self.engine()?.hand_off(Some(parts), last, closing)?;
         Ok(())
     }
 
-    /// Completes the file: the rows that are left, the footer with `pairs`
-    /// as its key-value metadata, and the rename to the destination.
-    fn finish(&mut self, pairs: Vec<(String, String)>) -> Result<(), Fault> {
-        match self.engine.as_ref().map(Engine::stranger) {
-            Some(None) => {}
-            Some(Some(pid)) => return Err(Fault::Forked(pid)),
-            None => return Err(ScanError::Format(NO_ENGINE.to_owned()).into()),
+    /// Completes the file whose row groups are all in it: the footer with
+    /// `pairs` as its key-value metadata, and the rename to the
+    /// destination. On the thread that closes, with the GVL held, and
+    /// with nothing in between that Ruby could interrupt.
+    fn complete(&mut self, pairs: Vec<(String, String)>) -> Result<Summary, Fault> {
+        let rows = self.rows;
+        let (metadata, bytes) = self.engine()?.finish(pairs)?;
+        if let (Some(stage), Some(engine)) = (self.stage.as_mut(), self.engine.as_ref()) {
+            let Some(file) = engine.file() else {
+                return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
+            };
+            stage.publish(file).map_err(ScanError::from)?;
         }
-        if self.pending > 0 {
-            self.hand_off()?;
-        }
-        let Some(engine) = self.engine.as_mut() else {
-            return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
-        };
-        engine.end_group()?;
-        let (metadata, bytes) = engine.finish(pairs)?;
-        if let Some(stage) = self.stage.as_mut() {
-            stage.publish(engine.file()).map_err(ScanError::from)?;
-        }
-        let summary = Summary {
-            rows: self.rows,
+        Ok(Summary {
+            rows,
             row_groups: metadata.num_row_groups(),
             bytes,
             metadata,
-        };
-        self.discard(End::Closed(summary));
-        Ok(())
+        })
     }
 
     /// Gives up everything the writer holds for writing, and leaves it at
-    /// `end`: the encoder and the file, the staged file if it was not
-    /// renamed, and the rows that were not handed off.
-    fn discard(&mut self, end: End) {
-        if let Some(engine) = self.engine.take() {
+    /// `end`: the encoder threads, which are told and waited for, the
+    /// encoder and the file, the staged file if it was not renamed, and
+    /// the rows that were not handed off.
+    fn discard(&mut self, ruby: &Ruby, end: End) {
+        if let Some(mut engine) = self.engine.take() {
+            // First the threads: once they are gone, or given up on,
+            // nothing writes to the file, and it can be removed.
+            engine.leave(ruby);
             // Under `guard`: after a failure the encoder may be in any
             // state, and it is arrow-rs that takes it apart.
             let _ = guard(move || {
@@ -248,6 +254,7 @@ impl Core {
         }
         self.pending = 0;
         self.spare = 0;
+        self.owed = false;
         self.end = end;
     }
 }
@@ -384,20 +391,96 @@ impl Call<'_> {
         bad.error(ruby, first, columns.len(), column, name)
     }
 
-    /// Hands the converted rows off, and then lets Ruby act on what it
-    /// has for this thread: a signal, a `Timeout`, a `Thread#kill`, or
-    /// another thread's turn. This is the one place in an append where
-    /// Ruby code may run, and it is outside every conversion: the rows
-    /// handed off are in the file whatever happens next.
-    fn hand_off(&mut self, ruby: &Ruby) -> Result<(), Error> {
-        if let Err(fault) = self.core.hand_off() {
-            return Err(self.fail(ruby, fault));
-        }
-        ruby.thread_check_ints()?;
+    /// Fails if this call is one that a continuation brought back; see
+    /// `Call`. Asked wherever Ruby code may have run.
+    fn current(&self, ruby: &Ruby) -> Result<(), Error> {
         if self.writer.epoch.get() != self.epoch {
             return Err(Error::new(ruby.exception_runtime_error(), REENTERED));
         }
         Ok(())
+    }
+
+    /// What a wait of this call ended in. A failure of the encoder or
+    /// the sink fails the writer; an interrupt leaves it as it was.
+    fn waited(
+        &mut self,
+        ruby: &Ruby,
+        outcome: Result<Result<(), Halt>, Fault>,
+    ) -> Result<(), Error> {
+        match outcome {
+            Ok(Ok(())) => self.current(ruby),
+            Ok(Err(Halt::Raised(error))) => Err(error),
+            Ok(Err(Halt::Failed(error))) => Err(self.fail(ruby, error.into())),
+            Err(fault) => Err(self.fail(ruby, fault)),
+        }
+    }
+
+    /// Hands the converted rows off, and then lets Ruby act on what it
+    /// has for this thread: a signal, a `Timeout`, a `Thread#kill`, or
+    /// another thread's turn.
+    ///
+    /// The hand-off waits first, for the encoder threads to have room for
+    /// it, and that wait and the look after it are the places in an
+    /// append where Ruby code may run. Both are outside every conversion.
+    /// An interrupt that ends the wait leaves the rows where they are,
+    /// accepted and not handed off, and the hand-off owed: the writer is
+    /// as good as before, and the next call makes the hand-off first. The
+    /// rows that were handed off are in the file whatever happens next.
+    fn hand_off(&mut self, ruby: &Ruby) -> Result<(), Error> {
+        self.core.owed = true;
+        let room = self.core.engine().map(|engine| engine.make_room(ruby));
+        self.waited(ruby, room)?;
+        if let Err(fault) = self.core.hand_off(false) {
+            return Err(self.fail(ruby, fault));
+        }
+        ruby.thread_check_ints()?;
+        self.current(ruby)
+    }
+
+    /// Makes the hand-off that an earlier call left owed, if one did.
+    fn settle(&mut self, ruby: &Ruby) -> Result<(), Error> {
+        if self.core.owed {
+            self.hand_off(ruby)?;
+        }
+        Ok(())
+    }
+
+    /// Completes the file: hands off the rows that are left, waits until
+    /// every row group is in the file, and then writes the footer and
+    /// gives the file its name.
+    ///
+    /// The two waits are where an interrupt lands, and it lands before
+    /// the footer: the writer is then still open, with nothing at the
+    /// destination, and whoever rescues the interrupt may close again or
+    /// abort. From the footer on nothing waits and nothing looks.
+    fn finish(&mut self, ruby: &Ruby, pairs: Vec<(String, String)>) -> Result<(), Error> {
+        if self.core.pending > 0 {
+            let room = self.core.engine().map(|engine| engine.make_room(ruby));
+            self.waited(ruby, room)?;
+            if let Err(fault) = self.core.hand_off(true) {
+                return Err(self.fail(ruby, fault));
+            }
+        } else {
+            // A row group that the last hand-off left open ends here.
+            let ended = self
+                .core
+                .engine()
+                .and_then(|engine| Ok(engine.end_group(true)?));
+            if let Err(fault) = ended {
+                return Err(self.fail(ruby, fault));
+            }
+            self.core.group_rows = 0;
+            self.core.group_bytes = 0;
+        }
+        let drained = self.core.engine().map(|engine| engine.drain(ruby));
+        self.waited(ruby, drained)?;
+        match self.core.complete(pairs) {
+            Ok(summary) => {
+                self.core.discard(ruby, End::Closed(summary));
+                Ok(())
+            }
+            Err(fault) => Err(self.fail(ruby, fault)),
+        }
     }
 
     /// The exception for `fault`. A failure of the sink or the encoder is
@@ -429,7 +512,8 @@ impl Call<'_> {
             ErrorType::Exception(exception) => unsafe { exception.classname() }.into_owned(),
             ErrorType::Jump(_) => String::new(),
         };
-        self.core.discard(End::Failed(format!("{class}: {what}")));
+        self.core
+            .discard(ruby, End::Failed(format!("{class}: {what}")));
         self.writer.state.store(FAILED, Ordering::Release);
         error
     }
@@ -451,6 +535,7 @@ impl Writer {
         statistics: bool,
         dictionary: Option<bool>,
         delta: bool,
+        threads: usize,
     ) -> Result<Obj<Self>, Error> {
         check_stack(ruby, STACK_HEADROOM)?;
         let path = SourcePath {
@@ -480,38 +565,39 @@ impl Writer {
         let options = Options::new(&compression, level, statistics, dictionary, delta)
             .map_err(|message| Error::new(ruby.exception_arg_error(), message))?;
         let plan = guard(|| schema::plan(&specs)).map_err(|error| to_rb(ruby, error))?;
+        let limits = Limits::current(row_group_rows, row_group_bytes);
         // Every column gets its builder, and then its reader. A column
         // without one is of a type that has a place in a file, and that
         // this writer has no way to take values for.
         let mut columns = Vec::with_capacity(specs.len());
         for spec in &specs {
             let builder = ColumnBuilder::new(spec.kind.storage(), spec.nullable);
-            let Some(reader) = Reader::of(spec.kind) else {
-                return Err(Error::new(
-                    ruby.get_inner(&UNSUPPORTED_ERROR),
-                    format!(
-                        "column {:?}: {:?}: parket cannot write {} columns",
-                        spec.name,
-                        spec.type_text(),
-                        spec.kind.to_string().split('(').next().unwrap_or_default(),
-                    ),
-                ));
+            let packed = Element::of(spec.kind);
+            let reader = match Reader::of(spec.kind) {
+                Some(reader) => reader,
+                None if limits.buffers_only && packed.is_some() => Reader::Unread,
+                None => {
+                    return Err(Error::new(
+                        ruby.get_inner(&UNSUPPORTED_ERROR),
+                        format!(
+                            "column {:?}: {:?}: parket cannot write {} columns",
+                            spec.name,
+                            spec.type_text(),
+                            spec.kind.to_string().split('(').next().unwrap_or_default(),
+                        ),
+                    ));
+                }
             };
             columns.push(Column {
                 spec: spec.clone(),
                 reader,
+                packed,
                 builder,
             });
         }
-        let (row_bytes, row_bits) = columns
-            .iter()
-            .map(|column| column.builder.row_size())
-            .fold((0usize, 0usize), |(bytes, bits), (more, bit)| {
-                (bytes.saturating_add(more), bits + bit)
-            });
         let (stage, file) = Stage::create(&path.bytes)
             .map_err(|error| to_rb(ruby, ScanError::from(error).with_path(&path)))?;
-        let engine = Engine::open(Sink::new(file), &plan, &specs, &options)
+        let engine = Engine::open(Sink::new(file), &plan, &specs, &options, threads)
             .map_err(|error| to_rb(ruby, error))?;
         let writer = ruby.obj_wrap(Self {
             keys: specs
@@ -526,10 +612,9 @@ impl Writer {
             epoch: Cell::new(0),
             core: RefCell::new(Core {
                 columns,
-                limits: Limits::current(row_group_rows, row_group_bytes),
-                row_bytes,
-                row_bits,
+                limits,
                 pending: 0,
+                owed: false,
                 spare: 0,
                 group_rows: 0,
                 group_bytes: 0,
@@ -544,7 +629,7 @@ impl Writer {
             // A writer that cannot be handed out is over, and gives up
             // its file now rather than when the GC gets to it.
             if let Ok(mut core) = writer.core.try_borrow_mut() {
-                core.discard(End::Aborted);
+                core.discard(ruby, End::Aborted);
             }
             writer.state.store(ABORTED, Ordering::Release);
             ffi::keep_alive(&writer.as_raw());
@@ -579,15 +664,33 @@ impl Writer {
 
     /// The writer `rb_self` is. The appends take their receiver as the
     /// object it is, so that they can return it, and look for the writer
-    /// in it once: each look is a protected call into Ruby.
-    fn of(rb_self: &Value) -> Result<&Self, Error> {
-        <&Self>::try_convert(*rb_self)
+    /// in it themselves: what magnus does to hand a method a `&Self` is a
+    /// protected call into Ruby, which `<<` would make once per row.
+    ///
+    /// Ruby lets a method of this class be called on an instance of it
+    /// only, and an instance is only ever made around a writer. Whether
+    /// that is what `rb_self` is is asked all the same, and anything else
+    /// raises the TypeError it would raise from magnus.
+    fn of<'a>(ruby: &Ruby, rb_self: &'a Value) -> Result<&'a Self, Error> {
+        // SAFETY: the GVL is held, and the receiver of the method that is
+        // running is alive for as long as the method runs; the reference
+        // does not outlive the borrow of it.
+        match unsafe { ffi::wrapped::<Self>(rb_self.as_raw()) } {
+            Some(writer) => Ok(writer),
+            None => Err(Error::new(
+                ruby.exception_type_error(),
+                format!(
+                    "no implicit conversion of {} into Parket::Writer",
+                    ffi::describe(ruby, rb_self.as_raw()).class
+                ),
+            )),
+        }
     }
 
     /// `writer << row`: one row, an Array of its values in the order of
     /// the schema. Either the row is appended or the writer is as it was.
     fn push(ruby: &Ruby, rb_self: Value, row: Value) -> Result<Value, Error> {
-        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
         call.open(ruby)?;
         rows::push(ruby, &mut call, row.as_raw())?;
         Ok(rb_self)
@@ -596,7 +699,7 @@ impl Writer {
     /// `writer.append_rows(rows)`: an Array of such rows.
     fn append_rows(ruby: &Ruby, rb_self: Value, rows: Value) -> Result<Value, Error> {
         check_stack(ruby, STACK_HEADROOM)?;
-        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
         call.open(ruby)?;
         rows::append_rows(ruby, &mut call, rows.as_raw())?;
         Ok(rb_self)
@@ -605,7 +708,7 @@ impl Writer {
     /// `writer.append_batch(columns)`: whole columns of one length.
     fn append_batch(ruby: &Ruby, rb_self: Value, columns: Value) -> Result<Value, Error> {
         check_stack(ruby, STACK_HEADROOM)?;
-        let mut call = Self::of(&rb_self)?.enter(ruby)?;
+        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
         call.open(ruby)?;
         batch::append_batch(ruby, &mut call, columns.as_raw())?;
         Ok(rb_self)
@@ -623,9 +726,7 @@ impl Writer {
         check_stack(ruby, STACK_HEADROOM)?;
         let mut call = rb_self.enter(ruby)?;
         if matches!(call.core.end, End::Open) {
-            if let Err(fault) = call.core().finish(pairs) {
-                return Err(call.fail(ruby, fault));
-            }
+            call.finish(ruby, pairs)?;
             rb_self.state.store(CLOSED, Ordering::Release);
         }
         match &call.core.end {
@@ -646,7 +747,7 @@ impl Writer {
         check_stack(ruby, STACK_HEADROOM)?;
         let mut call = rb_self.enter(ruby)?;
         if matches!(call.core.end, End::Open) {
-            call.core().discard(End::Aborted);
+            call.core().discard(ruby, End::Aborted);
             rb_self.state.store(ABORTED, Ordering::Release);
         }
         Ok(())

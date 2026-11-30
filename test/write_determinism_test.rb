@@ -1,0 +1,166 @@
+# frozen_string_literal: true
+
+require "test_helper"
+require "digest"
+require "fileutils"
+require "tmpdir"
+
+# What a file holds is decided by its rows and its options. Not by how
+# the rows were appended, one at a time, in bulk or as columns; not by
+# how many threads encoded them; and not by which of them finished first.
+# So the same rows give the same file, byte for byte, every time.
+class WriteDeterminismTest < Minitest::Test
+  THREADS = [0, 1, 4, 8].freeze
+
+  def setup
+    @dir = Dir.mktmpdir("parket-write")
+    @out = File.join(@dir, "out.parquet")
+  end
+
+  def teardown
+    FileUtils.remove_entry(@dir)
+  end
+
+  # The rows as columns; no rows are still as many columns.
+  COLUMNS = ->(w, rows) { Array.new(w.schema.size) { |index| rows.map { |row| row[index] } } }
+
+  # Every way of appending rows that are Arrays.
+  SHAPES = {
+    "<<" => ->(w, rows) { rows.each { |row| w << row } },
+    "append_rows" => ->(w, rows) { w.append_rows(rows) },
+    "append_rows in slices of 7" => ->(w, rows) { rows.each_slice(7) { |slice| w.append_rows(slice) } },
+    "append_rows in slices of 1000" => ->(w, rows) { rows.each_slice(1000) { |slice| w.append_rows(slice) } },
+    "append_batch of Arrays" => ->(w, rows) { w.append_batch(COLUMNS.call(w, rows)) },
+    "append_batch of a Hash" => ->(w, rows) { w.append_batch(w.schema.names.zip(COLUMNS.call(w, rows)).to_h) },
+    "append_batch in slices of 13" => lambda { |w, rows|
+      rows.each_slice(13) { |slice| w.append_batch(COLUMNS.call(w, slice)) }
+    },
+    "<< and append_rows and append_batch in turn" => lambda { |w, rows|
+      rows.each_slice(50).with_index do |slice, turn|
+        case turn % 3
+        when 0 then slice.each { |row| w << row }
+        when 1 then w.append_rows(slice)
+        else w.append_batch(COLUMNS.call(w, slice))
+        end
+      end
+    }
+  }.freeze
+
+  # Writes +rows+ in every shape and with every number of threads, and
+  # returns the digest all the files have, or fails naming the ones that
+  # differ from the first.
+  def one_file(schema, rows, shapes: SHAPES, **options)
+    digests = shapes.flat_map do |shape, append|
+      THREADS.map do |threads|
+        file = Parket.write(@out, schema:, threads:, **options) { |w| append.call(w, rows) }
+
+        assert_equal rows.size, file.num_rows
+        ["#{shape}, #{threads} threads", Digest::SHA256.file(@out).hexdigest]
+      end
+    end
+    odd = digests.reject { |_, digest| digest == digests[0][1] }.map(&:first)
+
+    assert_empty odd, "these wrote another file than #{digests[0][0]}"
+    digests[0][1]
+  end
+
+  def read_rows
+    Parket.open(@out) { |f| f.each_row(as: :array).to_a }
+  end
+
+  # Every type the writer takes values for, nulls among them, in row
+  # groups that the threads finish in an order of their own.
+  def test_the_same_rows_give_the_same_bytes
+    schema = { id: "int64 not null", small: :int8, n: :int32, big: :uint64, x: :float64, f: :float32, flag: :boolean,
+               name: :string, cat: "string not null", blob: :binary }
+    rows = Array.new(5000) do |index|
+      [index, (index % 200) - 100, (index % 7).zero? ? nil : index * 3, (index % 11).zero? ? nil : (2**63) + index,
+       index * 0.25, (index % 5).zero? ? nil : index / 8.0, (index % 3).zero? ? nil : index.even?,
+       (index % 13).zero? ? nil : "name-#{index}", %w[red green blue][index % 3], (index % 251).chr * (index % 17)]
+    end
+    one_file(schema, rows, row_group_rows: 700)
+
+    assert_equal rows.map { |row| row[0, 9] + [row[9].b] }, read_rows
+    Parket.open(@out) { |f| assert_equal [700] * 7 + [100], f.row_groups.map(&:num_rows) }
+  end
+
+  # Values of 100 KB are handed off by their bytes, on the grid of rows,
+  # and values of 3 MiB as soon as a column holds 8 MiB of them: where
+  # that is must not depend on how the rows arrive. The row groups of the
+  # long values take their threads longest, and are not the last.
+  def test_long_values_give_the_same_bytes
+    schema = { id: "int64 not null", text: :string, blob: :binary }
+    long = Array.new(8) { |index| (97 + index).chr * (100 * 1024) }
+    huge = Array.new(3) { |index| (65 + index).chr * (3 << 20) }
+    rows = Array.new(1500) do |index|
+      text = case index
+             when 0...130 then long[index % 8]
+             when 400...407 then huge[index % 3]
+             else "short-#{index}"
+             end
+      [index, (index % 19).zero? ? nil : text, index < 60 ? long[index % 8].b : "b#{index}".b]
+    end
+    one_file(schema, rows, row_group_rows: 500, compression: :snappy)
+
+    assert_equal rows, read_rows
+  end
+
+  # The same with what the test run may have tuned put aside, and then
+  # with every wait a writer has forced on it: hand-offs of a few rows,
+  # no room for rows that are not encoded yet, one row group at a time,
+  # a sink that is slower than the encoders, threads for the smallest
+  # file, and no thread to be had at all.
+  def test_the_settings_of_a_test_run_change_no_byte
+    schema = { id: "int64 not null", name: :string, x: :float64 }
+    rows = Array.new(3000) { |index| [index, (index % 9).zero? ? nil : "name-#{index % 400}", index * 0.5] }
+    shapes = SHAPES.slice("<<", "append_rows", "append_batch in slices of 13")
+    plain = { queue_bytes: 8 << 20, open_groups: 4, sink_delay: 0, inline_close: true, spawn: true }
+    reference = with_write_tuning(**plain) { one_file(schema, rows, shapes:, row_group_rows: 400) }
+    [{ queue_bytes: 1 }, { open_groups: 1 }, { sink_delay: 1 }, { inline_close: false }, { spawn: false },
+     { queue_bytes: 1, open_groups: 1, inline_close: false }].each do |settings|
+      digest = with_write_tuning(**plain, **settings) { one_file(schema, rows, shapes:, row_group_rows: 400) }
+
+      assert_equal reference, digest, settings.inspect
+    end
+  end
+
+  # A file of less than a hand-off is written by the thread that closes
+  # it, and a file of many by threads: the same bytes.
+  def test_a_file_of_one_hand_off_is_the_same_with_and_without_threads
+    schema = { id: "int64 not null", name: :string }
+    [0, 1, 5, 4096, 16_384, 16_385].each do |count|
+      rows = Array.new(count) { |index| [index, "name-#{index}"] }
+      one_file(schema, rows, shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays"))
+    end
+  end
+
+  # Columns given as buffers are the columns given as Arrays.
+  def test_buffers_give_the_bytes_that_arrays_give
+    schema = { id: "int64 not null", n: :int32, small: :int16, x: :float64, f: :float32, flag: :boolean, u: :uint8 }
+    rows = Array.new(40_000) do |index|
+      [index, (index % 7).zero? ? nil : index * 3, (index % 300) - 150, index * 0.25,
+       (index % 5).zero? ? nil : index / 8.0, (index % 3).zero? ? nil : index.even?, index % 256]
+    end
+    arrays = one_file(schema, rows, shapes: SHAPES.slice("append_rows"), row_group_rows: 9000)
+    seed = File.join(@dir, "seed.parquet")
+    FileUtils.cp(@out, seed)
+    Parket.open(seed) do |f|
+      buffers = f.schema.names.map { |name| f.column(name).to_buffer }
+      shapes = {
+        "append_batch of buffers" => ->(w, _rows) { w.append_batch(buffers) },
+        "append_batch of a Hash of buffers" => ->(w, _rows) { w.append_batch(f.schema.names.zip(buffers).to_h) },
+        "append_batch of buffers and Arrays" => lambda { |w, given|
+          w.append_batch(buffers.each_with_index.map { |buffer, index| index.odd? ? buffer : given.map { |row| row[index] } })
+        },
+        "append_batch of the buffers of each row group" => lambda { |w, _rows|
+          f.row_groups.each_index do |group|
+            w.append_batch(f.schema.names.map { |name| f.column(name, row_groups: group).to_buffer })
+          end
+        }
+      }
+
+      assert_equal arrays, one_file(schema, rows, shapes:, row_group_rows: 9000)
+    end
+    assert_equal rows, read_rows
+  end
+end

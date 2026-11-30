@@ -732,7 +732,8 @@ class WriteControlFlowTest < Minitest::Test
       Signal.trap("XFSZ", "IGNORE")
       Process.setrlimit(Process::RLIMIT_FSIZE, 64 * 1024)
       rows = Array.new(20_000) { |index| [index, "name-#{index}-#{index.hash}"] }
-      writer = Parket.write(out, schema: { id: "int64 not null", name: :string }, compression: :uncompressed)
+      writer = Parket.write(out, schema: { id: "int64 not null", name: :string }, compression: :uncompressed,
+                                 threads: Integer(ARGV[1]))
       begin
         10.times { writer.append_rows(rows) }
         writer.close
@@ -749,14 +750,19 @@ class WriteControlFlowTest < Minitest::Test
         puts error.message
       end
       p writer.abort
-      puts Dir.children(File.dirname(out)).inspect
+      puts Dir.children(File.dirname(out)).inspect, Parket.__send__(:_live_workers)
     RUBY
-    output, status = run_ruby(script, @out)
+    # Whoever writes the row group that does not fit, the thread that
+    # appends or an encoder thread, the error is the one of the file,
+    # raised by the append or the close that comes next.
+    [0, 1, 4].each do |threads|
+      output, status = run_ruby(script, @out, threads)
 
-    assert_predicate status, :success?, output
-    failed = "writer failed: Errno::EFBIG: File too large (os error 27)"
-    assert_equal ["Errno::EFBIG", "true", "true", "true", "true", failed, failed, failed, failed, "nil", "[]"],
-                 output.lines(chomp: true)
+      assert_predicate status, :success?, output
+      failed = "writer failed: Errno::EFBIG: File too large (os error 27)"
+      assert_equal ["Errno::EFBIG", "true", "true", "true", "true", failed, failed, failed, failed, "nil", "[]", "0"],
+                   output.lines(chomp: true), "#{threads} threads"
+    end
   end
 
   def test_the_block_form_of_a_write_that_fails
@@ -792,6 +798,138 @@ class WriteControlFlowTest < Minitest::Test
     assert_match(/\Awriter failed: Errno::E\w+: /, assert_raises(Parket::ClosedError) { writer.close }.message)
     assert_equal ["out.parquet"], files
     assert File.directory?(@out)
+  end
+
+  # --- encoder threads -------------------------------------------------
+
+  ONE_HAND_OFF = 16_384
+
+  # A file of less than a hand-off is encoded by the thread that closes
+  # it: starting a thread and waiting for it would take longer than the
+  # file. So is every file of a writer without threads.
+  def test_a_small_file_and_a_file_without_threads_start_no_thread
+    rows = Array.new(ONE_HAND_OFF + 1) { |index| [index, "name-#{index}"] }
+    with_tuning(inline_close: true, queue_bytes: 8 << 20) do
+      assert_equal 0, threads_started { Parket.write(@out, schema: SCHEMA, threads: 4) { |w| w.append_rows(ROWS) } }
+      started = threads_started do
+        Parket.write(@out, schema: SCHEMA, threads: 4) { |w| w.append_rows(rows.first(ONE_HAND_OFF - 1)) }
+      end
+
+      assert_equal 0, started
+      assert_equal 0, threads_started { Parket.write(@out, schema: SCHEMA, threads: 0) { |w| w.append_rows(rows) } }
+      # One for the hand-off, and one more for the row that the close
+      # hands off if it finds the first still at work.
+      started = threads_started { Parket.write(@out, schema: SCHEMA, threads: 4) { |w| w.append_rows(rows) } }
+
+      assert_includes 1..2, started
+      assert_equal rows, read_rows
+    end
+  end
+
+  # A hand-off that finds no thread idle starts one more, up to as many
+  # as the writer may have, and never more than there can be column
+  # chunks in the making: two columns in four row groups.
+  def test_threads_are_started_as_hand_offs_find_none_idle
+    rows = Array.new(4000) { |index| [index, "name-#{index}"] }
+    with_tuning(handoff_rows: 8, inline_close: true, queue_bytes: 8 << 20, open_groups: 4) do
+      { 1 => 1..1, 2 => 1..2, 4 => 1..4, 5000 => 1..8 }.each do |threads, expected|
+        started = threads_started do
+          Parket.write(@out, schema: SCHEMA, threads:, row_group_rows: 64) { |w| w.append_rows(rows) }
+        end
+
+        assert_includes expected, started, "#{threads} threads"
+        assert_equal rows, read_rows
+      end
+    end
+  end
+
+  # Where the operating system has no thread to give, the thread that
+  # appends encodes, as if none had been asked for.
+  def test_a_writer_that_gets_no_thread_writes_the_file_itself
+    rows = Array.new(1000) { |index| [index, "name-#{index}"] }
+    with_tuning(handoff_rows: 8, spawn: false, inline_close: false) do
+      started = threads_started do
+        file = Parket.write(@out, schema: SCHEMA, threads: 4, row_group_rows: 64) { |w| w.append_rows(rows) }
+
+        assert_equal 16, file.num_row_groups
+      end
+
+      assert_equal 0, started
+      assert_equal rows, read_rows
+    end
+  end
+
+  # A writer that has returned from its close or its abort has no thread
+  # left at work, and one that the GC collects neither.
+  def test_a_writer_that_is_over_leaves_no_thread
+    rows = Array.new(1000) { |index| [index, "name-#{index}"] }
+    with_tuning(handoff_rows: 8, inline_close: false) do
+      idle = idle_extension_threads
+      writer = Parket.write(@out, schema: SCHEMA, threads: 3, row_group_rows: 64)
+      writer.append_rows(rows)
+
+      assert_operator Parket.__send__(:_live_workers), :>, idle
+      writer.close
+
+      assert_operator Parket.__send__(:_live_workers), :<=, idle
+      writer = Parket.write(@out, schema: SCHEMA, threads: 3, row_group_rows: 64)
+      writer.append_rows(rows)
+      writer.abort
+
+      assert_operator Parket.__send__(:_live_workers), :<=, idle
+      Thread.new do
+        forgotten = Parket.write(@out, schema: SCHEMA, threads: 3, row_group_rows: 64)
+        forgotten.append_rows(rows)
+      end.join
+
+      assert_operator Parket.__send__(:_live_workers), :>, idle
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+      while Parket.__send__(:_live_workers) > idle && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        GC.start
+        sleep 0.001
+      end
+
+      assert_operator Parket.__send__(:_live_workers), :<=, idle
+      assert_equal ["out.parquet"], files
+    end
+  end
+
+  # While a writer waits for its encoder threads it is still in its
+  # call: whoever else appends to it, closes it or aborts it is told that
+  # it is in use, and whoever only looks gets an answer.
+  def test_a_writer_that_waits_is_in_use_and_answers
+    rows = Array.new(40) { |index| [index, "name-#{index}"] }
+    with_tuning(handoff_rows: 4, sink_delay: 3000, queue_bytes: 1, inline_close: true) do
+      writer = nil
+      thread = Thread.new do
+        Parket.write(@out, schema: SCHEMA, threads: 1, row_group_rows: 4) do |w|
+          writer = w
+          w.append_rows(rows)
+        end
+      end
+      thread.report_on_exception = false
+      Thread.pass until thread.status == "sleep" || !thread.alive?
+
+      assert_equal "sleep", thread.status
+      [-> { writer << [-1, "intruder"] }, -> { writer.append_rows([[-1, "intruder"]]) },
+       -> { writer.append_batch([[-1], ["intruder"]]) }, -> { writer.close }, -> { writer.abort }].each do |call|
+        error = assert_raises(Parket::Error) { call.call }
+
+        assert_equal "writer is in use", error.message
+        assert_instance_of Parket::Error, error
+      end
+      # Two hand-offs are with the thread, and the third is waiting.
+      assert_equal 12, writer.num_rows
+      refute_predicate writer, :closed?
+      assert_equal @out, writer.path
+      assert_equal "#<Parket::Writer path=#{@out.inspect} rows=12>", writer.inspect
+      assert_equal "sleep", thread.status
+      thread.kill.join
+
+      assert_predicate writer, :closed?
+      assert_equal "#<Parket::Writer path=#{@out.inspect} rows=12 (aborted)>", writer.inspect
+      assert_empty files
+    end
   end
 
   # --- one writer, two callers -----------------------------------------

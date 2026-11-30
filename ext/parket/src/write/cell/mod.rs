@@ -47,6 +47,11 @@ pub(crate) enum What {
     /// makes such a column; it is here so that nothing has to panic if
     /// something ever does.
     Mismatch,
+    /// A byte of a buffer of booleans that is neither 0 nor 1.
+    BooleanByte(u8),
+    /// A buffer whose bytes are no longer those it had when the append
+    /// began: fewer, or not a String's at all.
+    Buffer,
 }
 
 /// The column a `Bad` names when the fault is that of the whole row.
@@ -79,6 +84,31 @@ pub(crate) trait Source {
     ///
     /// SAFETY: GVL held.
     unsafe fn cell(&self, row: usize, column: usize) -> Result<VALUE, (What, VALUE)>;
+
+    /// The values of column `column` as packed bytes, if that is how the
+    /// column was given: it then has no cells, and its rows are copied
+    /// from here.
+    ///
+    /// SAFETY: GVL held.
+    #[inline(always)]
+    unsafe fn packed(&self, _column: usize) -> Option<Packed> {
+        None
+    }
+}
+
+/// A column that was given as a `Parket::Buffer`: its two Strings, and
+/// the first of its rows that the chunk being converted starts with.
+///
+/// The Strings are raw VALUEs in a struct on the machine stack of the
+/// call that appends, read from an Array that holds them for the length
+/// of the call. Where their bytes are is looked up at each copy.
+#[derive(Clone, Copy)]
+pub(crate) struct Packed {
+    /// The values: `Parket::Buffer#to_s`.
+    pub(crate) data: VALUE,
+    /// The validity bitmap, or `nil`: `Parket::Buffer#validity`.
+    pub(crate) validity: VALUE,
+    pub(crate) start: usize,
 }
 
 /// The cell of column `column` in `row`, which has to be an Array of
@@ -119,6 +149,10 @@ pub(crate) enum Reader {
     Float64,
     String,
     Binary,
+    /// No value is read for the column: its values come packed, in a
+    /// `Parket::Buffer`, or not at all. Only a test or a benchmark opens
+    /// such a column; see `engine::Limits::buffers_only`.
+    Unread,
 }
 
 impl Reader {
@@ -158,6 +192,7 @@ impl Reader {
             Self::Float32 | Self::Float64 => "a Float or an Integer",
             Self::String => "a String or a Symbol",
             Self::Binary => "a String",
+            Self::Unread => "the column as a Parket::Buffer",
         }
     }
 }
@@ -192,41 +227,53 @@ pub(crate) unsafe fn fill<S: Source>(
     column_bytes: usize,
 ) -> Result<Filled, Bad> {
     let validity = &mut builder.validity;
+    let nulls = &mut builder.nulls;
     match (reader, &mut builder.values) {
         (Reader::Boolean, Values::Bool(values)) => {
-            fixed(values, validity, source, column, rows, 0, |value| {
+            fixed(values, validity, nulls, source, column, rows, 0, |value| {
                 num::boolean(value)
             })
         }
         (Reader::Int32 { low, high }, Values::I32(values)) => {
-            fixed(values, validity, source, column, rows, 0, |value| {
+            fixed(values, validity, nulls, source, column, rows, 0, |value| {
                 num::int32(value, low, high)
             })
         }
         (Reader::Int64, Values::I64(values)) => {
-            fixed(values, validity, source, column, rows, 0, |value| {
+            fixed(values, validity, nulls, source, column, rows, 0, |value| {
                 num::int64(value)
             })
         }
         (Reader::UInt64, Values::I64(values)) => {
-            fixed(values, validity, source, column, rows, 0, |value| {
+            fixed(values, validity, nulls, source, column, rows, 0, |value| {
                 num::uint64(value)
             })
         }
-        (Reader::Float32, Values::F32(values)) => {
-            fixed(values, validity, source, column, rows, 0.0, |value| {
-                num::float32(value)
-            })
-        }
-        (Reader::Float64, Values::F64(values)) => {
-            fixed(values, validity, source, column, rows, 0.0, |value| {
-                num::float64(value)
-            })
-        }
+        (Reader::Float32, Values::F32(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0.0,
+            |value| num::float32(value),
+        ),
+        (Reader::Float64, Values::F64(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0.0,
+            |value| num::float64(value),
+        ),
         (Reader::String, Values::Bytes { offsets, data }) => bytes::fill(
             offsets,
             data,
             validity,
+            nulls,
             source,
             column,
             rows,
@@ -237,12 +284,29 @@ pub(crate) unsafe fn fill<S: Source>(
             offsets,
             data,
             validity,
+            nulls,
             source,
             column,
             rows,
             column_bytes,
             false,
         ),
+        // The first cell is refused, as a value of a class the column
+        // does not take: there is none it does.
+        (Reader::Unread, _) => Err(match source.cell(0, column) {
+            Ok(cell) => Bad {
+                row: 0,
+                column,
+                what: What::Class,
+                value: cell,
+            },
+            Err((what, value)) => Bad {
+                row: 0,
+                column: NO_COLUMN,
+                what,
+                value,
+            },
+        }),
         _ => Err(Bad {
             row: 0,
             column,
@@ -258,11 +322,20 @@ pub(crate) unsafe fn fill<S: Source>(
 /// The values go where the vector has room and the vector is told its
 /// new length afterwards, so that nothing in the loop can grow it.
 ///
+/// A nil is found by a test of its own, before the reader, which the
+/// processor guesses wrong for a column with nils scattered through it:
+/// three numeric columns took 11.4 ns per row with a fifth of the cells
+/// nil at random, against 7.8 ns without. A loop that reads every cell
+/// as "a value held the common way, or nil" and chooses between the two
+/// without a jump was tried, and was slower for both: 13.7 and 9.6 ns.
+///
 /// SAFETY: as for `fill`.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn fixed<T: Copy, S: Source>(
     values: &mut Vec<T>,
     validity: &mut Option<Vec<u8>>,
+    nulls: &mut usize,
     source: &S,
     column: usize,
     rows: usize,
@@ -285,6 +358,7 @@ unsafe fn fixed<T: Copy, S: Source>(
     let target = values.as_mut_ptr().add(start);
     let marks = validity.as_mut().map(|marks| marks.as_mut_ptr().add(start));
     let mut refused = None;
+    let mut absent = 0;
     let mut done = 0;
     while done < rows {
         let (value, valid) = match source.cell(done, column) {
@@ -293,6 +367,7 @@ unsafe fn fixed<T: Copy, S: Source>(
                     refused = Some((column, What::Nil, cell));
                     break;
                 }
+                absent += 1;
                 (null, 0)
             }
             Ok(cell) => match read(cell) {
@@ -317,6 +392,7 @@ unsafe fn fixed<T: Copy, S: Source>(
     if let Some(marks) = validity {
         marks.set_len(start + done);
     }
+    *nulls += absent;
     match refused {
         None => Ok(Filled {
             rows: done,
@@ -452,6 +528,14 @@ impl Bad {
                     format!("failed to allocate {bytes} bytes for a value"),
                 );
             }
+            What::BooleanByte(byte) => (
+                ruby.exception_range_error(),
+                format!("a byte of {byte} in a buffer of booleans, which holds 0 for false and 1 for true"),
+            ),
+            What::Buffer => (
+                ruby.exception_arg_error(),
+                "the buffer it was read from was changed during the append".to_owned(),
+            ),
             What::NotARow | What::Arity(_) | What::Changed | What::Mismatch => (
                 ruby.exception_arg_error(),
                 "the Array it was read from was changed during the append".to_owned(),

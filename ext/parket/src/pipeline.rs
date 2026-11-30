@@ -163,7 +163,8 @@ static SPAWN_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// wait for the first batch used to outlast the hold.
 static HOLD_MICROS: AtomicU64 = AtomicU64::new(5000);
 
-/// The decode threads alive in this process, over all scans.
+/// The threads alive in this process that are not Ruby's: the decode
+/// threads of all scans, and the encoder threads of all writers.
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 const TUNING_KEYS: [&str; 6] = [
@@ -240,6 +241,49 @@ static STARTED_WORKERS: AtomicU64 = AtomicU64::new(0);
 /// `Parket._started_workers`: see `STARTED_WORKERS`.
 fn started_workers() -> u64 {
     STARTED_WORKERS.load(Ordering::Relaxed)
+}
+
+/// One thread that is not Ruby's, on the books of the process for as long
+/// as this lives: `Parket._live_workers` counts the decode threads of
+/// scans and the encoder threads of writers alike, through this.
+///
+/// It is made before the thread exists, so that a count read right after
+/// the thread was asked for cannot miss it, and it goes into the thread,
+/// which drops it as the last thing it does. If the thread could not be
+/// started, what was to be its closure is dropped where it was made, and
+/// the count is taken back there.
+pub(crate) struct LiveWorker(());
+
+impl LiveWorker {
+    pub(crate) fn new() -> Self {
+        LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+
+    /// Counts the thread as one that was started: only one that exists
+    /// is. See `STARTED_WORKERS`.
+    pub(crate) fn started() {
+        STARTED_WORKERS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        // Never below zero: the child of a fork starts over at none, and
+        // nothing that was counted before the fork is dropped there.
+        let mut live = LIVE_WORKERS.load(Ordering::Acquire);
+        while live > 0 {
+            match LIVE_WORKERS.compare_exchange_weak(
+                live,
+                live - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => live = now,
+            }
+        }
+    }
 }
 
 /// The page headers that the looks of `sample_pages` have read in this
@@ -1287,7 +1331,7 @@ impl Shared {
 
 /// How long the end of a scan waits, at most, for its decode threads to
 /// let go of the file.
-const LEAVE_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(1);
 
 /// The wait for the workers of a scan that is over.
 struct Leaving<'a> {
@@ -1354,6 +1398,9 @@ struct Leave {
     shared: Arc<Shared>,
     /// The task the worker is in the middle of.
     task: Cell<Option<usize>>,
+    /// The worker's entry in the count of the process; `None` once it
+    /// was taken out.
+    counted: Option<LiveWorker>,
 }
 
 impl Worker {
@@ -1363,12 +1410,12 @@ impl Worker {
         // Counted before the thread exists, so that a `shutdown` right
         // after this cannot miss it.
         shared.lock().live += 1;
-        LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
         let worker = Worker {
             opened: Arc::clone(opened),
             leave: Leave {
                 shared: Arc::clone(shared),
                 task: Cell::new(None),
+                counted: Some(LiveWorker::new()),
             },
         };
         // If this fails, the closure is dropped right here, and `Leave`
@@ -1381,7 +1428,7 @@ impl Worker {
         if started {
             // Only a thread that exists: one the operating system refused
             // decodes nothing.
-            STARTED_WORKERS.fetch_add(1, Ordering::Relaxed);
+            LiveWorker::started();
         }
         started
     }
@@ -1423,7 +1470,10 @@ impl Drop for Leave {
             self.shared
                 .finish(index, Some(ScanError::Format(stopped.to_owned())));
         }
-        LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        // Off the books of the process before those of the scan: whoever
+        // waits for the scan's threads to be gone finds the count of the
+        // process already down.
+        drop(self.counted.take());
         let mut state = self.shared.lock();
         state.live = state.live.saturating_sub(1);
         drop(state);

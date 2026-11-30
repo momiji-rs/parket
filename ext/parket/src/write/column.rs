@@ -1,8 +1,9 @@
 //! `ColumnBuilder`: the values of one column since the last hand-off, as
-//! plain vectors with a validity byte per row. It counts its raw bytes,
-//! truncates to a row count to undo a failed append, and gives its contents
-//! up as `Parts`, which hold no Ruby value and which become an Arrow array
-//! where the column is encoded.
+//! plain vectors, with a mark per row that says whether the row is null
+//! and a count of those that are. It counts its raw bytes, truncates to a
+//! row count to undo a failed append, and gives its contents up as `Parts`,
+//! which hold no Ruby value and which become an Arrow array where the
+//! column is encoded.
 
 use std::sync::Arc;
 
@@ -64,14 +65,14 @@ impl Values {
     }
 
     /// The bytes a row of this storage takes, whatever its value: the
-    /// width of a number, the offset of a string. A boolean takes a bit,
-    /// which `bits` counts.
+    /// width of a number, the offset of a string, and the byte a boolean
+    /// is held in until it is encoded.
     fn row_bytes(&self) -> usize {
         match self {
             Self::I32(_) | Self::F32(_) | Self::Bytes { .. } => 4,
             Self::I64(_) | Self::F64(_) => 8,
             Self::I128(_) => 16,
-            Self::Bool(_) => 0,
+            Self::Bool(_) => 1,
             Self::Fixed { width, .. } => *width,
         }
     }
@@ -128,7 +129,14 @@ pub(crate) struct ColumnBuilder {
     /// One byte per row, 1 for a value and 0 for a null, or `None` for a
     /// column that takes no null. A byte each, and not a bit: a row is
     /// then marked with one store, and taken back by a shorter length.
+    /// The marks become the validity bitmap of a hand-off only if one of
+    /// them is a null; see `nulls`.
     pub(crate) validity: Option<Vec<u8>>,
+    /// How many of the rows held are null. A column that holds none is
+    /// handed off without validity, and counts no raw bytes for any,
+    /// whether it is declared nullable or not: what is written, and where
+    /// a row group ends, then depends on the values alone.
+    pub(crate) nulls: usize,
     /// The rows and the string bytes of the last hand-off.
     last_rows: usize,
     last_data: usize,
@@ -139,21 +147,31 @@ impl ColumnBuilder {
         Self {
             values: Values::new(storage),
             validity: nullable.then(Vec::new),
+            nulls: 0,
             last_rows: 0,
             last_data: 0,
         }
     }
 
-    /// The bytes a row adds to the raw size of a hand-off, and the bits:
-    /// one for a boolean, and one for the validity of a nullable column.
-    pub(crate) fn row_size(&self) -> (usize, usize) {
-        let bits = usize::from(matches!(self.values, Values::Bool(_)))
-            + usize::from(self.validity.is_some());
-        (self.values.row_bytes(), bits)
+    /// Whether the rows held count a bit each for their validity: they
+    /// do from the first row since the last hand-off, once one of them is
+    /// null.
+    pub(crate) fn has_nulls(&self) -> bool {
+        self.nulls > 0
     }
 
-    pub(crate) fn data_bytes(&self) -> usize {
-        self.values.data_bytes()
+    /// The raw bytes of the `rows` rows held: the size of their values
+    /// before any encoding. A value of a fixed width counts its width, a
+    /// string its bytes and four for its offset, a boolean a byte, and
+    /// the validity of the rows a bit each, if one of them is null.
+    pub(crate) fn raw_bytes(&self, rows: usize) -> usize {
+        rows.saturating_mul(self.values.row_bytes())
+            .saturating_add(self.values.data_bytes())
+            .saturating_add(if self.has_nulls() {
+                rows.div_ceil(8)
+            } else {
+                0
+            })
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -217,6 +235,10 @@ impl ColumnBuilder {
         }
         if let Some(validity) = &mut self.validity {
             validity.truncate(rows);
+            if self.nulls > 0 {
+                // Only what is left can say how many of the nulls went.
+                self.nulls = validity.iter().filter(|mark| **mark == 0).count();
+            }
         }
     }
 
@@ -224,6 +246,16 @@ impl ColumnBuilder {
     pub(crate) fn take(&mut self, rows: usize) -> Parts {
         self.last_rows = rows;
         self.last_data = self.values.data_bytes();
+        // The marks leave with the rows only if one of them is a null.
+        // Otherwise they say nothing, and the vector stays for the next
+        // rows to be marked in.
+        let validity = match (&mut self.validity, std::mem::take(&mut self.nulls)) {
+            (Some(marks), 0) => {
+                marks.clear();
+                None
+            }
+            (marks, _) => marks.as_mut().map(std::mem::take),
+        };
         let storage = match &self.values {
             Values::I32(_) => Storage::I32,
             Values::I64(_) => Storage::I64,
@@ -236,7 +268,7 @@ impl ColumnBuilder {
         };
         Parts {
             values: std::mem::replace(&mut self.values, Values::new(storage)),
-            validity: self.validity.as_mut().map(std::mem::take),
+            validity,
             rows,
         }
     }
@@ -246,6 +278,7 @@ impl ColumnBuilder {
 /// `Send`: what becomes of it needs neither Ruby nor the GVL.
 pub(crate) struct Parts {
     pub(crate) values: Values,
+    /// A byte per row, 0 for a null: there only if one of the rows is.
     pub(crate) validity: Option<Vec<u8>>,
     pub(crate) rows: usize,
 }
@@ -257,6 +290,18 @@ fn refused(error: ArrowError) -> ScanError {
 const WRONG_STORAGE: &str = "a column was handed off in a storage its type does not have";
 
 impl Parts {
+    /// The raw bytes of these rows: what `ColumnBuilder::raw_bytes` said
+    /// of them before they were taken.
+    pub(crate) fn raw_bytes(&self) -> usize {
+        self.rows
+            .saturating_mul(self.values.row_bytes())
+            .saturating_add(self.values.data_bytes())
+            .saturating_add(match self.validity {
+                Some(_) => self.rows.div_ceil(8),
+                None => 0,
+            })
+    }
+
     /// Whether row `row` holds a value.
     pub(crate) fn is_valid(&self, row: usize) -> bool {
         self.validity
@@ -276,8 +321,10 @@ impl Parts {
         let packed = |bytes: &[u8]| {
             BooleanBuffer::collect_bool(rows, |row| bytes.get(row).is_some_and(|byte| *byte != 0))
         };
-        // A column that may hold nulls and holds none is written like one
-        // that may not: arrow-rs then has no level to look at per value.
+        // The bits are packed here, where the column is encoded, and only
+        // for rows of which one is null: a column that may hold nulls and
+        // holds none is written like one that may not, and arrow-rs then
+        // has no level to look at per value.
         let nulls = validity
             .map(|bytes| NullBuffer::new(packed(&bytes)))
             .filter(|nulls| nulls.null_count() > 0);
