@@ -24,10 +24,29 @@ class WriteDeterminismTest < Minitest::Test
   # The rows as columns; no rows are still as many columns.
   COLUMNS = ->(w, rows) { Array.new(w.schema.size) { |index| rows.map { |row| row[index] } } }
 
-  # Every way of appending rows that are Arrays.
+  # The rows as Hashes, by the names of the columns as Strings or, with
+  # +symbols+, as Symbols.
+  HASHES = lambda do |w, rows, symbols|
+    keys = symbols ? w.schema.names.map(&:to_sym) : w.schema.names
+    rows.map { |row| keys.zip(row).to_h }
+  end
+
+  # Every way of appending rows, given as Arrays in the order of the
+  # schema: as they are, as Hashes of either kind of key, and as columns.
   SHAPES = {
     "<<" => ->(w, rows) { rows.each { |row| w << row } },
     "append_rows" => ->(w, rows) { w.append_rows(rows) },
+    "<< of Hashes with Symbol keys" => ->(w, rows) { HASHES.call(w, rows, true).each { |row| w << row } },
+    "<< of Hashes with String keys" => ->(w, rows) { HASHES.call(w, rows, false).each { |row| w << row } },
+    "append_rows of Hashes with Symbol keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, true)) },
+    "append_rows of Hashes with String keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, false)) },
+    "append_rows of Hashes without their nils, in slices of 7" => lambda { |w, rows|
+      HASHES.call(w, rows, true).map(&:compact).each_slice(7) { |slice| w.append_rows(slice) }
+    },
+    "append_rows of Arrays and Hashes by turns" => lambda { |w, rows|
+      hashes = [HASHES.call(w, rows, true), HASHES.call(w, rows, false)]
+      w.append_rows(rows.each_index.map { |index| (index % 3).zero? ? rows[index] : hashes[index % 2][index] })
+    },
     "append_rows in slices of 7" => ->(w, rows) { rows.each_slice(7) { |slice| w.append_rows(slice) } },
     "append_rows in slices of 1000" => ->(w, rows) { rows.each_slice(1000) { |slice| w.append_rows(slice) } },
     "append_batch of Arrays" => ->(w, rows) { w.append_batch(COLUMNS.call(w, rows)) },
@@ -37,9 +56,11 @@ class WriteDeterminismTest < Minitest::Test
     },
     "<< and append_rows and append_batch in turn" => lambda { |w, rows|
       rows.each_slice(50).with_index do |slice, turn|
-        case turn % 3
+        case turn % 5
         when 0 then slice.each { |row| w << row }
         when 1 then w.append_rows(slice)
+        when 2 then w.append_rows(HASHES.call(w, slice, turn.even?))
+        when 3 then HASHES.call(w, slice, turn.even?).each { |row| w << row }
         else w.append_batch(COLUMNS.call(w, slice))
         end
       end
@@ -84,6 +105,32 @@ class WriteDeterminismTest < Minitest::Test
     Parket.open(@out) { |f| assert_equal [700] * 7 + [100], f.row_groups.map(&:num_rows) }
   end
 
+  # Rows of many columns that are Hashes are converted fewer at a time
+  # than a chunk has, which is nothing to the file: seventy columns, in
+  # pieces of 468 rows, and three hundred, in pieces of 109, with row
+  # groups and hand-offs that end inside a piece.
+  def test_hashes_of_many_columns_give_the_same_bytes
+    shapes = SHAPES.slice("append_rows", "append_rows of Hashes with Symbol keys", "append_rows of Hashes with String keys",
+                          "append_rows of Hashes without their nils, in slices of 7",
+                          "append_rows of Arrays and Hashes by turns", "<< of Hashes with Symbol keys", "append_batch of Arrays")
+    { 70 => 2600, 300 => 700 }.each do |width, count|
+      schema = Array.new(width) { |column| ["c#{column}", (column % 9).zero? ? "string" : "int64"] }.to_h
+      rows = Array.new(count) do |index|
+        Array.new(width) do |column|
+          next nil if ((index + column) % 23).zero?
+
+          (column % 9).zero? ? "v#{index % 50}-#{column}" : (index * 1000) + column
+        end
+      end
+      one_file(schema, rows, shapes:, row_group_rows: 1100)
+
+      assert_equal rows, read_rows, width
+      with_write_tuning(handoff_rows: 500, grid_rows: 200) do
+        one_file(schema, rows, shapes: shapes.slice("append_rows", "append_rows of Hashes with String keys"), row_group_rows: 900)
+      end
+    end
+  end
+
   # The columns whose values are read by asking Ruby: dates, timestamps
   # and decimals. A Time is the same instant in whatever zone it comes,
   # an amount the same number as a BigDecimal and as the Integer it is,
@@ -111,8 +158,9 @@ class WriteDeterminismTest < Minitest::Test
     assert_equal rows, read_rows
     elsewhere = Array.new(5000) { |index| row.call(index, true) }
 
-    assert_equal digests[0], one_file(schema, elsewhere, shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays"),
-                                                         row_group_rows: 700)
+    assert_equal digests[0], one_file(schema, elsewhere, row_group_rows: 700,
+                                                         shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays",
+                                                                              "append_rows of Hashes with Symbol keys"))
     # And a date and a timestamp as the buffer of their column.
     seed = File.join(@dir, "seed.parquet")
     FileUtils.cp(@out, seed)
@@ -158,7 +206,8 @@ class WriteDeterminismTest < Minitest::Test
   def test_the_settings_of_a_test_run_change_no_byte
     schema = { id: "int64 not null", name: :string, x: :float64 }
     rows = Array.new(3000) { |index| [index, (index % 9).zero? ? nil : "name-#{index % 400}", index * 0.5] }
-    shapes = SHAPES.slice("<<", "append_rows", "append_batch in slices of 13")
+    shapes = SHAPES.slice("<<", "append_rows", "append_rows of Hashes with String keys", "<< of Hashes with Symbol keys",
+                          "append_batch in slices of 13")
     plain = { queue_bytes: 8 << 20, open_groups: 4, sink_delay: 0, inline_close: true, spawn: true }
     reference = with_write_tuning(**plain) { one_file(schema, rows, shapes:, row_group_rows: 400) }
     [{ queue_bytes: 1 }, { open_groups: 1 }, { sink_delay: 1 }, { inline_close: false }, { spawn: false },
@@ -175,7 +224,8 @@ class WriteDeterminismTest < Minitest::Test
     schema = { id: "int64 not null", name: :string }
     [0, 1, 5, 4096, 16_384, 16_385].each do |count|
       rows = Array.new(count) { |index| [index, "name-#{index}"] }
-      one_file(schema, rows, shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays"))
+      one_file(schema, rows, shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays",
+                                                  "append_rows of Hashes with Symbol keys", "<< of Hashes with String keys"))
     end
   end
 

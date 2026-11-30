@@ -13,7 +13,7 @@ use magnus::{prelude::*, rb_sys::AsRawValue, Error, RClass, RString, Ruby};
 
 use crate::{
     error,
-    ffi::{self, Slots, ID, VALUE},
+    ffi::{self, ID, VALUE},
 };
 
 use super::{
@@ -41,6 +41,8 @@ pub(crate) struct Hooks {
     exponent: ID,
     utc: ID,
     utc_offset: ID,
+    /// `compare_by_identity?`, which a row that is a Hash is asked.
+    by_identity: ID,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -70,6 +72,7 @@ pub(crate) fn init(ruby: &Ruby) -> Result<Route, Error> {
         exponent: ffi::intern(ruby, "exponent"),
         utc: ffi::intern(ruby, "utc"),
         utc_offset: ffi::intern(ruby, "utc_offset"),
+        by_identity: ffi::intern(ruby, "compare_by_identity?"),
     });
     Ok(Route::of_version(&version))
 }
@@ -82,7 +85,8 @@ pub(crate) const REENTERED: &str =
 
 /// What a conversion that calls Ruby keeps beside the builders, where
 /// the code that runs after its protect finds it: on the machine stack
-/// of the call that appends.
+/// of the call that appends. A conversion calls Ruby for the values of
+/// some kinds of column, and for every value of a row that is a Hash.
 pub(crate) struct Trace {
     /// How many calls into Ruby the conversions of this writer have
     /// returned from; see `Calling::after`. The count is the writer's,
@@ -95,21 +99,111 @@ pub(crate) struct Trace {
     column: usize,
     row: usize,
     value: VALUE,
+    /// What the conversion keeps of the rows that are Hashes.
+    pub(crate) hashes: Hashes,
+}
+
+/// What a conversion keeps of the rows of its chunk that are Hashes: a
+/// row is asked for the value of every column by the name of the column,
+/// and that it has no other key is known by how many it was found to
+/// have. See `rows::cell_of_hash`.
+pub(crate) struct Hashes {
+    /// One count for every row of the chunk: of how many columns the row
+    /// was found to hold a value. They are in the writer, which made room
+    /// for them before the conversion began.
+    pub(crate) found: *mut u32,
+    /// How many counts there are.
+    pub(crate) span: usize,
+    /// Whether a column is asked for by its Symbol first, and then by its
+    /// String: what the last row that had one of the two had.
+    pub(crate) symbols: bool,
+    /// Whether a row of the chunk was a Hash.
+    pub(crate) met: bool,
 }
 
 impl Trace {
-    pub(crate) fn new(returns: *mut u64) -> Self {
+    pub(crate) fn new(returns: *mut u64, hashes: Hashes) -> Self {
         Self {
             returns,
             column: NO_COLUMN,
             row: 0,
             value: ffi::NIL,
+            hashes,
         }
     }
 
-    /// Forgets the cell of a conversion that is over.
-    pub(crate) fn clear(&mut self) {
+    /// Makes the trace that of a conversion of `rows` rows that is about
+    /// to begin: no call is under way, no row was found to be a Hash,
+    /// and nothing was found in any.
+    ///
+    /// SAFETY: `hashes.found` has `hashes.span` counts to write to.
+    pub(crate) unsafe fn clear(&mut self, rows: usize) {
         self.column = NO_COLUMN;
+        self.hashes.met = false;
+        self.hashes.found.write_bytes(0, rows.min(self.hashes.span));
+    }
+
+    /// To be asked before a call into Ruby, for `after`.
+    ///
+    /// SAFETY, for this and the three below: GVL held and inside the
+    /// protect of the conversion `this` is of, whose closure owns nothing
+    /// with a destructor, or in a frame of it that a continuation brought
+    /// back; the writer is alive either way, for the frame holds it.
+    #[inline(always)]
+    pub(crate) unsafe fn before(this: *mut Self) -> u64 {
+        (*this).returns.read()
+    }
+
+    /// To be called when a call into Ruby has returned, with what
+    /// `before` said, and before anything of the builders or of the
+    /// writer is touched.
+    ///
+    /// A method can return twice: Ruby code that it runs may capture a
+    /// continuation, and calling that puts this frame back on the stack
+    /// as it was, however long ago. The vectors the frame was writing to
+    /// may have been handed off since, or freed. So every return is
+    /// counted, in the writer, and a return that finds another count
+    /// than the call left is a second one: it raises, for the protect of
+    /// the conversion, and `Core::convert` then tells whether the
+    /// conversion is still the one under way.
+    #[inline(always)]
+    pub(crate) unsafe fn after(this: *mut Self, before: u64) {
+        let returns = (*this).returns;
+        if returns.read() != before {
+            ffi::raise_runtime_error(REENTERED);
+        }
+        returns.write(before.wrapping_add(1));
+    }
+
+    /// What the Hash `hash` holds for `key`, which is a String or a
+    /// Symbol that the writer keeps; `None` if it has no such key, with
+    /// or without a default.
+    ///
+    /// The Hash compares the key with those it has, which is Ruby code
+    /// where someone has redefined what a String is equal to, and so a
+    /// call into Ruby like any other: it may raise, and it may return
+    /// twice.
+    #[inline(always)]
+    pub(crate) unsafe fn lookup(this: *mut Self, hash: VALUE, key: VALUE) -> Option<VALUE> {
+        let before = Self::before(this);
+        let held = ffi::hash_lookup(hash, key);
+        Self::after(this, before);
+        held
+    }
+
+    /// Whether the Hash `hash` compares its keys by what object they
+    /// are, and not by what they say: `Hash#compare_by_identity?`, asked
+    /// of the Hash, for nothing that an extension may look at tells. It
+    /// is a method like any other, and a subclass may have made anything
+    /// of it.
+    pub(crate) unsafe fn by_identity(this: *mut Self, hash: VALUE) -> bool {
+        let Some(hooks) = HOOKS.get() else {
+            return false;
+        };
+        let before = Self::before(this);
+        let answer = ffi::call0_by(hash, hooks.by_identity);
+        Self::after(this, before);
+        answer != ffi::NIL && answer != ffi::FALSE
     }
 
     /// The value that the call which was under way when the protect was
@@ -147,7 +241,8 @@ impl Calling {
         })
     }
 
-    /// To be asked before a call into Ruby, for `after`.
+    /// To be asked before a call into Ruby, for `after`; see
+    /// `Trace::before`.
     ///
     /// SAFETY, for this and the three below: inside the protect of the
     /// conversion `trace` is of, or in a frame of it that a continuation
@@ -155,27 +250,15 @@ impl Calling {
     /// it.
     #[inline(always)]
     unsafe fn before(&self) -> u64 {
-        (*self.trace).returns.read()
+        Trace::before(self.trace)
     }
 
     /// To be called when a call into Ruby has returned, with what
-    /// `before` said, and before anything of the builders is touched.
-    ///
-    /// A method can return twice: Ruby code that it runs may capture a
-    /// continuation, and calling that puts this frame back on the stack
-    /// as it was, however long ago. The vectors the frame was writing to
-    /// may have been handed off since, or freed. So every return is
-    /// counted, in the writer, and a return that finds another count
-    /// than the call left is a second one: it raises, for the protect of
-    /// the conversion, and `Core::convert` then tells whether the
-    /// conversion is still the one under way.
+    /// `before` said, and before anything of the builders is touched;
+    /// see `Trace::after`.
     #[inline(always)]
     unsafe fn after(&self, before: u64) {
-        let returns = (*self.trace).returns;
-        if returns.read() != before {
-            ffi::raise_runtime_error(REENTERED);
-        }
-        returns.write(before.wrapping_add(1));
+        Trace::after(self.trace, before);
     }
 
     /// Says that what is called next, for the cell of row `row` that
@@ -210,8 +293,18 @@ pub(crate) enum What {
     TooLong,
     /// No memory for a value of this many bytes.
     NoMemory(usize),
-    /// A row that is no Array.
+    /// A row that is neither an Array nor a Hash.
     NotARow,
+    /// A row that is a Hash, met by a conversion that runs outside of a
+    /// protect and so cannot ask a Hash for anything. Never reported:
+    /// the rows are converted again inside one.
+    Keyed,
+    /// A row that is a Hash with a key that it was not asked for: one
+    /// that is no column, or a column under its String and its Symbol
+    /// both.
+    Keys,
+    /// A row that is a Hash that compares its keys by identity.
+    Identity,
     /// A row of this many values, which is not one per column.
     Arity(usize),
     /// An Array of rows, of values or of columns that was changed while
@@ -271,8 +364,36 @@ pub(crate) trait Source {
     /// is kept across a call that could run Ruby code, and an Array that
     /// has shrunk meanwhile reads as a fault, not as memory.
     ///
-    /// SAFETY: GVL held.
-    unsafe fn cell(&self, row: usize, column: usize) -> Result<VALUE, (What, VALUE)>;
+    /// `trace` is that of the conversion, or null for one that runs
+    /// outside of a protect: a source that has to call Ruby for a cell
+    /// has none to give then, and says so.
+    ///
+    /// SAFETY: GVL held; with a `trace`, inside the protect of the
+    /// conversion it is of.
+    unsafe fn cell(
+        &self,
+        row: usize,
+        column: usize,
+        trace: *mut Trace,
+    ) -> Result<VALUE, (What, VALUE)>;
+
+    /// What is wrong with a row as a whole that reading its cells one at
+    /// a time does not tell: asked once every column has converted the
+    /// first `rows` rows, about those, and about row `refused` after
+    /// them if a value of it was refused, for what is wrong with a row
+    /// comes before what is wrong with one of its values. The first such
+    /// row, why, and the value at fault.
+    ///
+    /// SAFETY: as for `cell`.
+    #[inline(always)]
+    unsafe fn misshapen(
+        &self,
+        _rows: usize,
+        _refused: Option<usize>,
+        _trace: *mut Trace,
+    ) -> Option<(usize, What, VALUE)> {
+        None
+    }
 
     /// The values of column `column` as packed bytes, if that is how the
     /// column was given: it then has no cells, and its rows are copied
@@ -298,26 +419,6 @@ pub(crate) struct Packed {
     /// The validity bitmap, or `nil`: `Parket::Buffer#validity`.
     pub(crate) validity: VALUE,
     pub(crate) start: usize,
-}
-
-/// The cell of column `column` in `row`, which has to be an Array of
-/// `width` values.
-///
-/// SAFETY: GVL held; `row` is an immediate or an object that is alive.
-#[inline(always)]
-pub(crate) unsafe fn cell_of_row(
-    row: VALUE,
-    width: usize,
-    column: usize,
-) -> Result<VALUE, (What, VALUE)> {
-    if !ffi::is_array(row) {
-        return Err((What::NotARow, row));
-    }
-    let slots = Slots::of(row);
-    if slots.len() != width {
-        return Err((What::Arity(slots.len()), row));
-    }
-    slots.get(column).ok_or((What::Changed, row))
 }
 
 /// How the values of a column are read: one per kind of column the
@@ -526,6 +627,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0,
             |value, _| num::boolean(value),
         ),
@@ -536,6 +638,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0,
             |value, _| num::int32(value, low, high),
         ),
@@ -546,6 +649,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0,
             |value, _| num::int64(value),
         ),
@@ -556,6 +660,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0,
             |value, _| num::uint64(value),
         ),
@@ -566,6 +671,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0.0,
             |value, _| num::float32(value),
         ),
@@ -576,6 +682,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             0.0,
             |value, _| num::float64(value),
         ),
@@ -587,6 +694,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             column_bytes,
             true,
         ),
@@ -598,6 +706,7 @@ pub(crate) unsafe fn fill<S: Source>(
             source,
             column,
             rows,
+            trace,
             column_bytes,
             false,
         ),
@@ -612,6 +721,7 @@ pub(crate) unsafe fn fill<S: Source>(
                 source,
                 column,
                 rows,
+                trace,
                 0,
                 |value, _| temporal::date(&calling, value),
             )
@@ -629,6 +739,7 @@ pub(crate) unsafe fn fill<S: Source>(
                     source,
                     column,
                     rows,
+                    trace,
                     0,
                     |value, row| temporal::timestamp(&calling, value, row, Unit::Milli, utc),
                 ),
@@ -639,6 +750,7 @@ pub(crate) unsafe fn fill<S: Source>(
                     source,
                     column,
                     rows,
+                    trace,
                     0,
                     |value, row| temporal::timestamp(&calling, value, row, Unit::Micro, utc),
                 ),
@@ -649,6 +761,7 @@ pub(crate) unsafe fn fill<S: Source>(
                     source,
                     column,
                     rows,
+                    trace,
                     0,
                     |value, row| temporal::timestamp(&calling, value, row, Unit::Nano, utc),
                 ),
@@ -675,6 +788,7 @@ pub(crate) unsafe fn fill<S: Source>(
                 source,
                 column,
                 rows,
+                trace,
                 0,
                 |value, _| {
                     decimal::read(&calling, value, precision, scale, route)
@@ -700,6 +814,7 @@ pub(crate) unsafe fn fill<S: Source>(
                 source,
                 column,
                 rows,
+                trace,
                 0,
                 |value, _| {
                     decimal::read(&calling, value, precision, scale, route)
@@ -725,13 +840,14 @@ pub(crate) unsafe fn fill<S: Source>(
                 source,
                 column,
                 rows,
+                trace,
                 0,
                 |value, _| decimal::read(&calling, value, precision, scale, route),
             )
         }
         // The first cell is refused, as a value of a class the column
         // does not take: there is none it does.
-        (Reader::Unread, _) => Err(match source.cell(0, column) {
+        (Reader::Unread, _) => Err(match source.cell(0, column, trace) {
             Ok(cell) => Bad {
                 row: 0,
                 column,
@@ -777,6 +893,7 @@ unsafe fn fixed<T: Copy, S: Source>(
     source: &S,
     column: usize,
     rows: usize,
+    trace: *mut Trace,
     null: T,
     read: impl Fn(VALUE, usize) -> Result<T, What>,
 ) -> Result<Filled, Bad> {
@@ -799,7 +916,7 @@ unsafe fn fixed<T: Copy, S: Source>(
     let mut absent = 0;
     let mut done = 0;
     while done < rows {
-        let (value, valid) = match source.cell(done, column) {
+        let (value, valid) = match source.cell(done, column, trace) {
             Ok(cell) if cell == ffi::NIL => {
                 if marks.is_none() {
                     refused = Some((column, What::Nil, cell));
@@ -916,17 +1033,18 @@ impl Bad {
                     ruby.exception_arg_error(),
                     format!("{values} values for {width} columns"),
                 ),
-                // SAFETY: the value is on the caller's stack, and alive.
-                What::NotARow if unsafe { ffi::is_hash(self.value) } => (
-                    ruby.exception_type_error(),
-                    format!(
-                        "expected an Array of {width} values, got a Hash; this writer takes a \
-                         row as an Array of its values in the order of the schema"
-                    ),
-                ),
                 What::NotARow => (
                     ruby.exception_type_error(),
-                    format!("expected an Array of {width} values, got {got}"),
+                    format!(
+                        "expected an Array of {width} values or a Hash keyed by column name, got \
+                         {got}"
+                    ),
+                ),
+                // What `rows::keys_error` says more of, for the caller
+                // that has the names of the columns.
+                What::Keys | What::Identity | What::Keyed => (
+                    ruby.exception_arg_error(),
+                    "the Hash it was read from has keys that are not its columns".to_owned(),
                 ),
                 _ => (
                     ruby.exception_arg_error(),
@@ -1045,7 +1163,13 @@ impl Bad {
                 ruby.exception_arg_error(),
                 "the buffer it was read from was changed during the append".to_owned(),
             ),
-            What::NotARow | What::Arity(_) | What::Changed | What::Mismatch => (
+            What::NotARow
+            | What::Arity(_)
+            | What::Changed
+            | What::Mismatch
+            | What::Keyed
+            | What::Keys
+            | What::Identity => (
                 ruby.exception_arg_error(),
                 "the Array it was read from was changed during the append".to_owned(),
             ),

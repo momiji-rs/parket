@@ -1,7 +1,7 @@
-//! `Writer#<<` and `Writer#append_rows`: rows as Arrays, cut into chunks
-//! that are converted column by column, and rolled back to the row before
-//! the one that a value error names. The chunks, and what follows each of
-//! them, are the same for whole columns; see `batch`.
+//! `Writer#<<` and `Writer#append_rows`: rows as Arrays or as Hashes, cut
+//! into chunks that are converted column by column, and rolled back to
+//! the row before the one that a value error names. The chunks, and what
+//! follows each of them, are the same for whole columns; see `batch`.
 
 use magnus::{
     error::ErrorType,
@@ -11,49 +11,374 @@ use magnus::{
 };
 
 use crate::{
-    error::{check_stack, STACK_HEADROOM},
+    error::{self, check_stack, STACK_HEADROOM},
     ffi::{self, Slots, VALUE},
 };
 
 use super::{
     batch,
-    cell::{self, cell_of_row, Bad, Source, Trace, What},
+    cell::{self, Bad, Hashes, Source, Trace, What, NO_COLUMN},
     column::NoMemory,
-    Call, Column, Core,
+    Call, Column, Core, Key,
 };
 
 /// The rows of an Array of rows, from row `start` on.
-struct Rows {
+///
+/// `KEYED` says what the rows are taken to be: Hashes, or else Arrays.
+/// Each is read the same either way, and what it changes is which of
+/// the two is read in the loop of a column and which by a call out of
+/// it: the loops of rows that are Arrays ran a sixth slower with the
+/// lookups of a Hash in them (34.1 ns per row against 29.4), and rows
+/// that are Hashes a third slower by a call for every cell (94 against
+/// 69). So there are two of every loop, and the first row of an append
+/// says which its rows go through.
+struct Rows<'a, const KEYED: bool> {
     rows: VALUE,
     start: usize,
-    /// How many values a row has to have: one per column.
-    width: usize,
+    /// The names of the columns. A row that is an Array has a value for
+    /// each, and one that is a Hash is asked for its values by them.
+    keys: &'a [Key],
 }
 
-impl Source for Rows {
+impl<const KEYED: bool> Rows<'_, KEYED> {
+    /// Row `row` of the chunk, as it is now.
+    ///
+    /// SAFETY: GVL held.
     #[inline(always)]
-    unsafe fn cell(&self, row: usize, column: usize) -> Result<VALUE, (What, VALUE)> {
+    unsafe fn given(&self, row: usize) -> Option<VALUE> {
         // SAFETY: `rows` was seen to be an Array when the append began,
         // and an object does not become anything else.
-        match Slots::of(self.rows).get(self.start.wrapping_add(row)) {
-            Some(row) => cell_of_row(row, self.width, column),
+        Slots::of(self.rows).get(self.start.wrapping_add(row))
+    }
+}
+
+impl<const KEYED: bool> Source for Rows<'_, KEYED> {
+    #[inline(always)]
+    unsafe fn cell(
+        &self,
+        row: usize,
+        column: usize,
+        trace: *mut Trace,
+    ) -> Result<VALUE, (What, VALUE)> {
+        match self.given(row) {
+            Some(given) => cell_of_row::<KEYED>(given, row, column, self.keys, trace),
             None => Err((What::Changed, self.rows)),
         }
+    }
+
+    #[inline(always)]
+    unsafe fn misshapen(
+        &self,
+        rows: usize,
+        refused: Option<usize>,
+        trace: *mut Trace,
+    ) -> Option<(usize, What, VALUE)> {
+        misshapen(self.keys, rows, refused, trace, |row| self.given(row))
     }
 }
 
 /// One row, whichever row of the chunk is asked for: a chunk of it is
-/// one row long.
-struct OneRow {
+/// one row long. `KEYED` is as for `Rows`.
+struct OneRow<'a, const KEYED: bool> {
     row: VALUE,
-    width: usize,
+    keys: &'a [Key],
 }
 
-impl Source for OneRow {
+impl<const KEYED: bool> Source for OneRow<'_, KEYED> {
     #[inline(always)]
-    unsafe fn cell(&self, _row: usize, column: usize) -> Result<VALUE, (What, VALUE)> {
-        cell_of_row(self.row, self.width, column)
+    unsafe fn cell(
+        &self,
+        row: usize,
+        column: usize,
+        trace: *mut Trace,
+    ) -> Result<VALUE, (What, VALUE)> {
+        cell_of_row::<KEYED>(self.row, row, column, self.keys, trace)
     }
+
+    #[inline(always)]
+    unsafe fn misshapen(
+        &self,
+        rows: usize,
+        refused: Option<usize>,
+        trace: *mut Trace,
+    ) -> Option<(usize, What, VALUE)> {
+        misshapen(self.keys, rows, refused, trace, |_| Some(self.row))
+    }
+}
+
+/// The cell of column `column` in `row`, row `at` of its chunk: the
+/// value in the place of the column if the row is an Array, which has to
+/// have one value for each of `keys`, and the value under the name of
+/// the column if it is a Hash.
+///
+/// `KEYED` is which of the two is read here, and which by a call; see
+/// `Rows`.
+///
+/// SAFETY: as for `Source::cell`; `row` is an immediate or an object
+/// that is alive.
+#[inline(always)]
+unsafe fn cell_of_row<const KEYED: bool>(
+    row: VALUE,
+    at: usize,
+    column: usize,
+    keys: &[Key],
+    trace: *mut Trace,
+) -> Result<VALUE, (What, VALUE)> {
+    if KEYED {
+        if ffi::is_hash(row) {
+            cell_of_hash(row, at, column, keys, trace)
+        } else {
+            cell_elsewhere::<true>(row, at, column, keys, trace)
+        }
+    } else if ffi::is_array(row) {
+        cell_of_array(row, column, keys)
+    } else {
+        cell_elsewhere::<false>(row, at, column, keys, trace)
+    }
+}
+
+/// The cell of a row that is not what the rows were taken to be, which
+/// is what `KEYED` says: by a call, so that the loop of a column holds
+/// the code of the one kind of row and not of both.
+///
+/// SAFETY: as for `cell_of_row`.
+#[inline(never)]
+unsafe fn cell_elsewhere<const KEYED: bool>(
+    row: VALUE,
+    at: usize,
+    column: usize,
+    keys: &[Key],
+    trace: *mut Trace,
+) -> Result<VALUE, (What, VALUE)> {
+    if ffi::is_array(row) {
+        cell_of_array(row, column, keys)
+    } else if ffi::is_hash(row) {
+        cell_of_hash(row, at, column, keys, trace)
+    } else {
+        Err((What::NotARow, row))
+    }
+}
+
+/// The cell of column `column` in `row`, an Array, which has to have one
+/// value for each of `keys`.
+///
+/// SAFETY: GVL held; `row` is an Array that is alive.
+#[inline(always)]
+unsafe fn cell_of_array(row: VALUE, column: usize, keys: &[Key]) -> Result<VALUE, (What, VALUE)> {
+    let slots = Slots::of(row);
+    if slots.len() != keys.len() {
+        return Err((What::Arity(slots.len()), row));
+    }
+    slots.get(column).ok_or((What::Changed, row))
+}
+
+/// The cell of column `column` in `row`, a Hash: what it holds under the
+/// name of the column, and `nil` if it holds nothing under it, whatever
+/// the Hash would make up for a key it has not got.
+///
+/// A name is a String or a Symbol, and a Hash is asked for one first:
+/// the one the row before it had, for the rows of an append are mostly
+/// keyed alike. Only a row that has not got that is asked for the
+/// other, so a column that a row has no value for costs it two lookups.
+/// Whether the second can be spared is not for the count of the row to
+/// say, although a row whose keys were all found has none left: the
+/// count is of what was found, in a Hash that a method of a value may
+/// have changed since, and a row was then written with a `nil` for a
+/// key it has.
+///
+/// That a row has a key that is no column cannot be seen here. Each
+/// value that is found is counted, in the count of the row, and
+/// `misshapen` holds the count against the size of the Hash once every
+/// column was asked for. Going through the keys of every row instead
+/// would cost as much again as all the lookups together.
+///
+/// SAFETY: as for `cell_of_row`; `row` is a Hash.
+#[inline(always)]
+unsafe fn cell_of_hash(
+    row: VALUE,
+    at: usize,
+    column: usize,
+    keys: &[Key],
+    trace: *mut Trace,
+) -> Result<VALUE, (What, VALUE)> {
+    if trace.is_null() {
+        // A Hash compares the key it is asked for with its own, which
+        // may be Ruby code: not outside of a protect.
+        return Err((What::Keyed, row));
+    }
+    let hashes = &raw mut (*trace).hashes;
+    let Some(key) = keys.get(column).filter(|_| at < (*hashes).span) else {
+        // Not reached: there is a key for every column, and a count for
+        // every row of the chunk.
+        return Err((What::Mismatch, row));
+    };
+    (*hashes).met = true;
+    let symbols = (*hashes).symbols;
+    let (first, second) = if symbols {
+        (key.symbol.get(), key.string.get())
+    } else {
+        (key.string.get(), key.symbol.get())
+    };
+    let count = (*hashes).found.add(at);
+    // `row` is read again for every cell, from the Array that holds it,
+    // and what a lookup returns is used at once: nothing of the Hash is
+    // held across a call, so whatever a call does to the Hash, the next
+    // lookup finds it as it then is.
+    let value = match Trace::lookup(trace, row, first) {
+        Some(value) => value,
+        None => match Trace::lookup(trace, row, second) {
+            Some(value) => {
+                (*hashes).symbols = !symbols;
+                value
+            }
+            None => return Ok(ffi::NIL),
+        },
+    };
+    count.write(count.read().wrapping_add(1));
+    Ok(value)
+}
+
+/// `Source::misshapen` for rows that may be Hashes: `given` is the row
+/// of the chunk at a place, as it is now.
+///
+/// A Hash is refused if it compares its keys by identity, for it would
+/// find a column by its Symbol and by no String but the very one the
+/// writer keeps, and if it has a key it was not asked for: more keys
+/// than values were found in it. Which key that is is not looked for
+/// here; `keys_error` does that, for the one row an error is about.
+///
+/// The row of a value that was refused was not asked for every column,
+/// so its count says nothing: it is asked again, for all of them.
+///
+/// SAFETY: as for `Source::misshapen`.
+#[inline(always)]
+unsafe fn misshapen(
+    keys: &[Key],
+    rows: usize,
+    refused: Option<usize>,
+    trace: *mut Trace,
+    given: impl Fn(usize) -> Option<VALUE>,
+) -> Option<(usize, What, VALUE)> {
+    if trace.is_null() || !(*trace).hashes.met {
+        // No Hash was asked for anything, so none is among the rows
+        // that were read, and those are the rows this is about.
+        return None;
+    }
+    hashes_misshapen(keys, rows, refused, trace, given)
+}
+
+/// `misshapen` for a chunk that has a Hash among its rows.
+///
+/// SAFETY: as for `Source::misshapen`, with a `trace`.
+#[inline(never)]
+unsafe fn hashes_misshapen(
+    keys: &[Key],
+    rows: usize,
+    refused: Option<usize>,
+    trace: *mut Trace,
+    given: impl Fn(usize) -> Option<VALUE>,
+) -> Option<(usize, What, VALUE)> {
+    let found = (*trace).hashes.found;
+    for at in 0..rows.min((*trace).hashes.span) {
+        let Some(row) = given(at).filter(|row| ffi::is_hash(*row)) else {
+            continue;
+        };
+        if Trace::by_identity(trace, row) {
+            return Some((at, What::Identity, row));
+        }
+        if ffi::hash_size(row) != found.add(at).read() as usize {
+            return Some((at, What::Keys, row));
+        }
+    }
+    let at = refused?;
+    let row = given(at).filter(|row| ffi::is_hash(*row))?;
+    if Trace::by_identity(trace, row) {
+        return Some((at, What::Identity, row));
+    }
+    let mut held = 0usize;
+    for key in keys {
+        // A column that is there under both its names is one value and
+        // two keys, and so found out as well.
+        if Trace::lookup(trace, row, key.string.get()).is_some()
+            || Trace::lookup(trace, row, key.symbol.get()).is_some()
+        {
+            held += 1;
+        }
+    }
+    (held != ffi::hash_size(row)).then_some((at, What::Keys, row))
+}
+
+/// What a row that is a Hash is refused for when it compares its keys by
+/// identity.
+const BY_IDENTITY: &str = "a Hash that compares its keys by identity (compare_by_identity) cannot \
+                           be looked up by the names of the columns";
+
+/// The exception for a row that is a Hash and was refused as one: an
+/// ArgumentError that is also a `Parket::RowError`, of no column. It
+/// names a key that is no column and lists those there are, or names
+/// the column that is there twice.
+///
+/// `first` is the row of the file that row 0 of the chunk is.
+pub(super) fn keys_error(ruby: &Ruby, call: &Call<'_>, bad: &Bad, first: u64) -> Error {
+    let row = first.saturating_add(bad.row as u64);
+    let what = match bad.what {
+        What::Identity => Ok(BY_IDENTITY.to_owned()),
+        _ => keys_fault(ruby, call, bad.value),
+    };
+    match what {
+        Ok(what) => error::row_error(
+            ruby,
+            ruby.exception_arg_error(),
+            &format!("row {row}: {what}"),
+            row,
+            ffi::NIL,
+        ),
+        // What going through the Hash raised.
+        Err(error) => error,
+    }
+}
+
+/// What is wrong with the keys of `hash`, a row that was found to have
+/// more keys than columns it has values for.
+///
+/// It is looked through only now, after the conversion, and may have
+/// been changed since by what a value of a later column called: a Hash
+/// that nothing is wrong with any more says that instead.
+fn keys_fault(ruby: &Ruby, call: &Call<'_>, hash: VALUE) -> Result<String, Error> {
+    const CHANGED: &str = "the Hash it was read from was changed during the append";
+    // SAFETY: the value of a `Bad`, alive on the stack of the caller.
+    if !unsafe { ffi::is_hash(hash) } {
+        return Ok(CHANGED.to_owned());
+    }
+    // Nothing is allocated here before the last call into Ruby has
+    // returned: what it runs may return twice.
+    if let Some(key) = batch::stray_key(call, hash)? {
+        return Ok(batch::unknown_key(ruby, call, key));
+    }
+    let keys = call.keys();
+    let mut twice = None;
+    let seen = &raw mut twice;
+    // SAFETY: `ruby` proves the GVL is held and the lookups run under
+    // protect, in a closure that captures a slice, a pointer to this
+    // frame and a VALUE.
+    protect(|| unsafe {
+        for (index, key) in keys.iter().enumerate() {
+            if ffi::hash_lookup(hash, key.string.get()).is_some()
+                && ffi::hash_lookup(hash, key.symbol.get()).is_some()
+            {
+                seen.write(Some(index));
+                break;
+            }
+        }
+        ffi::NIL
+    })?;
+    Ok(match twice {
+        Some(index) => format!(
+            "column {:?} twice, as a String and as a Symbol",
+            call.name(index)
+        ),
+        None => CHANGED.to_owned(),
+    })
 }
 
 /// How the conversion of a chunk went.
@@ -77,7 +402,9 @@ pub(super) struct Converted {
 /// Of the columns that refuse a value, the one that does so in the
 /// earliest row is the one reported, and among several in that row the
 /// leftmost: a column after one that stopped converts no further than it
-/// did. That is also what converting the rows one at a time would find.
+/// did. A row that is refused as a whole is reported before any value
+/// of it. That is also what converting the rows one at a time would
+/// find.
 ///
 /// SAFETY: as for `cell::fill`, for every column, `trace` included.
 unsafe fn convert_columns<S: Source>(
@@ -89,7 +416,7 @@ unsafe fn convert_columns<S: Source>(
     trace: *mut Trace,
 ) -> Converted {
     let mut limit = rows;
-    let mut bad = None;
+    let mut bad: Option<Bad> = None;
     // The row count at which a column last said it was full.
     let mut filled = None;
     for (index, column) in columns.iter_mut().enumerate() {
@@ -122,6 +449,19 @@ unsafe fn convert_columns<S: Source>(
                 bad = Some(refused);
             }
         }
+    }
+    // What is wrong with a row comes before what is wrong with a value
+    // of it, and so the row of a value that was refused is looked at
+    // as well as those before it.
+    let refused = bad.filter(|bad| bad.column != NO_COLUMN).map(|bad| bad.row);
+    if let Some((row, what, value)) = source.misshapen(limit, refused, trace) {
+        limit = row;
+        bad = Some(Bad {
+            row,
+            column: NO_COLUMN,
+            what,
+            value,
+        });
     }
     if limit < rows {
         // The columns before the one that stopped hold more.
@@ -160,6 +500,15 @@ impl Core {
     /// Makes room in every builder for `rows` more rows, unless there is
     /// room already: a row that follows another finds it made.
     fn reserve(&mut self, rows: usize) -> Result<(), NoMemory> {
+        // And a count for every row of the chunk, for the rows that are
+        // Hashes: there before the conversion, which may not allocate.
+        if self.found.len() < rows {
+            let more = rows - self.found.len();
+            self.found
+                .try_reserve(more)
+                .map_err(|_| NoMemory(more.saturating_mul(size_of::<u32>())))?;
+            self.found.resize(rows, 0);
+        }
         if self.spare >= rows {
             return Ok(());
         }
@@ -174,9 +523,13 @@ impl Core {
     /// has made room.
     ///
     /// A file with a column whose values are read by calling Ruby is
-    /// converted inside a protect, a chunk at a time. What is called may
-    /// then leave the conversion in three ways, and each is dealt with
-    /// here:
+    /// converted inside a protect, a chunk at a time, and so are the rows
+    /// of any file from the first row of an append on that is a Hash: a
+    /// Hash is asked for its values, and what it compares its keys by
+    /// may be Ruby code. A conversion outside of a protect that meets a
+    /// Hash has called nothing yet; it is made again inside one, from
+    /// its first row. What is called may then leave the conversion in
+    /// three ways, and each is dealt with here:
     ///
     /// - An exception or a jump of its own (`Halted::Raised`): the
     ///   builders hold what they held before the chunk, and it goes on
@@ -188,7 +541,9 @@ impl Core {
     ///   and its column, and with the rows before it converted. Those
     ///   are converted again for that, since the raise has left them
     ///   half done, and what that finds counts: a value refused in an
-    ///   earlier row, a column that fills before the row.
+    ///   earlier row, a column that fills before the row. A row that is a
+    ///   Hash is asked for its values again then, which changes nothing:
+    ///   asking is all that was done to it.
     /// - Through a continuation, into a conversion that is over
     ///   (`Halted::Stale`); see `Calling::after`. Nothing is touched: the
     ///   builders are another conversion's by now, or nobody's.
@@ -200,11 +555,12 @@ impl Core {
     ) -> Result<Converted, Halted> {
         let held = self.pending;
         let column_bytes = self.limits.column_bytes;
-        if !self.limits.protect {
+        if !self.limits.protect && !self.keyed {
             // SAFETY: the caller holds the GVL and has reserved the room.
             // None of the readers of this file's columns calls Ruby, so
-            // none looks at the trace.
-            return Ok(unsafe {
+            // none looks at the trace, and a row that would have to be
+            // asked for its values is not asked without one.
+            let converted = unsafe {
                 convert_columns(
                     &mut self.columns,
                     source,
@@ -213,11 +569,36 @@ impl Core {
                     column_bytes,
                     std::ptr::null_mut(),
                 )
-            });
+            };
+            if !matches!(
+                converted.bad,
+                Some(Bad {
+                    what: What::Keyed,
+                    ..
+                })
+            ) {
+                return Ok(converted);
+            }
+            // A Hash, and no row before it that anything is wrong with.
+            // The rows before it were read and nothing else, so they are
+            // read again, with the Hash and what follows it.
+            for column in &mut self.columns {
+                column.builder.truncate(held);
+            }
+            self.keyed = true;
         }
         self.conversions = self.conversions.wrapping_add(1);
         let mine = self.conversions;
-        let mut trace = Trace::new(&raw mut self.returns);
+        let mut trace = Trace::new(
+            &raw mut self.returns,
+            Hashes {
+                // `reserve` has made a count for every row of the chunk.
+                found: self.found.as_mut_ptr(),
+                span: self.found.len(),
+                symbols: self.symbols,
+                met: false,
+            },
+        );
         let mut rows = rows;
         // The value that a Time's own raise was about, in the row after
         // those that are being converted again.
@@ -230,7 +611,8 @@ impl Core {
             };
             let outcome = &raw mut converted;
             let columns = &raw mut self.columns;
-            trace.clear();
+            // SAFETY: the counts are the writer's, and as many as it says.
+            unsafe { trace.clear(rows) };
             let traced = &raw mut trace;
             // SAFETY: as above, and the trace is this conversion's. The
             // closure captures three pointers, a reference and numbers,
@@ -253,6 +635,7 @@ impl Core {
             if self.conversions != mine {
                 return Err(Halted::Stale);
             }
+            self.symbols = trace.hashes.symbols;
             let error = match jumped {
                 // The rows before a Time that was refused, if this was
                 // for them: all converted, so the Time is what is wrong
@@ -281,6 +664,32 @@ impl Core {
             }
             match trace.refused() {
                 Some(bad) if out_of_time_range(ruby, &error) => {
+                    // What is wrong with the row of the Time comes
+                    // before the Time, as before any other value: a Hash
+                    // with a key that is no column.
+                    let mut misshapen = None;
+                    let shape = &raw mut misshapen;
+                    // SAFETY: as above; the closure captures a pointer
+                    // to this frame, the trace, a reference and a number.
+                    let looked = protect(|| unsafe {
+                        shape.write(source.misshapen(0, Some(bad.row), traced));
+                        ffi::NIL
+                    });
+                    if self.conversions != mine {
+                        return Err(Halted::Stale);
+                    }
+                    if let Err(error) = looked {
+                        return Err(Halted::Raised(error));
+                    }
+                    let bad = match misshapen {
+                        Some((row, what, value)) => Bad {
+                            row,
+                            column: NO_COLUMN,
+                            what,
+                            value,
+                        },
+                        None => bad,
+                    };
                     if bad.row == 0 {
                         return Ok(Converted {
                             rows: 0,
@@ -378,23 +787,56 @@ fn no_memory(ruby: &Ruby, missing: NoMemory) -> Error {
     )
 }
 
+/// The most cells of rows that are Hashes that are converted in one
+/// piece, and the fewest rows of them.
+///
+/// A column is read from all the rows of a piece before the next column
+/// is, and a Hash of two hundred keys is some six kilobytes that every
+/// column goes back into: the thousand rows of a chunk are then more
+/// than the processor keeps near, and fewer rows at a time are read
+/// faster. Two hundred columns took 16.2 ns per cell in pieces of 1,024
+/// rows and 10.8 in pieces of 256, with Symbols for keys, and 22.3 and
+/// 17.8 with Strings; pieces of 16 and of 64 rows did as well as those
+/// of 256, and single rows worse than all (20.6 and 27.6). Rows of up
+/// to 32 columns are converted a whole chunk at a time, as before.
+const HASH_PIECE_CELLS: usize = 1 << 15;
+const HASH_PIECE_ROWS: usize = 16;
+
+/// How many rows that are Hashes of `width` columns are converted in
+/// one piece, at most.
+fn hash_piece(width: usize) -> usize {
+    (HASH_PIECE_CELLS / width.max(1)).max(HASH_PIECE_ROWS)
+}
+
 /// Appends `total` rows, of which `source(start)` are those from row
 /// `start` on: converts them a chunk at a time, and hands off whenever
 /// that is due. If a value is refused, the rows before its row are
 /// appended, and the error names the row.
+///
+/// A chunk is converted in pieces of at most `piece` rows. Where a
+/// piece ends changes nothing but what is read together: a hand-off is
+/// due by the rows that were appended, and its bytes are looked at at
+/// the end of a chunk and nowhere else.
 pub(super) fn append<S: Source>(
     ruby: &Ruby,
     call: &mut Call<'_>,
     total: usize,
+    piece: usize,
     source: impl Fn(usize) -> S,
 ) -> Result<(), Error> {
     call.settle(ruby)?;
+    // Until a row of this append is a Hash, its rows are read as rows of
+    // an earlier one were: outside of a protect, if the columns allow.
+    call.core().keyed = false;
     let mut done = 0;
     while done < total {
         let core = call.core();
-        let rows = core.room(total - done);
-        core.reserve(rows)
+        // Room is made for the whole of the chunk, once, and not anew
+        // for every piece of it.
+        let chunk = core.room(total - done);
+        core.reserve(chunk)
             .map_err(|missing| no_memory(ruby, missing))?;
+        let rows = chunk.min(piece.max(1));
         let first = core.rows;
         let converted = call.convert(ruby, &source(done), rows)?;
         let core = call.core();
@@ -421,11 +863,15 @@ pub(super) fn push(ruby: &Ruby, call: &mut Call<'_>, row: VALUE) -> Result<(), E
     core.reserve(core.room(usize::MAX))
         .map_err(|missing| no_memory(ruby, missing))?;
     let first = core.rows;
-    let source = OneRow {
-        row,
-        width: core.width(),
+    // SAFETY: an argument of the method that is running.
+    let keyed = unsafe { ffi::is_hash(row) };
+    core.keyed = keyed;
+    let keys = call.keys();
+    let converted = if keyed {
+        call.convert(ruby, &OneRow::<true> { row, keys }, 1)?
+    } else {
+        call.convert(ruby, &OneRow::<false> { row, keys }, 1)?
     };
-    let converted = call.convert(ruby, &source, 1)?;
     if let Some(bad) = converted.bad {
         return Err(call.refused(ruby, &bad, first));
     }
@@ -457,7 +903,18 @@ pub(super) fn append_rows(ruby: &Ruby, call: &mut Call<'_>, rows: VALUE) -> Resu
         ));
     }
     // SAFETY: `rows` is an Array, and the GVL is held.
-    let total = unsafe { Slots::of(rows) }.len();
-    let width = call.core().width();
-    append(ruby, call, total, |start| Rows { rows, start, width })
+    let slots = unsafe { Slots::of(rows) };
+    let total = slots.len();
+    let keys = call.keys();
+    // The rows of an append are mostly of one kind, and the first says
+    // which; see `Rows`.
+    // SAFETY: a slot of `rows`, read before any call into Ruby.
+    if unsafe { slots.get(0).is_some_and(|first| ffi::is_hash(first)) } {
+        let piece = hash_piece(keys.len());
+        let from = |start| Rows::<true> { rows, start, keys };
+        append(ruby, call, total, piece, from)
+    } else {
+        let from = |start| Rows::<false> { rows, start, keys };
+        append(ruby, call, total, usize::MAX, from)
+    }
 }

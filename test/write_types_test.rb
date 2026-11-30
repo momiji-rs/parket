@@ -594,7 +594,7 @@ class WriteTypesTest < Minitest::Test
       "the row is emptied" => [-> { rows[1].clear }, ArgumentError, "row 1: 0 values for 2 columns"],
       "the rows are emptied" => [-> { rows.clear }, ArgumentError,
                                  "row 0: the Array it was read from was changed during the append"],
-      "a later row is replaced" => [-> { rows[2] = :gone }, TypeError, "row 2: expected an Array of 2 values, got Symbol"],
+      "a later row is replaced" => [-> { rows[2] = :gone }, TypeError, "row 2: expected an Array of 2 values or a Hash keyed by column name, got Symbol"],
       "a later row is shortened" => [-> { rows[2].pop }, ArgumentError, "row 2: 1 values for 2 columns"],
       "the row is made longer" => [-> { rows[1] << 5 }, ArgumentError, "row 1: 3 values for 2 columns"]
     }
@@ -651,6 +651,302 @@ class WriteTypesTest < Minitest::Test
     end
 
     assert_equal(rows.map { |index, time| [index, time.is_a?(Time) ? time : Time.at(0)] }, read_rows)
+  end
+
+  # --- rows that are Hashes, and what the methods of a value may do ------
+
+  # A Date whose `jd` runs the block it was given, as `Hooked#utc` does.
+  class HookedDate < Date
+    def self.hooked(&hook)
+      new(1970, 1, 1).tap { |date| date.instance_variable_set(:@hook, hook) }
+    end
+
+    def jd
+      @hook&.call
+      super
+    end
+  end
+
+  # The two calls a value of the first column of a row may be asked by:
+  # the type of the column, a value that runs a block when it is read, a
+  # value of row +index+ that runs nothing, and what the first reads as.
+  CALLERS = {
+    "utc" => ["timestamp(us, UTC)", ->(&hook) { Hooked.new(&hook) }, ->(index) { Time.at(index) }, Time.at(0)],
+    "jd" => ["date", ->(&hook) { HookedDate.hooked(&hook) }, ->(index) { Date.new(2026, 1, 1) + index }, Date.new(1970, 1, 1)]
+  }.freeze
+
+  # A row that is a Hash is asked for the value of each column where it
+  # is, and anew for every column: a method of a value that changes the
+  # Hash meanwhile, or takes it away, ends the append with an error or
+  # leaves a row whose every cell is a value that its key held when it
+  # was asked for. Nothing of the Hash is held on to across the call.
+  #
+  # The rows are converted a column at a time, and the method is one of
+  # the first column: the others find what it left.
+  #
+  # That a Hash has no key but its columns is known by counting: as many
+  # values found as it has keys. A Hash that has another number of keys
+  # at the end than values were found in it is refused, whatever became
+  # of them; one that was given a key for each it lost is not found out.
+  def test_a_method_of_a_value_that_changes_the_row_hash
+    rows = nil
+    key_error = ->(what) { [ArgumentError, 1, nil, "row 1: #{what}"] }
+    changed = key_error.call("the Hash it was read from was changed during the append")
+    # What the method does, and then the error it ends in, with its row
+    # and column, or the row that row 1 is written as.
+    changes = {
+      "the row is emptied" => [-> { rows[1].clear },
+                               [TypeError, 1, "id", 'row 1, column "id" (int64 not null): nil in a column that is not nullable']],
+      "a later row is emptied" => [-> { rows[3].clear },
+                                   [TypeError, 3, "id", 'row 3, column "id" (int64 not null): nil in a column that is not nullable']],
+      "a key is taken out" => [-> { rows[1].delete(:n) }, [1, nil]],
+      "a key is taken out of a row keyed both ways" => [
+        lambda {
+          rows[1]["n"] = rows[1].delete(:n)
+          rows[1].delete(:c)
+        }, changed
+      ],
+      "a key is put in" => [-> { rows[1][:extra] = 1 }, key_error.call('unknown column "extra"; the schema has "c", "id", "n"')],
+      "the key that was read is taken out" => [-> { rows[1].delete(:c) }, changed],
+      "the key that was read is taken out and another put in" => [
+        lambda {
+          rows[1].delete(:c)
+          rows[1][:extra] = 1
+        }, [1, 1]
+      ],
+      "forty keys are put in" => [-> { 40.times { |index| rows[1]["k#{index}"] = index } },
+                                  key_error.call('unknown column "k0"; the schema has "c", "id", "n"')],
+      "a column is put in under its other name" => [-> { rows[1]["id"] = 5 },
+                                                    key_error.call('column "id" twice, as a String and as a Symbol')],
+      "a value is replaced" => [-> { rows[1][:id] = 50 }, [50, 1]],
+      "the keys are made Strings" => [-> { rows[1].transform_keys!(&:to_s) }, [1, 1]],
+      "the row is rehashed" => [-> { rows[1].rehash }, [1, 1]],
+      "the row is frozen" => [-> { rows[1].freeze }, [1, 1]],
+      "the row is made to compare by identity" => [-> { rows[1].compare_by_identity }, key_error.call(
+        "a Hash that compares its keys by identity (compare_by_identity) cannot be looked up by the names of the columns"
+      )],
+      "the row is replaced by a Hash of as many keys" => [-> { rows[1] = { "c" => nil, "id" => 90, "n" => 9 } }, [90, 9]],
+      "the row is replaced by a Hash of fewer keys" => [-> { rows[1] = { "id" => 90, "n" => 9 } }, changed],
+      "the row is replaced by an Array" => [-> { rows[1] = [nil, 91, 8] }, [91, 8]],
+      "a later row is replaced" => [-> { rows[2] = :gone },
+                                    [TypeError, 2, nil, "row 2: expected an Array of 3 values or a Hash keyed by column name, got Symbol"]],
+      "the rows are emptied" => [-> { rows.clear },
+                                 [ArgumentError, 0, nil, "row 0: the Array it was read from was changed during the append"]],
+      "the heap is moved" => [-> { GC.compact if GC.respond_to?(:compact) }, [1, 1]]
+    }
+    CALLERS.each do |method, (type, hooked, plain, read)|
+      changes.each do |what, (change, outcome)|
+        rows = Array.new(4) { |index| { c: index == 1 ? hooked.call(&change) : plain.call(index), id: index, n: index } }
+        expected = Array.new(4) { |index| [index == 1 ? read : plain.call(index), index, index] }
+        Parket.write(@out, schema: { c: type, id: "int64 not null", n: :int32 }) do |w|
+          if outcome[0].is_a?(Class)
+            error_class, row, column, message = outcome
+            error = assert_raises(error_class, "#{method}: #{what}") { w.append_rows(rows) }
+
+            assert_kind_of Parket::RowError, error
+            assert_equal [message, row, column, row], [error.message, error.row, error.column, w.num_rows], "#{method}: #{what}"
+            expected = expected.first(row)
+          else
+            w.append_rows(rows)
+            expected[1] = [read, *outcome]
+          end
+        end
+
+        assert_equal expected, read_rows, "#{method}: #{what}"
+      end
+    end
+  end
+
+  # The same by `<<`, where the row is all there is: it is appended as a
+  # whole, with what it held when each column asked, or not at all.
+  def test_a_method_of_a_value_that_changes_the_hash_it_is_pushed_in
+    row = nil
+    {
+      -> { row.clear } => TypeError, -> { row[:extra] = 1 } => ArgumentError, -> { row.compare_by_identity } => ArgumentError,
+      -> { row[:id] = 7 } => [Time.at(0), 7], -> { row.delete(:c) } => ArgumentError, -> { row.rehash } => [Time.at(0), 1],
+      -> { row.transform_keys!(&:to_s) } => [Time.at(0), 1]
+    }.each do |change, outcome|
+      row = { c: Hooked.new(&change), id: 1 }
+      Parket.write(@out, schema: { c: "timestamp(us, UTC)", id: "int64 not null" }) do |w|
+        if outcome.is_a?(Class)
+          error = assert_raises(outcome) { w << row }
+
+          assert_kind_of Parket::RowError, error
+          assert_equal [0, 0], [error.row, w.num_rows]
+        else
+          w << row
+        end
+        w << { c: Time.at(5), id: 5 }
+      end
+
+      assert_equal (outcome.is_a?(Class) ? [] : [outcome]) + [[Time.at(5), 5]], read_rows
+    end
+  end
+
+  # What a method of a value raises or throws, and what it gets from the
+  # writer, are the same for a row that is a Hash.
+  def test_what_a_method_of_a_value_does_in_a_hash_row
+    seen = []
+    writer = nil
+    meddling = Hooked.new do
+      [-> { writer << { id: 7 } }, -> { writer.append_rows([{ "id" => 7 }]) }, -> { writer.close }, -> { writer.abort }].each do |call|
+        call.call
+      rescue Parket::Error => error
+        seen << [error.class, error.message]
+      end
+      seen << [writer.num_rows, writer.closed?]
+    end
+    Parket.write(@out, schema: SCHEMA) do |w|
+      writer = w
+      error = assert_raises(IOError) { w.append_rows([{ id: 1, t: Time.at(1) }, { id: 2, t: Hooked.new { raise IOError, "no clock" } }]) }
+
+      assert_equal ["no clock", 0], [error.message, w.num_rows]
+      refute_kind_of Parket::RowError, error
+      assert_raises(IOError) { w << { "id" => 2, "t" => Hooked.new { raise IOError, "no clock" } } }
+      thrown = catch(:out) { w.append_rows([{ id: 1, t: Time.at(1) }, { id: 2, t: Hooked.new { throw :out, :left } }]) }
+
+      assert_equal [:left, 0], [thrown, w.num_rows]
+      w << { id: 0, t: Time.at(0) }
+      w.append_rows([{ "id" => 1, "t" => Time.at(1) }, { id: 2, t: meddling }, { id: 3, "t" => Time.at(3) }])
+    end
+
+    assert_equal ([[Parket::Error, "writer is in use"]] * 4) + [[1, false]], seen
+    assert_equal [[0, Time.at(0)], [1, Time.at(1)], [2, Time.at(0)], [3, Time.at(3)]], read_rows
+  end
+
+  # The heap is compacted from inside a call the writer made for a value
+  # of a Hash, and collected at every allocation around it.
+  def test_a_method_of_a_value_of_a_hash_row_that_moves_the_heap
+    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
+
+    rows = Array.new(40) do |index|
+      time = index % 9 == 4 ? Hooked.new { GC.compact } : Time.at(index, index, :usec, in: "+03:00")
+      index.even? ? { id: index, t: time } : { "t" => time, "id" => index }
+    end
+    with_write_tuning(handoff_rows: 7, grid_rows: 3) do
+      Parket.write(@out, schema: SCHEMA) do |w|
+        GC.stress = true
+        w.append_rows(rows.first(20))
+        rows.drop(20).each { |row| w << row }
+      ensure
+        GC.stress = false
+      end
+    end
+
+    assert_equal(Array.new(40) { |index| [index, index % 9 == 4 ? Time.at(0) : Time.at(index, index, :usec)] }, read_rows)
+  end
+
+  # Whether a Hash compares by identity is asked by its own method, the
+  # one method of a row that the writer calls, once every column has read
+  # the row. A subclass may have made anything of it: it is Ruby code
+  # like a method of a value, with the rows of its chunk converted and
+  # not yet counted as appended.
+  def test_a_hash_row_whose_answer_is_ruby_code
+    hook = nil
+    nosy = Class.new(Hash) do
+      define_method(:compare_by_identity?) do
+        hook&.call
+        super()
+      end
+    end
+    seen = []
+    writer = nil
+    rows = nil
+    build = -> { Array.new(6) { |index| nosy[{ id: index, t: Time.at(index) }] } }
+    with_write_tuning(handoff_rows: 4, grid_rows: 4) do
+      Parket.write(@out, schema: SCHEMA) do |w|
+        writer = w
+        calls = 0
+        # The second row of the second chunk: the first chunk is in.
+        hook = -> { raise IOError, "no answer" if (calls += 1) == 6 }
+        error = assert_raises(IOError) { w.append_rows(build.call) }
+
+        assert_equal ["no answer", 4], [error.message, w.num_rows]
+        hook = -> { throw :out, :left }
+
+        assert_equal :left, catch(:out) { w << build.call[0] }
+        assert_equal 4, w.num_rows
+        hook = lambda do
+          writer << [9, nil]
+        rescue Parket::Error => error
+          seen << error.message
+        end
+        w << build.call[4]
+        # The rows are taken away once they were read: they are appended.
+        hook = -> { rows.clear }
+        rows = build.call.last(1)
+        w.append_rows(rows)
+        # A key that is put in, and the Hash made one that compares by
+        # identity, are found where they are looked for: after the call.
+        rows = build.call
+        hook = -> { rows[0][:extra] = 1 }
+        error = assert_raises(ArgumentError) { w.append_rows(rows) }
+
+        assert_equal ['row 6: unknown column "extra"; the schema has "id", "t"', 6, nil, 6],
+                     [error.message, error.row, error.column, w.num_rows]
+        hook = -> { GC.compact if GC.respond_to?(:compact) }
+        w.append_rows(build.call.first(1))
+        hook = nil
+        identical = Class.new(Hash) { def compare_by_identity? = true }
+        error = assert_raises(ArgumentError) { w << identical[{ id: 1 }] }
+
+        assert_match(/\Arow 7: a Hash that compares its keys by identity/, error.message)
+        assert_equal 7, w.num_rows
+      end
+    end
+
+    assert_equal ["writer is in use"], seen
+    assert_equal [0, 1, 2, 3, 4, 5, 0], read_rows.map(&:first)
+  end
+
+  # A Time that Ruby cannot count, in a row that is a Hash: refused like
+  # any value, after what is wrong with its row, and after a value that
+  # is wrong in an earlier row.
+  def test_a_time_that_ruby_cannot_count_in_a_hash_row
+    far = Time.at(2**70)
+    out_of_range = 'column "t" (timestamp(us, UTC)): this Time is out of range for timestamp(us, UTC), which holds ' \
+                   "the 292,277 years either side of 1970"
+    [{}, { handoff_rows: 3, grid_rows: 2 }, { handoff_rows: 1 }].each do |tuning|
+      with_write_tuning(**tuning) do
+        Parket.write(@out, schema: { t: "timestamp(us, UTC)", n: "int32 not null" }) do |w|
+          rows = [{ t: Time.at(0), n: 0 }, { "t" => Time.at(1), "n" => 1 }, { t: Time.at(2), n: 2 }, { t: far, n: 3 },
+                  { t: Time.at(4), n: 4 }]
+          error = assert_raises(RangeError) { w.append_rows(rows) }
+
+          assert_equal ["row 3, #{out_of_range}", 3, "t", 3], [error.message, error.row, error.column, w.num_rows]
+          # What is wrong with the row of the Time comes first.
+          [[{ t: far, n: 3, x: 1 }, 'unknown column "x"; the schema has "t", "n"'],
+           [{ "t" => far, :t => far, :n => 3 }, 'column "t" twice, as a String and as a Symbol']].each do |row, message|
+            [-> { w << row }, -> { w.append_rows([row]) }, -> { w.append_rows([{ t: Time.at(9), n: 9 }, row]) }]
+              .each_with_index do |append, turn|
+              at = w.num_rows + (turn / 2)
+              error = assert_raises(ArgumentError) { append.call }
+
+              assert_equal ["row #{at}: #{message}", at, nil, at], [error.message, error.row, error.column, w.num_rows],
+                           [tuning, turn]
+            end
+          end
+          # A value of an earlier row, and a key of an earlier row.
+          error = assert_raises(TypeError) { w.append_rows([{ t: Time.at(5), n: 5 }, { t: Time.at(6), n: "x" }, { t: far, n: 7 }]) }
+
+          assert_equal [6, "n", 6], [error.row, error.column, w.num_rows]
+          error = assert_raises(ArgumentError) { w.append_rows([{ t: Time.at(6), n: 6, y: 1 }, { t: far, n: 7 }]) }
+
+          assert_equal ['row 6: unknown column "y"; the schema has "t", "n"', 6, nil, 6],
+                       [error.message, error.row, error.column, w.num_rows]
+          # The Time, where nothing else is wrong; a key it has not got is nil.
+          error = assert_raises(RangeError) { w << { "t" => far, "n" => 8 } }
+
+          assert_equal ["row 6, #{out_of_range}", 6, "t", 6], [error.message, error.row, error.column, w.num_rows]
+          error = assert_raises(RangeError) { w.append_rows([{ n: 6 }, { t: far, n: 7 }]) }
+
+          assert_equal [7, "t", 7], [error.row, error.column, w.num_rows]
+        end
+
+        assert_equal [[Time.at(0), 0], [Time.at(1), 1], [Time.at(2), 2], [Time.at(9), 9], [Time.at(9), 9], [Time.at(5), 5],
+                      [nil, 6]], read_rows, tuning
+      end
+    end
   end
 
   # A Time in the zone of an object may ask that object what its clock
@@ -743,16 +1039,16 @@ class WriteTypesTest < Minitest::Test
 
   # A continuation brings back the frames of a call into the writer long
   # after they have returned. ARGV: the file, the call of `utc` to
-  # capture the continuation in, and where to call it: "same" for a later
+  # capture the continuation in, where to call it: "same" for a later
   # value of the same chunk, "chunk" for one of a later chunk of the same
   # append, "append" for one of a later append, "after" for after the
-  # file is closed. State lives in globals, which a continuation does not
-  # rewind.
+  # file is closed; and "hash" for rows that are Hashes. State lives in
+  # globals, which a continuation does not rewind.
   CONTINUATION = <<~'RUBY'
     require "continuation"
     require "parket"
 
-    out, capture_at, where = ARGV
+    out, capture_at, where, shape = ARGV
     $calls = 0
     $resumed = false
     $raised = []
@@ -775,8 +1071,9 @@ class WriteTypesTest < Minitest::Test
     $capture_at = Integer(capture_at)
     $call_at = { "same" => $capture_at + 2, "chunk" => $capture_at + 5, "append" => 14 }[where]
     Parket.__send__(:_write_tuning, handoff_rows: 4, grid_rows: 4)
-    rows = Array.new(12) { |index| [index, Stamp.new(index)] }
-    more = Array.new(4) { |index| [index + 12, Stamp.new(index + 12)] }
+    row = ->(index) { shape == "hash" ? { "id" => index, :t => Stamp.new(index) } : [index, Stamp.new(index)] }
+    rows = Array.new(12) { |index| row.call(index) }
+    more = Array.new(4) { |index| row.call(index + 12) }
     writer = Parket.write(out, schema: { id: "int64 not null", t: "timestamp(us, UTC)" })
     begin
       writer.append_rows(rows)
@@ -801,11 +1098,18 @@ class WriteTypesTest < Minitest::Test
 
   REENTERED = "RuntimeError: writer re-entered through a continuation after the value it was reading had been read"
 
+  # What the script prints, which is the same for rows that are Arrays
+  # and rows that are Hashes.
   def continued(capture_at, where)
-    output, status = run_ruby(CONTINUATION, File.join(@dir, "#{where}.parquet"), capture_at, where)
+    outputs = %w[array hash].map do |shape|
+      output, status = run_ruby(CONTINUATION, File.join(@dir, "#{where}-#{shape}.parquet"), capture_at, where, shape)
 
-    assert_predicate status, :success?, "#{where}: #{status.inspect} #{output}"
-    output
+      assert_predicate status, :success?, "#{where}, #{shape}: #{status.inspect} #{output}"
+      output
+    end
+
+    assert_equal outputs[0], outputs[1], "#{where}: rows that are Hashes"
+    outputs[0]
   end
 
   # The frames go on to nothing: the value they were reading is not read

@@ -12,11 +12,11 @@ use magnus::{
 use crate::ffi::{self, Bytes, Slots, VALUE};
 
 use super::{
-    cell::{Bad, Filled, Packed, Source, What},
+    cell::{Bad, Filled, Packed, Source, Trace, What},
     column::{ColumnBuilder, Values},
     rows::append,
     schema::{Kind, Unit},
-    Call, Key,
+    Call,
 };
 
 /// What the elements of a `Parket::Buffer` are: `Parket::Buffer#type`.
@@ -128,7 +128,12 @@ struct Columns {
 
 impl Source for Columns {
     #[inline(always)]
-    unsafe fn cell(&self, row: usize, column: usize) -> Result<VALUE, (What, VALUE)> {
+    unsafe fn cell(
+        &self,
+        row: usize,
+        column: usize,
+        _trace: *mut Trace,
+    ) -> Result<VALUE, (What, VALUE)> {
         // SAFETY: `columns` was seen to be an Array when the append
         // began, and an object does not become anything else. What it
         // holds may have been replaced since, and is looked at again.
@@ -259,7 +264,7 @@ pub(super) fn append_batch(ruby: &Ruby, call: &mut Call<'_>, columns: VALUE) -> 
         let (gathered, givens) = gather(ruby, call, table)?;
         (gathered, SLOTS, lengths(ruby, call, table, Some(&givens))?)
     };
-    let outcome = append(ruby, call, total, |start| Columns {
+    let outcome = append(ruby, call, total, usize::MAX, |start| Columns {
         columns: source,
         stride,
         start,
@@ -736,27 +741,39 @@ fn by_name(ruby: &Ruby, call: &Call<'_>, batch: VALUE) -> Result<VALUE, Error> {
     }
     // SAFETY: `batch` is a Hash, an argument of the method that is running.
     if found != unsafe { ffi::hash_size(batch) } {
-        return Err(Error::new(
-            ruby.exception_arg_error(),
-            stray_key(ruby, call, batch, keys)?,
-        ));
+        let message = match stray_key(call, batch)? {
+            Some(key) => unknown_key(ruby, call, key),
+            // Not reached: the Hash has more keys than columns were
+            // found by.
+            None => "the batch has a key that is no column".to_owned(),
+        };
+        return Err(Error::new(ruby.exception_arg_error(), message));
     }
     Ok(table)
 }
 
-/// The message for a Hash that has a key no column answers to.
-fn stray_key(ruby: &Ruby, call: &Call<'_>, batch: VALUE, keys: &[Key]) -> Result<String, Error> {
+/// A key of `hash` that no column answers to, if it has one: the first
+/// as the Hash has them. For a Hash of columns and for a Hash that is a
+/// row alike.
+///
+/// A key is a column if it is one of the two objects the writer keeps
+/// for one, or a String with the bytes of its name that is text as the
+/// name is: what a Hash finds by, with a String for a key. A String of
+/// the same bytes that says it is in another encoding is found by them
+/// only where the bytes are ASCII.
+pub(super) fn stray_key(call: &Call<'_>, hash: VALUE) -> Result<Option<VALUE>, Error> {
+    let keys = call.keys();
     let width = keys.len();
+    let utf8 = ffi::utf8_index();
     let mut stray = None;
     let mut look = |key: VALUE| {
         // Called by Ruby for each key: it compares, and does nothing that
-        // could panic or call Ruby. A key is a column if it is one of the
-        // two objects kept for it, or a String of the same bytes.
+        // could panic or call Ruby.
         // SAFETY: a key of a Hash that is alive, read at once.
         let known = keys
             .iter()
             .any(|kept| kept.string.get() == key || kept.symbol.get() == key)
-            || unsafe { ffi::is_string(key) }
+            || unsafe { ffi::is_string(key) && ffi::is_utf8_text(key, utf8) }
                 && (0..width).any(|index| unsafe { Bytes::of(key).equals(call.name(index)) });
         if !known {
             stray = Some(key);
@@ -766,13 +783,16 @@ fn stray_key(ruby: &Ruby, call: &Call<'_>, batch: VALUE, keys: &[Key]) -> Result
     // SAFETY: GVL held, under protect, and the closure captures one
     // reference; `look` is as the callee wants it.
     protect(|| unsafe {
-        ffi::hash_each_key(batch, &mut look);
+        ffi::hash_each_key(hash, &mut look);
         ffi::NIL
     })?;
-    let Some(key) = stray else {
-        // Not reached: the Hash has more keys than columns were found by.
-        return Ok("the batch has a key that is no column".to_owned());
-    };
+    Ok(stray)
+}
+
+/// What is said of a key that no column answers to, and of the columns
+/// there are.
+pub(super) fn unknown_key(ruby: &Ruby, call: &Call<'_>, key: VALUE) -> String {
+    let width = call.keys().len();
     let named = (0..width.min(NAMES_IN_ERROR))
         .map(|index| format!("{:?}", call.name(index)))
         .collect::<Vec<_>>()
@@ -783,11 +803,34 @@ fn stray_key(ruby: &Ruby, call: &Call<'_>, batch: VALUE, keys: &[Key]) -> Result
     } else {
         named
     };
-    Ok(match ffi::name_text(key) {
-        Some(name) => format!("unknown column {name:?}; the schema has {schema}"),
+    // A String or a Symbol that is not text as a name is: one of other
+    // bytes, or of the bytes of a name in an encoding that makes
+    // something else of them. Its bytes may print as a name does, so it
+    // says what it is.
+    // SAFETY: `key` is alive, as the caller says, and a Symbol keeps the
+    // String of its name.
+    let odd = unsafe {
+        let (text, kind) = if ffi::is_string(key) {
+            (Some(key), "String")
+        } else if ffi::is_symbol(key) {
+            (Some(ffi::symbol_string(key)), "Symbol")
+        } else {
+            (None, "")
+        };
+        text.filter(|text| !ffi::is_utf8_text(*text, ffi::utf8_index()))
+            .map(|text| (text, kind))
+    };
+    match ffi::name_text(key) {
+        Some(name) => match odd {
+            Some((text, kind)) => format!(
+                "unknown column {name:?}, a {kind} in {}; the schema has {schema}",
+                ffi::encoding_name(ruby, text)
+            ),
+            None => format!("unknown column {name:?}; the schema has {schema}"),
+        },
         None => format!(
             "a key of class {}; the schema has {schema}",
             ffi::describe(ruby, key).class
         ),
-    })
+    }
 }

@@ -4,7 +4,7 @@ use magnus::Ruby;
 
 use crate::ffi::{self, Bytes, VALUE};
 
-use super::{Bad, Filled, Source, What, MOST_VALUE_BYTES, NO_COLUMN};
+use super::{Bad, Filled, Source, Trace, What, MOST_VALUE_BYTES, NO_COLUMN};
 
 /// The loop of a string column (`text`) or of a binary one.
 ///
@@ -30,6 +30,7 @@ pub(super) unsafe fn fill<S: Source>(
     source: &S,
     column: usize,
     rows: usize,
+    trace: *mut Trace,
     column_bytes: usize,
     text: bool,
 ) -> Result<Filled, Bad> {
@@ -59,7 +60,7 @@ pub(super) unsafe fn fill<S: Source>(
     let mut absent = 0;
     let mut done = 0;
     while done < rows {
-        let cell = match source.cell(done, column) {
+        let cell = match source.cell(done, column, trace) {
             Ok(cell) => cell,
             Err((what, value)) => {
                 refused = Some((NO_COLUMN, what, value));

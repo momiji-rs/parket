@@ -885,6 +885,7 @@ pub(crate) fn encoding_name(_ruby: &Ruby, string: VALUE) -> String {
 ///
 /// SAFETY: GVL held and inside a protect: a key is compared by `eql?`,
 /// which is Ruby code if someone redefined it for Strings.
+#[inline(always)]
 pub(crate) unsafe fn hash_lookup(hash: VALUE, key: VALUE) -> Option<VALUE> {
     let found = rb_hash_lookup2(hash, key, UNDEF);
     (found != UNDEF).then_some(found)
@@ -893,6 +894,7 @@ pub(crate) unsafe fn hash_lookup(hash: VALUE, key: VALUE) -> Option<VALUE> {
 /// How many pairs `hash` holds.
 ///
 /// SAFETY: GVL held; `hash` is a Hash that is alive.
+#[inline(always)]
 pub(crate) unsafe fn hash_size(hash: VALUE) -> usize {
     RHASH_SIZE(hash)
 }

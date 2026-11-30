@@ -37,7 +37,7 @@ use crate::{
 
 use self::{
     batch::Element,
-    cell::{Bad, Reader},
+    cell::{Bad, Reader, What},
     column::ColumnBuilder,
     engine::{Engine, Halt, Limits},
     props::{Level, Options},
@@ -149,6 +149,15 @@ struct Core {
     /// and `cell::Calling::after`.
     conversions: u64,
     returns: u64,
+    /// One count for every row of a chunk, for the rows that are Hashes:
+    /// see `cell::Hashes`. As many as the largest chunk so far had rows.
+    found: Vec<u32>,
+    /// Whether a row of the append under way was a Hash: its rows are
+    /// then converted inside a protect, whatever the columns are.
+    keyed: bool,
+    /// Whether the last row that was a Hash had its columns under their
+    /// Symbols: the next is asked for them first.
+    symbols: bool,
     /// `None` once the writer is closed, failed or aborted.
     engine: Option<Engine>,
     /// The file under its temporary name; `None` once it was renamed or
@@ -174,7 +183,8 @@ impl Core {
         self.columns
             .iter()
             .map(|column| column.builder.heap_bytes())
-            .sum()
+            .sum::<usize>()
+            + self.found.capacity() * size_of::<u32>()
     }
 
     /// The engine of an open writer, in the process that opened it.
@@ -271,8 +281,8 @@ impl Core {
 
 /// The name of a column as the two Ruby objects it goes by: a frozen
 /// String, the very object the schema has for it, and a Symbol. They are
-/// what a Hash of columns is asked for, and the String is what an error
-/// names its column by.
+/// what a Hash of columns and a row that is a Hash are asked for, and the
+/// String is what an error names its column by.
 struct Key {
     string: Cell<VALUE>,
     symbol: Cell<VALUE>,
@@ -353,14 +363,18 @@ impl Drop for Call<'_> {
 /// What a call fails with that a continuation re-entered.
 const REENTERED: &str = "writer re-entered through a continuation after its call had returned";
 
+impl<'a> Call<'a> {
+    /// The names of the columns as Ruby objects; see `Writer::keys`.
+    /// They are the writer's and not this call's: good for as long as
+    /// the writer is, which is longer than the call.
+    fn keys(&self) -> &'a [Key] {
+        &self.writer.keys
+    }
+}
+
 impl Call<'_> {
     fn core(&mut self) -> &mut Core {
         &mut self.core
-    }
-
-    /// The names of the columns as Ruby objects; see `Writer::keys`.
-    fn keys(&self) -> &[Key] {
-        &self.writer.keys
     }
 
     /// The name of column `index`.
@@ -391,6 +405,9 @@ impl Call<'_> {
     /// The exception for a value that was refused in the chunk whose
     /// first row is row `first` of the file.
     fn refused(&self, ruby: &Ruby, bad: &Bad, first: u64) -> Error {
+        if matches!(bad.what, What::Keys | What::Identity) {
+            return rows::keys_error(ruby, self, bad, first);
+        }
         let columns = &self.core.columns;
         let column = columns
             .get(bad.column)
@@ -652,6 +669,9 @@ impl Writer {
                 rows: 0,
                 conversions: 0,
                 returns: 0,
+                found: Vec::new(),
+                keyed: false,
+                symbols: false,
                 engine: Some(engine),
                 stage: Some(stage),
                 path,
@@ -721,7 +741,8 @@ impl Writer {
     }
 
     /// `writer << row`: one row, an Array of its values in the order of
-    /// the schema. Either the row is appended or the writer is as it was.
+    /// the schema or a Hash of them by the names of the columns. Either
+    /// the row is appended or the writer is as it was.
     fn push(ruby: &Ruby, rb_self: Value, row: Value) -> Result<Value, Error> {
         let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
         call.open(ruby)?;

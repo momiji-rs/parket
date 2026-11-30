@@ -71,10 +71,54 @@ class WriteRoundtripTest < Minitest::Test
                           BigDecimal("1e-10"), BigDecimal("12345678901234567890.0123456789")]
   }.each_value(&:freeze).freeze
 
+  # Runs the block with GC.stress off: making the rows of a test is not
+  # what a test under GC.stress is about, and takes most of its time.
+  CALM = lambda do |&block|
+    stress = GC.stress
+    GC.stress = false
+    block.call
+  ensure
+    GC.stress = stress
+  end
+
+  # The rows as Hashes, by the names of the columns as Strings or, with
+  # +symbols+, as Symbols.
+  HASHES = lambda do |w, rows, symbols|
+    CALM.call do
+      keys = symbols ? w.schema.names.map(&:to_sym) : w.schema.names
+      rows.map { |row| keys.zip(row).to_h }
+    end
+  end
+
   # Every way of appending rows, given as Arrays in schema order.
   SHAPES = {
     "<<" => ->(w, rows) { rows.each { |row| w << row } },
     "append_rows" => ->(w, rows) { w.append_rows(rows) },
+    "<< of Hashes with String keys" => ->(w, rows) { HASHES.call(w, rows, false).each { |row| w << row } },
+    "<< of Hashes with Symbol keys" => ->(w, rows) { HASHES.call(w, rows, true).each { |row| w << row } },
+    "append_rows of Hashes with String keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, false)) },
+    "append_rows of Hashes with Symbol keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, true)) },
+    # A column a row has nil for is one it need not have a key for.
+    "append_rows of Hashes without their nils" => lambda { |w, rows|
+      w.append_rows(CALM.call { HASHES.call(w, rows, true).map(&:compact) })
+    },
+    # Arrays and Hashes of both kinds by turns, and Hashes that have some
+    # columns under their Strings and the others under their Symbols.
+    "append_rows of Arrays and Hashes" => lambda { |w, rows|
+      strings = HASHES.call(w, rows, false)
+      symbols = HASHES.call(w, rows, true)
+      mixed = CALM.call do
+        rows.each_index.map do |index|
+          case index % 4
+          when 0 then symbols[index]
+          when 1 then rows[index]
+          when 2 then strings[index]
+          else strings[index].each_with_index.to_h { |(name, cell), column| [column.odd? ? name.to_sym : name, cell] }
+          end
+        end
+      end
+      w.append_rows(mixed)
+    },
     "append_batch of a Hash with String keys" => lambda { |w, rows|
       w.append_batch(w.schema.names.each_with_index.to_h { |name, index| [name, rows.map { |row| row[index] }] })
     },
@@ -777,7 +821,8 @@ class WriteRoundtripTest < Minitest::Test
     refused = []
     stressed do
       Parket.write(@out, schema: { a: "int8 not null", b: :string }) do |w|
-        [[1, "a"], [300, "b"], [2, 5], [nil, "c"], [3, "\xFF"], [2**80, "d"], :row, [4, "z"]].each do |row|
+        [[1, "a"], [300, "b"], [2, 5], [nil, "c"], [3, "\xFF"], [2**80, "d"], :row, { a: 3, c: "x" }, { "b" => "y" },
+         { a: 300, "a" => 1 }, { a: 3 }.compare_by_identity, { a: 4, "b" => "z" }].each do |row|
           w << row
         rescue Parket::RowError => error
           refused << [error.row, error.column, error.class, error.message]
@@ -792,7 +837,12 @@ class WriteRoundtripTest < Minitest::Test
       [1, "a", TypeError, 'row 1, column "a" (int8 not null): nil in a column that is not nullable'],
       [1, "b", EncodingError, 'row 1, column "b" (string): a String that is not valid UTF-8'],
       [1, "a", RangeError, 'row 1, column "a" (int8 not null): 1208925819614629174706176 is out of range for int8'],
-      [1, nil, TypeError, "row 1: expected an Array of 2 values, got Symbol"]
+      [1, nil, TypeError, "row 1: expected an Array of 2 values or a Hash keyed by column name, got Symbol"],
+      [1, nil, ArgumentError, 'row 1: unknown column "c"; the schema has "a", "b"'],
+      [1, "a", TypeError, 'row 1, column "a" (int8 not null): nil in a column that is not nullable'],
+      [1, nil, ArgumentError, 'row 1: column "a" twice, as a String and as a Symbol'],
+      [1, nil, ArgumentError, "row 1: a Hash that compares its keys by identity (compare_by_identity) cannot be " \
+                              "looked up by the names of the columns"]
     ], refused
   end
 
@@ -859,8 +909,24 @@ class WriteRoundtripTest < Minitest::Test
       rows.each { |row| row.each { |cell| cell.clear if cell.is_a?(String) } }
       rows.clear
       GC.start
+      # And rows that are Hashes.
+      100.times do |index|
+        row = { :id => index + 200, "s" => +"value-#{index + 200}", :b => +"bytes-#{index + 200}" }
+        w << row
+        row["s"].replace("changed")
+        row[:b].clear
+        row.clear
+      end
+      rows = Array.new(100) { |index| { "id" => index + 300, "s" => +"value-#{index + 300}", "b" => +"bytes-#{index + 300}" } }
+      w.append_rows(rows)
+      rows.each do |row|
+        row.each_value { |cell| cell.clear if cell.is_a?(String) }
+        row.clear
+      end
+      rows.clear
+      GC.start
     end
 
-    assert_equal Array.new(200) { |index| [index, "value-#{index}", "bytes-#{index}".b] }, read_rows
+    assert_equal Array.new(400) { |index| [index, "value-#{index}", "bytes-#{index}".b] }, read_rows
   end
 end
