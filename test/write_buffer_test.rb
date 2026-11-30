@@ -173,11 +173,79 @@ class WriteBufferTest < Minitest::Test
 
   # --- the temporal types -----------------------------------------------
 
-  # A date, a time and a timestamp are packed as the numbers the file
-  # stores, and written from them as they are. The writer takes no other
-  # value for these columns yet, and so does not open for them: a test
-  # asks it to, to write them the one way it can.
-  def test_temporal_columns_are_written_from_their_buffers
+  # A date and a timestamp are packed as the numbers the file stores, and
+  # written from them as they are.
+  def test_dates_and_timestamps_are_written_from_their_buffers
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      names = f.schema.names.reject { |name| f.schema[name].type == :time }
+      schema = f.schema.to_h.slice(*names)
+      buffers = names.to_h { |name| [name, f.column(name).to_buffer] }
+
+      assert_equal %i[int32 int64 int64 int64 int64 int64 int64], buffers.values.map(&:type)
+      file = Parket.write(@out, schema:) { |w| w.append_batch(buffers) }
+
+      assert_equal names.map { |name| f.schema[name] }, file.schema.fields
+      assert_equal f.each_row(as: :array, columns: names).to_a, read_rows
+      Parket.open(@out) do |copy|
+        assert_equal file.schema, copy.schema
+        assert_equal names.map { |name| f.row_groups[0][name].statistics.then { [_1.min, _1.max] } },
+                     copy.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] }
+      end
+    end
+    Parket.open(fixture("gen", "rg8.parquet")) do |f|
+      Parket.write(@out, schema: { d: :date }) { |w| w.append_batch([f.column("d").to_buffer]) }
+
+      assert_equal f.column("d").to_a, read_columns["d"]
+    end
+    # An INT96 column is read as nanoseconds, and written as an INT64 of
+    # them.
+    Parket.open(fixture("pyarrow", "ts_int96.parquet")) do |f|
+      name = f.schema.names.find { |column| f.schema[column].physical_type == :int96 }
+      file = Parket.write(@out, schema: { t: f.schema[name].to_s }) { |w| w.append_batch([f.column(name).to_buffer]) }
+
+      assert_equal :int64, file.schema["t"].physical_type
+      assert_equal f.column(name).to_a, read_columns["t"]
+    end
+  end
+
+  # A buffer beside the values of the same column as Dates and Times: one
+  # file, and the same whichever way a batch came.
+  def test_dates_and_timestamps_as_buffers_and_as_values_in_one_file
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      names = %w[date ts_ns ts_us_utc]
+      columns = names.to_h { |name| [name, f.column(name).to_a] }
+      Parket.write(@out, schema: f.schema.to_h.slice(*names)) do |w|
+        w.append_batch(names.to_h { |name| [name, f.column(name).to_buffer] })
+        w.append_batch(columns)
+        w.append_batch([f.column("date").to_buffer, columns["ts_ns"], f.column("ts_us_utc").to_buffer])
+        w.append_rows(columns.values.transpose)
+      end
+
+      assert_equal columns.transform_values { |values| values * 4 }, read_columns
+    end
+  end
+
+  # A buffer holds the numbers of the file, and is not looked at: one
+  # that a column would refuse as a value, were there such a value, goes
+  # in as it is. A timestamp column holds every int64 and a date column
+  # every int32.
+  def test_the_numbers_of_a_temporal_buffer_are_not_checked
+    ends = [-(2**63), (2**63) - 1, 0]
+    days = [-(2**31), (2**31) - 1, 0]
+    Parket.write(@out, schema: { t: "timestamp(ns, UTC)", d: :date }) do |w|
+      w.append_batch([buffer(nil, :int64, ends.pack("q<*"), nil, 3), buffer(nil, :int32, days.pack("l<*"), nil, 3)])
+    end
+
+    Parket.open(@out) do |f|
+      assert_equal ends, f.column("t").to_buffer.to_s.unpack("q<*")
+      assert_equal days, f.column("d").to_buffer.to_s.unpack("l<*")
+    end
+  end
+
+  # A time of day is packed the same way. The writer takes no other value
+  # for a time column yet, and so does not open for one: a test asks it
+  # to, to write such a column the one way it can.
+  def test_times_of_day_are_written_from_their_buffers
     with_write_tuning(buffers_only: true) do
       Parket.open(fixture("gen", "temporal.parquet")) do |f|
         buffers = f.schema.names.to_h { |name| [name, f.column(name).to_buffer] }
@@ -193,31 +261,17 @@ class WriteBufferTest < Minitest::Test
                        copy.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] }
         end
       end
-      Parket.open(fixture("gen", "rg8.parquet")) do |f|
-        Parket.write(@out, schema: { d: :date }) { |w| w.append_batch([f.column("d").to_buffer]) }
-
-        assert_equal f.column("d").to_a, read_columns["d"]
-      end
-      # An INT96 column is read as nanoseconds, and written as an INT64 of
-      # them.
-      Parket.open(fixture("pyarrow", "ts_int96.parquet")) do |f|
-        name = f.schema.names.find { |column| f.schema[column].physical_type == :int96 }
-        file = Parket.write(@out, schema: { t: f.schema[name].to_s }) { |w| w.append_batch([f.column(name).to_buffer]) }
-
-        assert_equal :int64, file.schema["t"].physical_type
-        assert_equal f.column(name).to_a, read_columns["t"]
-      end
     end
   end
 
   def test_a_column_that_is_only_written_from_buffers_takes_no_other_value
     with_write_tuning(buffers_only: true) do
-      Parket.write(@out, schema: { d: :date, n: :int32 }) do |w|
-        [-> { w << [Date.new(2026, 1, 1), 1] }, -> { w.append_rows([[19_000, 1]]) }, -> { w.append_batch([[nil], [1]]) }]
+      Parket.write(@out, schema: { t: "time(ms)", n: :int32 }) do |w|
+        [-> { w << [Time.at(0), 1] }, -> { w.append_rows([[19_000, 1]]) }, -> { w.append_batch([[nil], [1]]) }]
           .each do |call|
           error = assert_raises(TypeError) { call.call }
 
-          assert_match(/\Arow 0, column "d" \(date\): expected the column as a Parket::Buffer, got (Date|Integer 19000|nil)\z/,
+          assert_match(/\Arow 0, column "t" \(time\(ms\)\): expected the column as a Parket::Buffer, got (Time|Integer 19000|nil)\z/,
                        error.message)
           assert_kind_of Parket::RowError, error
         end
@@ -226,9 +280,9 @@ class WriteBufferTest < Minitest::Test
       end
       # Only what has a packed form is opened this way.
       assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { u: :uuid }) }
-      assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { d: "decimal(9, 2)" }) }
+      assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { b: "fixed_binary(4)" }) }
     end
-    assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { d: :date }) }
+    assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { t: "time(ms)" }) }
   end
 
   # --- buffers that do not go with their column --------------------------
@@ -261,10 +315,35 @@ class WriteBufferTest < Minitest::Test
   end
 
   def test_a_buffer_of_another_unit_or_zone_is_refused
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      { ["timestamp(us, UTC)", "ts_us"] => "timestamp(us)", ["timestamp(us)", "ts_ms"] => "timestamp(ms)",
+        ["timestamp(ns)", "ts_ns_utc"] => "timestamp(ns, UTC)", ["timestamp(ns)", "time_ns"] => "time(ns)",
+        %w[int64 ts_us] => "timestamp(us)", %w[int32 date] => "date", %w[date time_ms] => "time(ms)" }
+        .each do |(type, given), printed|
+        Parket.write(@out, schema: { c: type }) do |w|
+          error = assert_raises(ArgumentError) { w.append_batch([f.column(given).to_buffer]) }
+
+          assert_equal %(column "c" (#{type}): a Parket::Buffer of a #{printed} column; a buffer goes into a column ) +
+                       "of the type it was read from", error.message
+          assert_equal 0, w.num_rows
+        end
+      end
+      # The numbers of a column without the column they were read from
+      # go wherever they are packed alike.
+      made = f.column("ts_us").to_buffer
+      bare = buffer(nil, :int64, made.to_s, made.validity, made.size)
+      Parket.write(@out, schema: { c: "timestamp(ms, UTC)" }) { |w| w.append_batch([bare]) }
+
+      assert_equal f.column("ts_us").to_a.map { |time| time && (time.to_r * 1_000_000).to_i },
+                   read_columns["c"].map { |time| time && (time.to_r * 1000).to_i }
+    end
+  end
+
+  # The same for a column of times of day, which is opened for the test.
+  def test_a_time_buffer_of_another_unit_is_refused
     with_write_tuning(buffers_only: true) do
       Parket.open(fixture("gen", "temporal.parquet")) do |f|
-        { ["timestamp(us, UTC)", "ts_us"] => "timestamp(us)", ["timestamp(us)", "ts_ms"] => "timestamp(ms)",
-          ["time(us)", "time_ns"] => "time(ns)", ["timestamp(ns)", "time_ns"] => "time(ns)" }.each do |(type, given), printed|
+        { ["time(us)", "time_ns"] => "time(ns)", ["time(ns)", "ts_ns"] => "timestamp(ns)" }.each do |(type, given), printed|
           Parket.write(@out, schema: { c: type }) do |w|
             error = assert_raises(ArgumentError) { w.append_batch([f.column(given).to_buffer]) }
 
@@ -272,14 +351,6 @@ class WriteBufferTest < Minitest::Test
                          "of the type it was read from", error.message
           end
         end
-        # The numbers of a column without the column they were read from
-        # go wherever they are packed alike.
-        made = f.column("ts_us").to_buffer
-        bare = buffer(nil, :int64, made.to_s, made.validity, made.size)
-        Parket.write(@out, schema: { c: "timestamp(ms, UTC)" }) { |w| w.append_batch([bare]) }
-
-        assert_equal f.column("ts_us").to_a.map { |time| time && (time.to_r * 1_000_000).to_i },
-                     read_columns["c"].map { |time| time && (time.to_r * 1000).to_i }
       end
     end
   end
@@ -287,7 +358,8 @@ class WriteBufferTest < Minitest::Test
   def test_columns_without_a_packed_form_take_no_buffer
     seeded({ n: :int64 }, { "n" => [1] }) do |f|
       made = f.column("n").to_buffer
-      { "string" => "string", "binary" => "binary" }.each do |type, plain|
+      { "string" => "string", "binary" => "binary", "decimal(9, 2)" => "decimal", "decimal(18, 0)" => "decimal",
+        "decimal(38, 10)" => "decimal" }.each do |type, plain|
         Parket.write(@out, schema: { c: type }) do |w|
           error = assert_raises(TypeError) { w.append_batch([made]) }
 

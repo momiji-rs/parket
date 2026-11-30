@@ -16,7 +16,7 @@ use std::{
     fs::File,
     io, mem, process,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread,
@@ -42,6 +42,7 @@ use crate::{
 };
 
 use super::{
+    cell::Route,
     column::Parts,
     props::{self, Options},
     schema::{ColumnSpec, Kind, Plan},
@@ -124,8 +125,33 @@ static SPAWN: AtomicBool = AtomicBool::new(true);
 /// the column has a packed form: its values can then be appended as a
 /// `Parket::Buffer` and in no other way. Off unless a test or a benchmark
 /// turns it on: a column the writer cannot take a row for is not one it
-/// offers.
+/// offers. The columns this is about are those of a time of day.
 static BUFFERS_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// How a `BigDecimal` is read: 0 for `Route::Scientific` and 1 for
+/// `Route::Plain`. Set when the extension is loaded, by the version of
+/// bigdecimal it finds; a test or a benchmark sets it to have both ways
+/// run under one version.
+static DECIMAL_ROUTE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn set_decimal_route(route: Route) {
+    DECIMAL_ROUTE.store(route_code(route), Ordering::Relaxed);
+}
+
+fn route_code(route: Route) -> u8 {
+    match route {
+        Route::Scientific => 0,
+        Route::Plain => 1,
+    }
+}
+
+fn route_of(code: u8) -> Route {
+    if code == 0 {
+        Route::Scientific
+    } else {
+        Route::Plain
+    }
+}
 
 /// The most `COLUMN_BYTES` can be set to. A value has at most a gibibyte,
 /// so a column that hands off as soon as it holds this much never holds
@@ -137,9 +163,11 @@ enum Setting {
     Count(&'static AtomicUsize),
     Millis(&'static AtomicU64),
     Flag(&'static AtomicBool),
+    /// `:to_s` or `:exponent`; see `Route::name`.
+    Route(&'static AtomicU8),
 }
 
-static SETTINGS: [(&str, Setting); 12] = [
+static SETTINGS: [(&str, Setting); 13] = [
     ("handoff_rows", Setting::Count(&HANDOFF_ROWS)),
     ("grid_rows", Setting::Count(&GRID_ROWS)),
     ("handoff_bytes", Setting::Count(&HANDOFF_BYTES)),
@@ -152,11 +180,12 @@ static SETTINGS: [(&str, Setting); 12] = [
     ("inline_close", Setting::Flag(&INLINE_CLOSE)),
     ("spawn", Setting::Flag(&SPAWN)),
     ("buffers_only", Setting::Flag(&BUFFERS_ONLY)),
+    ("decimal_route", Setting::Route(&DECIMAL_ROUTE)),
 ];
 
 /// `Parket._write_tuning(handoff_rows:, grid_rows:, handoff_bytes:,
 /// column_bytes:, protect:, queue_bytes:, open_groups:, encode:,
-/// sink_delay:, inline_close:, spawn:, buffers_only:)`: sets the given
+/// sink_delay:, inline_close:, spawn:, buffers_only:, decimal_route:)`: sets the given
 /// settings for the writers opened from now on, and returns all of them as
 /// they were before the call, as a Hash that can be passed back to restore
 /// them.
@@ -178,6 +207,7 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
         Count(usize),
         Millis(u64),
         Flag(bool),
+        Route(Route),
     }
     let mut news = Vec::with_capacity(SETTINGS.len());
     let mut taken = 0;
@@ -192,6 +222,26 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
             (Setting::Count(_), Some(value)) => Some(New::Count(usize::try_convert(value)?)),
             (Setting::Millis(_), Some(value)) => Some(New::Millis(u64::try_convert(value)?)),
             (Setting::Flag(_), Some(value)) => Some(New::Flag(bool::try_convert(value)?)),
+            (Setting::Route(_), Some(value)) => {
+                let named = Symbol::from_value(value).map(|name| name.name());
+                match named {
+                    Some(Ok(name)) => match Route::named(&name) {
+                        Some(route) => Some(New::Route(route)),
+                        None => {
+                            return Err(Error::new(
+                                ruby.exception_arg_error(),
+                                "decimal_route is :to_s or :exponent",
+                            ))
+                        }
+                    },
+                    _ => {
+                        return Err(Error::new(
+                            ruby.exception_type_error(),
+                            "decimal_route is :to_s or :exponent",
+                        ))
+                    }
+                }
+            }
         });
     }
     if let Some(given) = given {
@@ -220,6 +270,13 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
                 previous.aset(key, setting.swap(new, Ordering::Relaxed))?;
             }
             (Setting::Flag(setting), _) => previous.aset(key, setting.load(Ordering::Relaxed))?,
+            (Setting::Route(setting), new) => {
+                let before = match new {
+                    Some(New::Route(route)) => setting.swap(route_code(route), Ordering::Relaxed),
+                    _ => setting.load(Ordering::Relaxed),
+                };
+                previous.aset(key, ruby.to_symbol(route_of(before).name()))?;
+            }
         }
     }
     Ok(previous)
@@ -239,6 +296,8 @@ pub(crate) struct Limits {
     pub(crate) protect: bool,
     /// See `BUFFERS_ONLY`.
     pub(crate) buffers_only: bool,
+    /// See `DECIMAL_ROUTE`.
+    pub(crate) decimal_route: Route,
 }
 
 impl Limits {
@@ -254,6 +313,7 @@ impl Limits {
             row_group_bytes: row_group_bytes.max(1),
             protect: PROTECT.load(Ordering::Relaxed),
             buffers_only: BUFFERS_ONLY.load(Ordering::Relaxed),
+            decimal_route: route_of(DECIMAL_ROUTE.load(Ordering::Relaxed)),
         }
     }
 }

@@ -84,6 +84,51 @@ class WriteDeterminismTest < Minitest::Test
     Parket.open(@out) { |f| assert_equal [700] * 7 + [100], f.row_groups.map(&:num_rows) }
   end
 
+  # The columns whose values are read by asking Ruby: dates, timestamps
+  # and decimals. A Time is the same instant in whatever zone it comes,
+  # an amount the same number as a BigDecimal and as the Integer it is,
+  # and a BigDecimal the same by either way of reading it.
+  def test_dates_times_and_decimals_give_the_same_bytes
+    schema = { id: "int64 not null", day: :date, at: "timestamp(us, UTC)", wall: "timestamp(ms)",
+               exact: "timestamp(ns, UTC) not null", cents: "decimal(9, 2)", amount: "decimal(18, 4) not null",
+               rate: "decimal(38, 10)" }
+    row = lambda do |index, local|
+      instant = 1_767_225_600 + (index * 37)
+      [index, (index % 7).zero? ? nil : Date.new(2026, 1, 1) + (index % 400),
+       (index % 11).zero? ? nil : Time.at(instant, index % 1_000_000, :usec, in: local ? "+08:00" : "UTC"),
+       (index % 5).zero? ? nil : Time.at(instant, index % 1000, :millisecond).utc,
+       Time.at(instant, index * 7 % 1_000_000_000, :nsec, in: local ? "-03:30" : "UTC"),
+       (index % 3).zero? ? nil : BigDecimal("#{index % 9_999_999}.#{format("%02d", index % 100)}"),
+       local && (index % 4).zero? ? index * 5 : BigDecimal(index * 5),
+       (index % 13).zero? ? nil : BigDecimal("#{index}e15") + BigDecimal("0.#{format("%010d", index)}")]
+    end
+    rows = Array.new(5000) { |index| row.call(index, false) }
+    digests = %i[to_s exponent].map do |route|
+      with_write_tuning(decimal_route: route) { one_file(schema, rows, row_group_rows: 700) }
+    end
+
+    assert_equal digests[0], digests[1]
+    assert_equal rows, read_rows
+    elsewhere = Array.new(5000) { |index| row.call(index, true) }
+
+    assert_equal digests[0], one_file(schema, elsewhere, shapes: SHAPES.slice("<<", "append_rows", "append_batch of Arrays"),
+                                                         row_group_rows: 700)
+    # And a date and a timestamp as the buffer of their column.
+    seed = File.join(@dir, "seed.parquet")
+    FileUtils.cp(@out, seed)
+    Parket.open(seed) do |f|
+      packed = %w[day at wall exact]
+      mixed = lambda do |w, given|
+        w.append_batch(f.schema.names.each_with_index.map do |name, index|
+          packed.include?(name) ? f.column(name).to_buffer : given.map { |cells| cells[index] }
+        end)
+      end
+
+      assert_equal digests[0], one_file(schema, rows, shapes: { "buffers of dates and timestamps" => mixed },
+                                                      row_group_rows: 700)
+    end
+  end
+
   # Values of 100 KB are handed off by their bytes, on the grid of rows,
   # and values of 3 MiB as soon as a column holds 8 MiB of them: where
   # that is must not depend on how the rows arrive. The row groups of the

@@ -35,7 +35,40 @@ class WriteRoundtripTest < Minitest::Test
     "float32" => [0.5, -3.25, 16_777_216.0, -1.401298464324817e-45, 3.4028234663852886e38],
     "float64" => [0.5, -1.0e-300, 4.9e-324, 1.7976931348623157e308, -9_007_199_254_740_993.0],
     "string" => ["", "a", "héllo", "日本語 🦀", "x" * 300],
-    "binary" => ["".b, "\x00\xFF".b, "abc".b, "\xFE\xFF\x00".b, ("\x01\x80" * 150).b]
+    "binary" => ["".b, "\x00\xFF".b, "abc".b, "\xFE\xFF\x00".b, ("\x01\x80" * 150).b],
+    # The first and the last day of the type, and days either side of
+    # the reform of the calendar.
+    "date" => [Date.new(1970, 1, 1), Date.new(2024, 2, 29), Date.new(1582, 10, 4), Date.jd(2_440_588 - (2**31)),
+               Date.jd(2_440_588 + (2**31) - 1)],
+    # Times in UTC, as a reader gives them out: the instant of a column
+    # of instants, and what the clock read in a column without a zone.
+    # The first and the last instant of each unit are among them.
+    "timestamp(ms, UTC)" => [Time.at(0).utc, Time.utc(2026, 11, 29, 12, 34, 56.789r), Time.at(-1, 999, :millisecond).utc,
+                             Time.at(-9_223_372_036_854_776, 192, :millisecond).utc,
+                             Time.at(9_223_372_036_854_775, 807, :millisecond).utc],
+    "timestamp(us, UTC)" => [Time.at(0).utc, Time.utc(2026, 11, 29, 12, 34, 56.789012r), Time.at(-1, 999_999, :usec).utc,
+                             Time.at(-9_223_372_036_855, 224_192, :usec).utc, Time.at(9_223_372_036_854, 775_807, :usec).utc],
+    "timestamp(ns, UTC)" => [Time.at(0).utc, Time.utc(2026, 11, 29, 12, 34, 56.789012345r),
+                             Time.at(-1, 999_999_999, :nsec).utc, Time.at(-9_223_372_037, 145_224_192, :nsec).utc,
+                             Time.at(9_223_372_036, 854_775_807, :nsec).utc],
+    "timestamp(ms)" => [Time.at(0).utc, Time.utc(1999, 12, 31, 23, 59, 59.999r), Time.utc(1, 1, 1),
+                        Time.utc(9999, 12, 31), Time.at(-1, 1, :millisecond).utc],
+    "timestamp(us)" => [Time.at(0).utc, Time.utc(1999, 12, 31, 23, 59, 59.999999r), Time.utc(1, 1, 1),
+                        Time.utc(9999, 12, 31), Time.at(-1, 1, :usec).utc],
+    "timestamp(ns)" => [Time.at(0).utc, Time.utc(1999, 12, 31, 23, 59, 59.999999999r), Time.utc(1677, 9, 22),
+                        Time.utc(2262, 4, 11), Time.at(-1, 1, :nsec).utc],
+    # A decimal in each of its three storages, at both ends of each.
+    "decimal(1, 0)" => [BigDecimal("0"), BigDecimal("-9"), BigDecimal("9"), BigDecimal("1"), BigDecimal("-1")],
+    "decimal(9, 2)" => [BigDecimal("0"), BigDecimal("-9999999.99"), BigDecimal("9999999.99"), BigDecimal("0.01"),
+                        BigDecimal("-123.45")],
+    "decimal(12, 2)" => [BigDecimal("0"), BigDecimal("-9999999999.99"), BigDecimal("9999999999.99"), BigDecimal("0.01"),
+                         BigDecimal("12.34")],
+    "decimal(18, 18)" => [BigDecimal("0"), BigDecimal("-0.#{"9" * 18}"), BigDecimal("0.#{"9" * 18}"), BigDecimal("1e-18"),
+                          BigDecimal("0.5")],
+    "decimal(19, 0)" => [BigDecimal("0"), BigDecimal("-#{"9" * 19}"), BigDecimal("9" * 19), BigDecimal("1"),
+                         BigDecimal("-9223372036854775809")],
+    "decimal(38, 10)" => [BigDecimal("0"), BigDecimal("-#{"9" * 28}.#{"9" * 10}"), BigDecimal("#{"9" * 28}.#{"9" * 10}"),
+                          BigDecimal("1e-10"), BigDecimal("12345678901234567890.0123456789")]
   }.each_value(&:freeze).freeze
 
   # Every way of appending rows, given as Arrays in schema order.
@@ -163,6 +196,27 @@ class WriteRoundtripTest < Minitest::Test
     write({ f: "float32 not null" }, [[0.1], [1.0e-50], [16_777_217.0]])
 
     assert_equal [[0.10000000149011612], [0.0], [16_777_216.0]], read_rows
+  end
+
+  # A decimal column takes an Integer as the number it is, and a date
+  # column a DateTime as its day.
+  def test_decimal_columns_take_integers_and_date_columns_date_times
+    write({ "d" => "decimal(12, 2) not null", "big" => "decimal(30, 0)", "day" => :date },
+          [[5, 2**90, DateTime.new(2026, 1, 2, 23, 59, 59, "-08:00")], [-7, nil, Date.new(2026, 1, 2)]])
+
+    assert_equal [[BigDecimal("5"), BigDecimal(2**90), Date.new(2026, 1, 2)], [BigDecimal("-7"), nil, Date.new(2026, 1, 2)]],
+                 read_rows
+    assert(read_rows.flatten.compact.all? { |value| value.is_a?(BigDecimal) || value.instance_of?(Date) })
+  end
+
+  # A Time in any zone is the instant it is in a column of instants, and
+  # reads back in UTC.
+  def test_timestamp_columns_take_times_in_any_zone
+    noon = Time.new(2026, 7, 1, 12, 0, 0.5r, "+08:00")
+    write({ "at" => "timestamp(us, UTC)", "wall" => "timestamp(us)" }, [[noon, noon], [noon.getutc, noon.getutc]])
+
+    assert_equal [[noon, Time.utc(2026, 7, 1, 12, 0, 0.5r)], [noon, Time.utc(2026, 7, 1, 4, 0, 0.5r)]], read_rows
+    assert(read_rows.flatten.all?(&:utc?))
   end
 
   # --- all the types in one file, across hand-offs and row groups ------
@@ -442,6 +496,153 @@ class WriteRoundtripTest < Minitest::Test
 
     Parket.open(@out) { |f| assert_equal f.row_groups, file.row_groups }
     assert_equal [nil] * MIXED.size, file.row_groups[0].columns.map(&:statistics)
+  end
+
+  # --- the types whose values are read by asking Ruby -------------------
+
+  # The six columns of a payment and four more: dates, timestamps of
+  # every kind and decimals in their three storages. Their values are
+  # read by calling Ruby, so the rows of this file are converted inside
+  # a protect, by itself.
+  PAID = {
+    "id" => "int64 not null", "user_id" => "int32 not null", "state" => "string", "amount" => "decimal(12, 2)",
+    "currency" => "string", "paid_at" => "timestamp(us, UTC)", "day" => "date", "wall" => "timestamp(ms) not null",
+    "exact" => "timestamp(ns, UTC)", "cents" => "decimal(9, 0) not null", "rate" => "decimal(38, 10)"
+  }.freeze
+
+  def paid_row(index)
+    instant = 1_767_225_600 + (index * 61)
+    [index, index % 60_000, (%w[paid refunded failed][index % 3] unless (index % 13).zero?),
+     (BigDecimal("#{index * 7}.#{format("%02d", index % 100)}") unless (index % 5).zero?), %w[TWD USD JPY][index % 3],
+     # A Time at an offset, in UTC, or none: the instant is what counts.
+     ((index.even? ? Time.at(instant, index, :usec, in: "+08:00") : Time.at(instant, index, :usec).utc) unless (index % 7).zero?),
+     (Date.new(2026, 1, 1) + index unless (index % 4).zero?), Time.at(instant, index % 1000, :millisecond).utc,
+     (Time.at(instant, index * 1_000_003 % 1_000_000_000, :nsec) unless (index % 9).zero?),
+     # An Integer and a BigDecimal by turns.
+     (index.even? ? index * 3 : BigDecimal(index * 3)),
+     (BigDecimal("#{index}e18") + BigDecimal("0.#{format("%010d", index)}") unless (index % 6).zero?)]
+  end
+
+  def test_the_types_that_ask_ruby_in_one_file_through_every_shape
+    rows = Array.new(1000) { |index| paid_row(index) }
+    SHAPES.each_key do |shape|
+      file = write(PAID, rows, shape:)
+
+      assert_equal 1000, file.num_rows, shape
+      assert_equal rows, read_rows, shape
+      Parket.open(@out) { |f| assert_equal file.schema, f.schema }
+    end
+  end
+
+  def test_the_types_that_ask_ruby_cross_chunks_hand_offs_and_row_groups
+    rows = Array.new(1000) { |index| paid_row(index) }
+    with_tuning(handoff_rows: 7, grid_rows: 3) do
+      SHAPES.each_key do |shape|
+        file = write(PAID, rows, shape:, row_group_rows: 64)
+
+        assert_equal ([64] * 15) + [40], file.row_groups.map(&:num_rows), shape
+        assert_equal rows, read_rows, shape
+      end
+    end
+  end
+
+  # Both ways of reading a BigDecimal write the same file.
+  def test_the_two_decimal_routes_write_the_same_bytes
+    rows = Array.new(500) { |index| paid_row(index) }
+    files = %i[to_s exponent].map do |route|
+      with_tuning(decimal_route: route) { write(PAID, rows, row_group_rows: 200) }
+      assert_equal rows, read_rows, route
+      File.binread(@out)
+    end
+
+    assert_equal files[0], files[1]
+  end
+
+  def test_the_types_that_ask_ruby_under_gc_stress
+    rows = Array.new(40) { |index| paid_row(index) }
+    with_tuning(handoff_rows: 9, grid_rows: 4) do
+      SHAPES.each_key do |shape|
+        %i[to_s exponent].each do |route|
+          with_tuning(decimal_route: route) { stressed { write(PAID, rows, shape:, row_group_rows: 25) } }
+
+          assert_equal rows, read_rows, [shape, route]
+        end
+      end
+    end
+  end
+
+  def test_the_types_that_ask_ruby_with_the_heap_compacted_between_appends
+    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
+
+    rows = Array.new(90) { |index| paid_row(index) }
+    SHAPES.each do |shape, append|
+      error = nil
+      Parket.write(@out, schema: PAID) do |w|
+        rows.each_slice(30) do |slice|
+          GC.verify_compaction_references(expand_heap: true, toward: :empty)
+          append.call(w, slice)
+        end
+        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+        bad = PAID.keys.zip(paid_row(90)).to_h { |name, cell| [name, [name == "amount" ? BigDecimal("1.005") : cell]] }
+        error = assert_raises(RangeError) { w.append_batch(bad) }
+      end
+
+      assert_equal 'row 90, column "amount" (decimal(12, 2)): 1.005 has 3 fractional digits and the column keeps 2',
+                   error.message, shape
+      assert_equal "amount", error.column
+      assert_equal rows, read_rows, shape
+    end
+  end
+
+  def test_the_types_that_ask_ruby_with_auto_compact
+    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
+
+    rows = Array.new(200) { |index| paid_row(index) }
+    previous = GC.auto_compact
+    GC.auto_compact = true
+    with_tuning(handoff_rows: 16, grid_rows: 8) do
+      SHAPES.each do |shape, append|
+        Parket.write(@out, schema: PAID, row_group_rows: 70) do |w|
+          rows.each_slice(20) do |slice|
+            append.call(w, slice)
+            GC.start
+          end
+        end
+
+        assert_equal rows, read_rows, shape
+      end
+    end
+  ensure
+    GC.auto_compact = previous unless previous.nil?
+  end
+
+  # Value errors of these columns with a collection at every allocation:
+  # the message of a decimal is made of the text the value prints.
+  def test_value_errors_of_the_types_that_ask_ruby_under_gc_stress
+    refused = []
+    stressed do
+      Parket.write(@out, schema: { d: "date not null", t: "timestamp(ms)", n: "decimal(5, 2)" }) do |w|
+        [[Date.new(2026, 1, 1), Time.at(1).utc, BigDecimal("1.5")], [Time.at(0), nil, nil], [Date.new(2026, 1, 2), 5, 1],
+         [Date.new(2026, 1, 3), Time.at(2**70), 1], [Date.new(2026, 1, 4), nil, BigDecimal("1.234")],
+         [Date.new(2026, 1, 5), nil, BigDecimal("1000")], [Date.new(2026, 1, 6), nil, 0.5],
+         [Date.new(2026, 1, 7), Time.at(2).utc, -7]].each do |row|
+          w.append_rows([row])
+        rescue Parket::RowError => error
+          refused << [error.row, error.column, error.class, error.message[/: (.*)/, 1]]
+        end
+      end
+    end
+
+    assert_equal [[Date.new(2026, 1, 1), Time.at(1), BigDecimal("1.5")], [Date.new(2026, 1, 7), Time.at(2), BigDecimal("-7")]],
+                 read_rows
+    assert_equal [
+      [1, "d", TypeError, "expected a Date, got Time; which zone's day? call to_date"],
+      [1, "t", TypeError, "expected a Time, got Integer 5; a number has no unit: make a Time of it, as in Time.at(seconds)"],
+      [1, "t", RangeError, "this Time is out of range for timestamp(ms), which holds the 292 million years either side of 1970"],
+      [1, "n", RangeError, "1.234 has 3 fractional digits and the column keeps 2"],
+      [1, "n", RangeError, "1000 is out of range for decimal(5, 2)"],
+      [1, "n", TypeError, "expected a BigDecimal or an Integer, got Float 0.5; a Float is not exact: use BigDecimal"]
+    ], refused
   end
 
   # --- statistics ------------------------------------------------------

@@ -3,7 +3,12 @@
 //! the one that a value error names. The chunks, and what follows each of
 //! them, are the same for whole columns; see `batch`.
 
-use magnus::{rb_sys::protect, Error, Ruby};
+use magnus::{
+    error::ErrorType,
+    prelude::*,
+    rb_sys::{protect, AsRawValue},
+    Error, Ruby,
+};
 
 use crate::{
     error::{check_stack, STACK_HEADROOM},
@@ -12,7 +17,7 @@ use crate::{
 
 use super::{
     batch,
-    cell::{self, cell_of_row, Bad, Source, What},
+    cell::{self, cell_of_row, Bad, Source, Trace, What},
     column::NoMemory,
     Call, Column, Core,
 };
@@ -74,13 +79,14 @@ pub(super) struct Converted {
 /// leftmost: a column after one that stopped converts no further than it
 /// did. That is also what converting the rows one at a time would find.
 ///
-/// SAFETY: as for `cell::fill`, for every column.
+/// SAFETY: as for `cell::fill`, for every column, `trace` included.
 unsafe fn convert_columns<S: Source>(
     columns: &mut [Column],
     source: &S,
     rows: usize,
     held: usize,
     column_bytes: usize,
+    trace: *mut Trace,
 ) -> Converted {
     let mut limit = rows;
     let mut bad = None;
@@ -97,6 +103,7 @@ unsafe fn convert_columns<S: Source>(
                 index,
                 limit,
                 column_bytes,
+                trace,
             ),
         };
         match outcome {
@@ -164,46 +171,130 @@ impl Core {
     }
 
     /// Converts the first `rows` rows of `source`, for which `reserve`
-    /// has made room. The `Err` is an exception or a jump that something
-    /// called during the conversion left by; the builders then hold what
-    /// they held before.
-    fn convert<S: Source>(&mut self, source: &S, rows: usize) -> Result<Converted, Error> {
+    /// has made room.
+    ///
+    /// A file with a column whose values are read by calling Ruby is
+    /// converted inside a protect, a chunk at a time. What is called may
+    /// then leave the conversion in three ways, and each is dealt with
+    /// here:
+    ///
+    /// - An exception or a jump of its own (`Halted::Raised`): the
+    ///   builders hold what they held before the chunk, and it goes on
+    ///   to the caller as it is.
+    /// - The raise of the call that reads a Time, for a Time that is out
+    ///   of the range of that call. It says nothing of the value, but
+    ///   the cell it was made for was noted in the `Trace`, so it comes
+    ///   out as a value that was refused, like any other: with its row
+    ///   and its column, and with the rows before it converted. Those
+    ///   are converted again for that, since the raise has left them
+    ///   half done, and what that finds counts: a value refused in an
+    ///   earlier row, a column that fills before the row.
+    /// - Through a continuation, into a conversion that is over
+    ///   (`Halted::Stale`); see `Calling::after`. Nothing is touched: the
+    ///   builders are another conversion's by now, or nobody's.
+    fn convert<S: Source>(
+        &mut self,
+        ruby: &Ruby,
+        source: &S,
+        rows: usize,
+    ) -> Result<Converted, Halted> {
         let held = self.pending;
         let column_bytes = self.limits.column_bytes;
         if !self.limits.protect {
             // SAFETY: the caller holds the GVL and has reserved the room.
-            // None of the readers of this file's columns calls Ruby.
+            // None of the readers of this file's columns calls Ruby, so
+            // none looks at the trace.
             return Ok(unsafe {
-                convert_columns(&mut self.columns, source, rows, held, column_bytes)
+                convert_columns(
+                    &mut self.columns,
+                    source,
+                    rows,
+                    held,
+                    column_bytes,
+                    std::ptr::null_mut(),
+                )
             });
         }
-        let mut converted = Converted {
-            rows: 0,
-            bad: None,
-            full: false,
-        };
-        let outcome = &raw mut converted;
-        let columns = &raw mut self.columns;
-        // SAFETY: as above. The closure captures two pointers, a
-        // reference and numbers, and what it calls owns nothing and does
-        // not panic: a jump out of it skips no destructor.
-        let jumped = protect(|| unsafe {
-            outcome.write(convert_columns(
-                (*columns).as_mut_slice(),
-                source,
-                rows,
-                held,
-                column_bytes,
-            ));
-            ffi::NIL
-        });
-        if let Err(error) = jumped {
+        self.conversions = self.conversions.wrapping_add(1);
+        let mine = self.conversions;
+        let mut trace = Trace::new(&raw mut self.returns);
+        let mut rows = rows;
+        // The value that a Time's own raise was about, in the row after
+        // those that are being converted again.
+        let mut ranged: Option<Bad> = None;
+        loop {
+            let mut converted = Converted {
+                rows: 0,
+                bad: None,
+                full: false,
+            };
+            let outcome = &raw mut converted;
+            let columns = &raw mut self.columns;
+            trace.clear();
+            let traced = &raw mut trace;
+            // SAFETY: as above, and the trace is this conversion's. The
+            // closure captures three pointers, a reference and numbers,
+            // and what it calls owns nothing and does not panic: a jump
+            // out of it skips no destructor.
+            let jumped = protect(|| unsafe {
+                outcome.write(convert_columns(
+                    (*columns).as_mut_slice(),
+                    source,
+                    rows,
+                    held,
+                    column_bytes,
+                    traced,
+                ));
+                ffi::NIL
+            });
+            // Asked before anything else: a frame that a continuation
+            // brought back finds the count of another conversion here,
+            // which is in the writer and did not come back with it.
+            if self.conversions != mine {
+                return Err(Halted::Stale);
+            }
+            let error = match jumped {
+                // The rows before a Time that was refused, if this was
+                // for them: all converted, so the Time is what is wrong
+                // with the chunk, unless the last of them filled a
+                // column. The chunk then ends there, as it would have
+                // without the Time, which the next chunk meets again.
+                Ok(_) => {
+                    return Ok(match ranged {
+                        Some(bad)
+                            if converted.rows == rows
+                                && converted.bad.is_none()
+                                && !converted.full =>
+                        {
+                            Converted {
+                                bad: Some(bad),
+                                ..converted
+                            }
+                        }
+                        _ => converted,
+                    });
+                }
+                Err(error) => error,
+            };
             for column in &mut self.columns {
                 column.builder.truncate(held);
             }
-            return Err(error);
+            match trace.refused() {
+                Some(bad) if out_of_time_range(ruby, &error) => {
+                    if bad.row == 0 {
+                        return Ok(Converted {
+                            rows: 0,
+                            bad: Some(bad),
+                            full: false,
+                        });
+                    }
+                    // Fewer rows every time round, so this ends.
+                    rows = bad.row.min(rows.saturating_sub(1));
+                    ranged = Some(bad);
+                }
+                _ => return Err(Halted::Raised(error)),
+            }
         }
-        Ok(converted)
     }
 
     /// Counts `rows` rows that the builders now hold as rows of the file.
@@ -238,6 +329,45 @@ impl Core {
     }
 }
 
+/// How a conversion ended that did not get to say how it went.
+pub(super) enum Halted {
+    /// With an exception or a jump of something it called.
+    Raised(Error),
+    /// In a frame that a continuation brought back after the conversion
+    /// was over.
+    Stale,
+}
+
+/// Whether `error` is what Ruby raises for a Time that its own reading
+/// of a Time has no number for: an ArgumentError, and no subclass of
+/// one. That is what the calls that were under way raise by themselves;
+/// anything else that came out of them was raised by Ruby code they ran,
+/// and is not about the range of anything.
+fn out_of_time_range(ruby: &Ruby, error: &Error) -> bool {
+    match error.error_type() {
+        ErrorType::Exception(exception) => {
+            exception.class().as_raw() == ruby.exception_arg_error().as_raw()
+        }
+        _ => false,
+    }
+}
+
+impl Call<'_> {
+    /// Converts the first `rows` rows of `source`; see `Core::convert`.
+    fn convert<S: Source>(
+        &mut self,
+        ruby: &Ruby,
+        source: &S,
+        rows: usize,
+    ) -> Result<Converted, Error> {
+        match self.core().convert(ruby, source, rows) {
+            Ok(converted) => Ok(converted),
+            Err(Halted::Raised(error)) => Err(error),
+            Err(Halted::Stale) => Err(self.resumed(ruby)),
+        }
+    }
+}
+
 fn no_memory(ruby: &Ruby, missing: NoMemory) -> Error {
     Error::new(
         ruby.exception_no_mem_error(),
@@ -266,7 +396,8 @@ pub(super) fn append<S: Source>(
         core.reserve(rows)
             .map_err(|missing| no_memory(ruby, missing))?;
         let first = core.rows;
-        let converted = core.convert(&source(done), rows)?;
+        let converted = call.convert(ruby, &source(done), rows)?;
+        let core = call.core();
         core.accept(converted.rows);
         let due = core.due(converted.full);
         call.publish();
@@ -294,10 +425,11 @@ pub(super) fn push(ruby: &Ruby, call: &mut Call<'_>, row: VALUE) -> Result<(), E
         row,
         width: core.width(),
     };
-    let converted = core.convert(&source, 1)?;
+    let converted = call.convert(ruby, &source, 1)?;
     if let Some(bad) = converted.bad {
         return Err(call.refused(ruby, &bad, first));
     }
+    let core = call.core();
     core.accept(1);
     if !core.due(converted.full) {
         call.publish();

@@ -37,7 +37,9 @@ namespace :test do
     ENV["PARKET_INTEROP"] = "require"
     # TEST= and TESTOPTS= mean what they mean for `rake test`: a TEST given
     # on the command line selects among the files instead.
-    ENV["TEST"] ||= "{#{tests.join(",")}}"
+    # A comma list, not a brace glob: rake splits TEST on commas before it
+    # globs, which a brace pattern of two files does not survive.
+    ENV["TEST"] ||= tests.join(",")
     Rake::Task[:test].execute
   ensure
     before&.each { |name, value| ENV[name] = value }

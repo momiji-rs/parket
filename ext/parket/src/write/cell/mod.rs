@@ -7,17 +7,191 @@ mod decimal;
 mod num;
 mod temporal;
 
-use magnus::{Error, Ruby};
+use std::sync::OnceLock;
+
+use magnus::{prelude::*, rb_sys::AsRawValue, Error, RClass, RString, Ruby};
 
 use crate::{
     error,
-    ffi::{self, Slots, VALUE},
+    ffi::{self, Slots, ID, VALUE},
 };
 
 use super::{
     column::{ColumnBuilder, Values},
-    schema::{ColumnSpec, Kind},
+    schema::{ColumnSpec, Kind, Unit},
 };
+
+pub(crate) use decimal::Route;
+
+/// What the readers that call Ruby call it with: the classes they know a
+/// value by, and the methods they ask of it.
+///
+/// The classes and the String are raw VALUEs outside of anything the GC
+/// looks through. They are objects it was told never to free or move,
+/// when they were looked up, and so they are good for as long as the
+/// process.
+pub(crate) struct Hooks {
+    /// `Date`, which `DateTime` is a subclass of.
+    date: VALUE,
+    big_decimal: VALUE,
+    /// `"F"`, frozen: what `BigDecimal#to_s` takes for "no exponent".
+    plain: VALUE,
+    jd: ID,
+    to_s: ID,
+    exponent: ID,
+    utc: ID,
+    utc_offset: ID,
+}
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+/// Looks up what `Hooks` holds, and chooses how a `BigDecimal` is read
+/// by the version of bigdecimal that is loaded; see `Route`.
+pub(crate) fn init(ruby: &Ruby) -> Result<Route, Error> {
+    // `lib/parket.rb` has loaded both already. An extension that was
+    // required on its own would otherwise not find the classes.
+    ruby.require("date")?;
+    ruby.require("bigdecimal")?;
+    let date: RClass = ruby.class_object().const_get("Date")?;
+    let big_decimal: RClass = ruby.class_object().const_get("BigDecimal")?;
+    let version: String = big_decimal.const_get("VERSION")?;
+    let plain: RString = ruby.str_new("F");
+    plain.freeze();
+    ruby.gc_register_mark_object(date);
+    ruby.gc_register_mark_object(big_decimal);
+    ruby.gc_register_mark_object(plain);
+    // Set once: the extension is loaded once.
+    let _ = HOOKS.set(Hooks {
+        date: date.as_raw(),
+        big_decimal: big_decimal.as_raw(),
+        plain: plain.as_raw(),
+        jd: ffi::intern(ruby, "jd"),
+        to_s: ffi::intern(ruby, "to_s"),
+        exponent: ffi::intern(ruby, "exponent"),
+        utc: ffi::intern(ruby, "utc"),
+        utc_offset: ffi::intern(ruby, "utc_offset"),
+    });
+    Ok(Route::of_version(&version))
+}
+
+/// What a frame fails with that a continuation (`callcc`) brought back
+/// after the call into Ruby it was captured in had returned once
+/// already: the rows it was converting are long converted, or given up.
+pub(crate) const REENTERED: &str =
+    "writer re-entered through a continuation after the value it was reading had been read";
+
+/// What a conversion that calls Ruby keeps beside the builders, where
+/// the code that runs after its protect finds it: on the machine stack
+/// of the call that appends.
+pub(crate) struct Trace {
+    /// How many calls into Ruby the conversions of this writer have
+    /// returned from; see `Calling::after`. The count is the writer's,
+    /// and not this frame's: a continuation puts the frame back as it
+    /// was, and must not put the count back with it.
+    returns: *mut u64,
+    /// The cell a call is being made for that raises of its own accord
+    /// when the value is out of range, with nothing to say which value
+    /// that was. `NO_COLUMN` outside of such a call.
+    column: usize,
+    row: usize,
+    value: VALUE,
+}
+
+impl Trace {
+    pub(crate) fn new(returns: *mut u64) -> Self {
+        Self {
+            returns,
+            column: NO_COLUMN,
+            row: 0,
+            value: ffi::NIL,
+        }
+    }
+
+    /// Forgets the cell of a conversion that is over.
+    pub(crate) fn clear(&mut self) {
+        self.column = NO_COLUMN;
+    }
+
+    /// The value that the call which was under way when the protect was
+    /// left raised about, as a value that is out of range; `None` if no
+    /// such call was under way.
+    pub(crate) fn refused(&self) -> Option<Bad> {
+        (self.column != NO_COLUMN).then_some(Bad {
+            row: self.row,
+            column: self.column,
+            what: What::Range,
+            value: self.value,
+        })
+    }
+}
+
+/// What a reader that calls Ruby has at hand for one column.
+#[derive(Clone, Copy)]
+pub(super) struct Calling {
+    hooks: &'static Hooks,
+    trace: *mut Trace,
+    column: usize,
+}
+
+impl Calling {
+    /// `None` if there is nothing to call with: a conversion that was
+    /// started as one that calls nothing.
+    fn new(trace: *mut Trace, column: usize) -> Option<Self> {
+        if trace.is_null() {
+            return None;
+        }
+        Some(Self {
+            hooks: HOOKS.get()?,
+            trace,
+            column,
+        })
+    }
+
+    /// To be asked before a call into Ruby, for `after`.
+    ///
+    /// SAFETY, for this and the three below: inside the protect of the
+    /// conversion `trace` is of, or in a frame of it that a continuation
+    /// brought back; the writer is alive either way, for the frame holds
+    /// it.
+    #[inline(always)]
+    unsafe fn before(&self) -> u64 {
+        (*self.trace).returns.read()
+    }
+
+    /// To be called when a call into Ruby has returned, with what
+    /// `before` said, and before anything of the builders is touched.
+    ///
+    /// A method can return twice: Ruby code that it runs may capture a
+    /// continuation, and calling that puts this frame back on the stack
+    /// as it was, however long ago. The vectors the frame was writing to
+    /// may have been handed off since, or freed. So every return is
+    /// counted, in the writer, and a return that finds another count
+    /// than the call left is a second one: it raises, for the protect of
+    /// the conversion, and `Core::convert` then tells whether the
+    /// conversion is still the one under way.
+    #[inline(always)]
+    unsafe fn after(&self, before: u64) {
+        let returns = (*self.trace).returns;
+        if returns.read() != before {
+            ffi::raise_runtime_error(REENTERED);
+        }
+        returns.write(before.wrapping_add(1));
+    }
+
+    /// Says that what is called next, for the cell of row `row` that
+    /// holds `value`, raises if that value is out of range.
+    #[inline(always)]
+    unsafe fn mark(&self, row: usize, value: VALUE) {
+        (*self.trace).row = row;
+        (*self.trace).value = value;
+        (*self.trace).column = self.column;
+    }
+
+    #[inline(always)]
+    unsafe fn unmark(&self) {
+        (*self.trace).column = NO_COLUMN;
+    }
+}
 
 /// Why a value, or a row, was refused.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +226,21 @@ pub(crate) enum What {
     /// A buffer whose bytes are no longer those it had when the append
     /// began: fewer, or not a String's at all.
     Buffer,
+    /// A `BigDecimal` with digits after the point that the scale of the
+    /// column has no place for.
+    Scale,
+    /// A `BigDecimal` that is NaN or an infinity.
+    NotFinite,
+    /// A Time whose offset from UTC is not a whole number of seconds,
+    /// for a column that stores the reading of the clock.
+    Offset,
+    /// An object that stands for a Time and has no `utc_offset` that is
+    /// an Integer, for such a column.
+    NoOffset,
+    /// A value of the class the column takes whose own method did not
+    /// answer as that class does: a `jd` that is no Integer, a `to_s`
+    /// that is not the text of a number.
+    Unreadable,
 }
 
 /// The column a `Bad` names when the fault is that of the whole row.
@@ -149,16 +338,34 @@ pub(crate) enum Reader {
     Float64,
     String,
     Binary,
+    /// A `Date`, by its day number.
+    Date,
+    /// A Time, or an object whose `utc` returns one: the instant in
+    /// `unit`s since the epoch if the column is one of instants (`utc`),
+    /// and else what the clock of the value reads, counted as if that
+    /// were UTC.
+    Timestamp {
+        unit: Unit,
+        utc: bool,
+    },
+    /// A `BigDecimal` or an Integer, as the integer it is at `scale`
+    /// digits after the point, of at most `precision` digits.
+    Decimal {
+        precision: u8,
+        scale: i8,
+        route: Route,
+    },
     /// No value is read for the column: its values come packed, in a
     /// `Parket::Buffer`, or not at all. Only a test or a benchmark opens
-    /// such a column; see `engine::Limits::buffers_only`.
+    /// such a column, which is one of a time of day; see
+    /// `engine::Limits::buffers_only`.
     Unread,
 }
 
 impl Reader {
     /// The reader of a column of `kind`; `None` for a kind this writer
-    /// takes no values for.
-    pub(crate) fn of(kind: Kind) -> Option<Self> {
+    /// takes no values for. `route` is how a `BigDecimal` is read.
+    pub(crate) fn of(kind: Kind, route: Route) -> Option<Self> {
         let within = |low: i64, high: i64| Some(Self::Int32 { low, high });
         match kind {
             Kind::Boolean => Some(Self::Boolean),
@@ -174,13 +381,25 @@ impl Reader {
             Kind::Float64 => Some(Self::Float64),
             Kind::String => Some(Self::String),
             Kind::Binary => Some(Self::Binary),
-            Kind::Date
-            | Kind::Timestamp { .. }
-            | Kind::Time(_)
-            | Kind::Decimal { .. }
-            | Kind::Uuid
-            | Kind::FixedBinary(_) => None,
+            Kind::Date => Some(Self::Date),
+            Kind::Timestamp { unit, utc } => Some(Self::Timestamp { unit, utc }),
+            Kind::Decimal { precision, scale } => Some(Self::Decimal {
+                precision,
+                scale,
+                route,
+            }),
+            Kind::Time(_) | Kind::Uuid | Kind::FixedBinary(_) => None,
         }
+    }
+
+    /// Whether reading a value may call Ruby: a method of the value, or
+    /// a function of Ruby's that raises. The rows of a file with such a
+    /// column are converted inside a protect.
+    pub(crate) fn calls_ruby(self) -> bool {
+        matches!(
+            self,
+            Self::Date | Self::Timestamp { .. } | Self::Decimal { .. }
+        )
     }
 
     /// What the column takes, for the message about a value of another
@@ -192,7 +411,66 @@ impl Reader {
             Self::Float32 | Self::Float64 => "a Float or an Integer",
             Self::String => "a String or a Symbol",
             Self::Binary => "a String",
+            Self::Date => "a Date",
+            Self::Timestamp { .. } => "a Time",
+            Self::Decimal { .. } => "a BigDecimal or an Integer",
             Self::Unread => "the column as a Parket::Buffer",
+        }
+    }
+
+    /// What to do about a value of another class than the column takes,
+    /// where that is known: text to follow "expected ..., got ...".
+    /// `class` is the name of the class of `value`.
+    ///
+    /// SAFETY: `value` is an immediate or an object that is alive.
+    unsafe fn advice(self, value: VALUE, class: &str) -> &'static str {
+        // An ActiveSupport::TimeWithZone is no Time to the extension,
+        // and is one to whoever reads the message.
+        let time = ffi::is_time(value) || class == "ActiveSupport::TimeWithZone";
+        let date = HOOKS
+            .get()
+            .is_some_and(|hooks| ffi::is_kind_of(value, hooks.date));
+        let number = ffi::fixnum_value(value).is_some()
+            || ffi::is_bignum(value)
+            || ffi::float_value(value).is_some();
+        match self {
+            Self::Date if time => "; which zone's day? call to_date",
+            Self::Date if ffi::is_string(value) => "; parse it first, as in Date.iso8601(text)",
+            Self::Timestamp { .. } if date && class == "DateTime" => {
+                "; a DateTime is not a Time: call to_time"
+            }
+            Self::Timestamp { .. } if date => "; a Date has no time of day: call to_time",
+            Self::Timestamp { .. } if number => {
+                "; a number has no unit: make a Time of it, as in Time.at(seconds)"
+            }
+            Self::Timestamp { .. } if ffi::is_string(value) => {
+                "; parse it first, as in Time.iso8601(text)"
+            }
+            Self::Decimal { .. } if ffi::float_value(value).is_some() => {
+                "; a Float is not exact: use BigDecimal"
+            }
+            Self::Decimal { .. } if ffi::is_string(value) => {
+                "; make a number of it first, as in BigDecimal(text)"
+            }
+            _ => "",
+        }
+    }
+
+    /// What the column holds, for the message about a value that is out
+    /// of its range; `None` for a column whose type says it all.
+    fn holds(self) -> Option<&'static str> {
+        match self {
+            Self::Date => Some("the days within 2**31 of 1970-01-01"),
+            Self::Timestamp {
+                unit: Unit::Nano, ..
+            } => Some("1677-09-21 to 2262-04-11"),
+            Self::Timestamp {
+                unit: Unit::Micro, ..
+            } => Some("the 292,277 years either side of 1970"),
+            Self::Timestamp {
+                unit: Unit::Milli, ..
+            } => Some("the 292 million years either side of 1970"),
+            _ => None,
         }
     }
 }
@@ -216,6 +494,11 @@ pub(crate) struct Filled {
 /// was made by `ColumnBuilder::reserve`, and the bytes of strings are
 /// asked for in a way that can be refused.
 ///
+/// A reader that calls Ruby (`Reader::calls_ruby`) has to run inside a
+/// protect, with `trace` the one of the conversion: what it calls may
+/// raise, and what it calls is told to `trace`. For the other readers
+/// `trace` may be null.
+///
 /// SAFETY: GVL held; `ColumnBuilder::reserve` was called for `rows` rows
 /// since anything was appended.
 pub(crate) unsafe fn fill<S: Source>(
@@ -225,30 +508,57 @@ pub(crate) unsafe fn fill<S: Source>(
     column: usize,
     rows: usize,
     column_bytes: usize,
+    trace: *mut Trace,
 ) -> Result<Filled, Bad> {
     let validity = &mut builder.validity;
     let nulls = &mut builder.nulls;
+    let mismatch = Bad {
+        row: 0,
+        column,
+        what: What::Mismatch,
+        value: ffi::NIL,
+    };
     match (reader, &mut builder.values) {
-        (Reader::Boolean, Values::Bool(values)) => {
-            fixed(values, validity, nulls, source, column, rows, 0, |value| {
-                num::boolean(value)
-            })
-        }
-        (Reader::Int32 { low, high }, Values::I32(values)) => {
-            fixed(values, validity, nulls, source, column, rows, 0, |value| {
-                num::int32(value, low, high)
-            })
-        }
-        (Reader::Int64, Values::I64(values)) => {
-            fixed(values, validity, nulls, source, column, rows, 0, |value| {
-                num::int64(value)
-            })
-        }
-        (Reader::UInt64, Values::I64(values)) => {
-            fixed(values, validity, nulls, source, column, rows, 0, |value| {
-                num::uint64(value)
-            })
-        }
+        (Reader::Boolean, Values::Bool(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0,
+            |value, _| num::boolean(value),
+        ),
+        (Reader::Int32 { low, high }, Values::I32(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0,
+            |value, _| num::int32(value, low, high),
+        ),
+        (Reader::Int64, Values::I64(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0,
+            |value, _| num::int64(value),
+        ),
+        (Reader::UInt64, Values::I64(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            0,
+            |value, _| num::uint64(value),
+        ),
         (Reader::Float32, Values::F32(values)) => fixed(
             values,
             validity,
@@ -257,7 +567,7 @@ pub(crate) unsafe fn fill<S: Source>(
             column,
             rows,
             0.0,
-            |value| num::float32(value),
+            |value, _| num::float32(value),
         ),
         (Reader::Float64, Values::F64(values)) => fixed(
             values,
@@ -267,7 +577,7 @@ pub(crate) unsafe fn fill<S: Source>(
             column,
             rows,
             0.0,
-            |value| num::float64(value),
+            |value, _| num::float64(value),
         ),
         (Reader::String, Values::Bytes { offsets, data }) => bytes::fill(
             offsets,
@@ -291,6 +601,134 @@ pub(crate) unsafe fn fill<S: Source>(
             column_bytes,
             false,
         ),
+        (Reader::Date, Values::I32(values)) => {
+            let Some(calling) = Calling::new(trace, column) else {
+                return Err(mismatch);
+            };
+            fixed(
+                values,
+                validity,
+                nulls,
+                source,
+                column,
+                rows,
+                0,
+                |value, _| temporal::date(&calling, value),
+            )
+        }
+        (Reader::Timestamp { unit, utc }, Values::I64(values)) => {
+            let Some(calling) = Calling::new(trace, column) else {
+                return Err(mismatch);
+            };
+            // One loop per unit, each with its factors as constants.
+            match unit {
+                Unit::Milli => fixed(
+                    values,
+                    validity,
+                    nulls,
+                    source,
+                    column,
+                    rows,
+                    0,
+                    |value, row| temporal::timestamp(&calling, value, row, Unit::Milli, utc),
+                ),
+                Unit::Micro => fixed(
+                    values,
+                    validity,
+                    nulls,
+                    source,
+                    column,
+                    rows,
+                    0,
+                    |value, row| temporal::timestamp(&calling, value, row, Unit::Micro, utc),
+                ),
+                Unit::Nano => fixed(
+                    values,
+                    validity,
+                    nulls,
+                    source,
+                    column,
+                    rows,
+                    0,
+                    |value, row| temporal::timestamp(&calling, value, row, Unit::Nano, utc),
+                ),
+            }
+        }
+        // A decimal of up to nine digits is below 2^31, and one of up to
+        // eighteen below 2^63: what `decimal::read` returns for such a
+        // column fits its vector, and is looked at all the same.
+        (
+            Reader::Decimal {
+                precision,
+                scale,
+                route,
+            },
+            Values::I32(values),
+        ) => {
+            let Some(calling) = Calling::new(trace, column) else {
+                return Err(mismatch);
+            };
+            fixed(
+                values,
+                validity,
+                nulls,
+                source,
+                column,
+                rows,
+                0,
+                |value, _| {
+                    decimal::read(&calling, value, precision, scale, route)
+                        .and_then(|unscaled| i32::try_from(unscaled).map_err(|_| What::Range))
+                },
+            )
+        }
+        (
+            Reader::Decimal {
+                precision,
+                scale,
+                route,
+            },
+            Values::I64(values),
+        ) => {
+            let Some(calling) = Calling::new(trace, column) else {
+                return Err(mismatch);
+            };
+            fixed(
+                values,
+                validity,
+                nulls,
+                source,
+                column,
+                rows,
+                0,
+                |value, _| {
+                    decimal::read(&calling, value, precision, scale, route)
+                        .and_then(|unscaled| i64::try_from(unscaled).map_err(|_| What::Range))
+                },
+            )
+        }
+        (
+            Reader::Decimal {
+                precision,
+                scale,
+                route,
+            },
+            Values::I128(values),
+        ) => {
+            let Some(calling) = Calling::new(trace, column) else {
+                return Err(mismatch);
+            };
+            fixed(
+                values,
+                validity,
+                nulls,
+                source,
+                column,
+                rows,
+                0,
+                |value, _| decimal::read(&calling, value, precision, scale, route),
+            )
+        }
         // The first cell is refused, as a value of a class the column
         // does not take: there is none it does.
         (Reader::Unread, _) => Err(match source.cell(0, column) {
@@ -307,17 +745,17 @@ pub(crate) unsafe fn fill<S: Source>(
                 value,
             },
         }),
-        _ => Err(Bad {
-            row: 0,
-            column,
-            what: What::Mismatch,
-            value: ffi::NIL,
-        }),
+        _ => Err(mismatch),
     }
 }
 
 /// The loop of a column of fixed-width values: `read` is the reader of
-/// one cell, and `null` what a null is stored as.
+/// one cell, which is also told its row, and `null` what a null is
+/// stored as.
+///
+/// A reader that calls Ruby may not come back: what it called raised,
+/// and the loop is left for the protect it runs in. The vector then has
+/// the length it had, and holds none of the rows of this call.
 ///
 /// The values go where the vector has room and the vector is told its
 /// new length afterwards, so that nothing in the loop can grow it.
@@ -340,7 +778,7 @@ unsafe fn fixed<T: Copy, S: Source>(
     column: usize,
     rows: usize,
     null: T,
-    read: impl Fn(VALUE) -> Result<T, What>,
+    read: impl Fn(VALUE, usize) -> Result<T, What>,
 ) -> Result<Filled, Bad> {
     let start = values.len();
     let roomy = values.capacity() - start >= rows
@@ -370,7 +808,7 @@ unsafe fn fixed<T: Copy, S: Source>(
                 absent += 1;
                 (null, 0)
             }
-            Ok(cell) => match read(cell) {
+            Ok(cell) => match read(cell, done) {
                 Ok(value) => (value, 1),
                 Err(what) => {
                     refused = Some((column, what, cell));
@@ -408,7 +846,7 @@ unsafe fn fixed<T: Copy, S: Source>(
 }
 
 /// The most characters of a number that a message quotes.
-const QUOTED_DIGITS: usize = 40;
+pub(super) const QUOTED_DIGITS: usize = 40;
 
 /// `number` as a message quotes it: all of it, or its first characters
 /// and how many digits it has.
@@ -435,7 +873,8 @@ impl Bad {
     ///
     /// The message is made of what Rust knows of the value: the name of
     /// its class, and its digits if it is a number. No method of the
-    /// value is called for it.
+    /// value is called for it, but for the `to_s` of a `BigDecimal` that
+    /// a decimal column refused, which is how such a column reads one.
     pub(crate) fn error(
         &self,
         ruby: &Ruby,
@@ -445,19 +884,31 @@ impl Bad {
         name: VALUE,
     ) -> Error {
         let row = first.saturating_add(self.row as u64);
+        // First, and before anything is held that would have to be
+        // freed: this is the one call here that may run Ruby code, the
+        // `to_s` of a BigDecimal, and code that returns twice must find
+        // nothing of this frame freed the first time.
+        let numeral = match column {
+            Some((_, Reader::Decimal { .. })) => decimal::numeral(ruby, self.value),
+            _ => None,
+        };
         let described = ffi::describe(ruby, self.value);
         // The value as what it is ("Integer 300", "String"), and as the
         // number it is ("300").
-        let (got, number) = match (&described.number, described.digits) {
-            (Some(number), _) => {
+        let (got, number) = match (&numeral, &described.number, described.digits) {
+            (Some(numeral), _, _) => (
+                format!("{} {}", described.class, numeral.text),
+                numeral.text.clone(),
+            ),
+            (None, Some(number), _) => {
                 let number = quoted(number);
                 (format!("{} {number}", described.class), number)
             }
-            (None, Some(digits)) => (
+            (None, None, Some(digits)) => (
                 format!("{} of about {digits} digits", described.class),
                 format!("an Integer of about {digits} digits"),
             ),
-            (None, None) => (described.class.clone(), described.class.clone()),
+            (None, None, None) => (described.class.clone(), described.class.clone()),
         };
         let Some((spec, reader)) = column else {
             let (class, what) = match self.what {
@@ -493,11 +944,69 @@ impl Bad {
             ),
             What::Class => (
                 ruby.exception_type_error(),
-                format!("expected {}, got {got}", reader.expected()),
+                format!(
+                    "expected {}, got {got}{}",
+                    reader.expected(),
+                    // SAFETY: the value is on the caller's stack, and alive.
+                    unsafe { reader.advice(self.value, &described.class) }
+                ),
             ),
             What::Range => (
                 ruby.exception_range_error(),
-                format!("{number} is out of range for {kind}"),
+                match reader.holds() {
+                    Some(holds) => format!(
+                        "this {} is out of range for {kind}, which holds {holds}",
+                        described.class
+                    ),
+                    None => format!("{number} is out of range for {kind}"),
+                },
+            ),
+            What::Scale => {
+                let scale = match reader {
+                    Reader::Decimal { scale, .. } => scale,
+                    _ => 0,
+                };
+                (
+                    ruby.exception_range_error(),
+                    match &numeral {
+                        Some(numeral) => format!(
+                            "{number} has {} fractional digits and the column keeps {scale}",
+                            numeral.fraction
+                        ),
+                        None => format!(
+                            "{number} has more fractional digits than the column keeps, {scale}"
+                        ),
+                    },
+                )
+            }
+            What::NotFinite => (
+                ruby.exception_range_error(),
+                format!("{number} is not a finite number"),
+            ),
+            What::Offset => (
+                ruby.exception_range_error(),
+                format!(
+                    "this {} has an offset from UTC that is not a whole number of seconds; \
+                     {kind} stores the wall-clock reading of a value, its instant plus its offset",
+                    described.class
+                ),
+            ),
+            What::NoOffset => (
+                ruby.exception_type_error(),
+                format!(
+                    "expected a Time, got {got} without a utc_offset that is an Integer; {kind} \
+                     stores the wall-clock reading of a value, its instant plus its offset"
+                ),
+            ),
+            What::Unreadable => (
+                ruby.exception_type_error(),
+                match reader {
+                    Reader::Date => format!("a {} whose jd is not an Integer", described.class),
+                    _ => format!(
+                        "a {} whose to_s or exponent does not answer as a BigDecimal's does",
+                        described.class
+                    ),
+                },
             ),
             What::Inexact => (
                 ruby.exception_range_error(),

@@ -24,19 +24,20 @@ use magnus::{
 };
 use rb_sys::{
     rb_absint_size, rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values,
-    rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_big2str, rb_class_name,
-    rb_data_type_t, rb_eRuntimeError, rb_enc_from_index, rb_enc_get, rb_enc_get_index,
-    rb_enc_interned_str, rb_enc_str_coderange, rb_enc_str_new, rb_exc_new, rb_exc_new_str,
-    rb_exc_raise, rb_extend_object, rb_float_value, rb_funcallv, rb_gc_mark, rb_hash_aset,
-    rb_hash_bulk_insert, rb_hash_foreach, rb_hash_lookup2, rb_hash_new_capa, rb_id2sym,
-    rb_integer_pack, rb_intern2, rb_ivar_get, rb_ivar_set, rb_ll2inum, rb_obj_class, rb_obj_freeze,
-    rb_obj_freeze_inline, rb_obj_is_kind_of, rb_str_intern, rb_str_new, rb_sym2str,
-    rb_syserr_new_str, rb_time_timespec_new, rb_typeddata_is_kind_of, rb_ull2inum,
-    rb_utf8_encindex, rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_coderange_type,
-    ruby_stack_check, ruby_value_type, special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse,
-    Qnil, Qtrue, Qundef, ENCODING_GET, FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP,
-    INTEGER_PACK_LITTLE_ENDIAN, LONG2FIX, RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P,
-    RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE, RSTRING_LEN, RSTRING_PTR, RTYPEDDATA_GET_DATA,
+    rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_big2str, rb_cTime,
+    rb_check_funcall, rb_class_name, rb_data_type_t, rb_eRuntimeError, rb_enc_from_index,
+    rb_enc_get, rb_enc_get_index, rb_enc_interned_str, rb_enc_str_coderange, rb_enc_str_new,
+    rb_exc_new, rb_exc_new_str, rb_exc_raise, rb_extend_object, rb_float_value, rb_funcallv,
+    rb_gc_mark, rb_hash_aset, rb_hash_bulk_insert, rb_hash_foreach, rb_hash_lookup2,
+    rb_hash_new_capa, rb_id2sym, rb_integer_pack, rb_intern2, rb_ivar_get, rb_ivar_set, rb_ll2inum,
+    rb_obj_class, rb_obj_freeze, rb_obj_freeze_inline, rb_obj_is_kind_of, rb_str_intern,
+    rb_str_new, rb_sym2str, rb_syserr_new_str, rb_time_timespec, rb_time_timespec_new,
+    rb_time_utc_offset, rb_typeddata_is_kind_of, rb_ull2inum, rb_utf8_encindex, rb_utf8_encoding,
+    rb_utf8_str_new, rb_yield, ruby_coderange_type, ruby_stack_check, ruby_value_type,
+    special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse, Qnil, Qtrue, Qundef, ENCODING_GET,
+    FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP, INTEGER_PACK_LITTLE_ENDIAN, LONG2FIX,
+    RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P, RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE, RSTRING_LEN,
+    RSTRING_PTR, RTYPEDDATA_GET_DATA,
 };
 
 pub(crate) use rb_sys::{ID, VALUE};
@@ -687,6 +688,35 @@ pub(crate) unsafe fn bignum_u64(value: VALUE) -> Option<u64> {
     }
 }
 
+/// The Integer `value` as an `i128`; `None` if it does not fit.
+///
+/// As for `bignum_i64`, with two words: the call says whether 128
+/// unsigned bits hold the Integer, and the sign has to agree with the
+/// top bit of what it wrote.
+///
+/// SAFETY: `value` is an Integer that is alive.
+pub(crate) unsafe fn bignum_i128(value: VALUE) -> Option<i128> {
+    let mut words = [0u64; 2];
+    let sign = rb_integer_pack(
+        value,
+        words.as_mut_ptr().cast::<c_void>(),
+        2,
+        // `size_t`, which is not `usize` in every binding.
+        size_of::<u64>() as _,
+        0,
+        PACK,
+    );
+    // The least significant word first, as `PACK` asks for.
+    let [low, high] = words;
+    let signed = ((u128::from(high) << 64) | u128::from(low)) as i128;
+    match sign {
+        0 => Some(0),
+        1 if signed >= 0 => Some(signed),
+        -1 if signed < 0 => Some(signed),
+        _ => None,
+    }
+}
+
 /// The double a flonum holds: `flonum` the other way round. The tag took
 /// the place of the two highest bits of the exponent, and the bit that
 /// follows them says which two they were.
@@ -782,6 +812,20 @@ impl Bytes {
             return text.is_empty();
         }
         std::slice::from_raw_parts(self.first, self.len) == text.as_bytes()
+    }
+
+    /// The bytes as a slice, for reading them where they are.
+    ///
+    /// SAFETY: GVL held, and no call into Ruby was made since `of`, nor
+    /// is one made for as long as the slice is used: it promises the
+    /// compiler bytes that stay where they are and as they are, which is
+    /// more than a String does once Ruby code runs.
+    #[inline(always)]
+    pub(crate) unsafe fn as_slice<'a>(&self) -> &'a [u8] {
+        if self.len == 0 || self.first.is_null() {
+            return &[];
+        }
+        std::slice::from_raw_parts(self.first, self.len)
     }
 
     /// The bytes as text, for a message.
@@ -1097,4 +1141,110 @@ pub(crate) unsafe fn ivar(object: VALUE, name: &'static str) -> VALUE {
 pub(crate) unsafe fn call0(receiver: VALUE, method: &'static str) -> VALUE {
     let method = rb_intern2(char_ptr(method.as_bytes()), c_len(method.len()));
     rb_funcallv(receiver, method, 0, std::ptr::null())
+}
+
+/// Whether `value` is a Time, or of a class that has Time among its
+/// ancestors. Asks no method of `value`: an object that only says it is
+/// a Time, as an `ActiveSupport::TimeWithZone` does, is none.
+///
+/// SAFETY: GVL held; `value` is an immediate or an object that is alive.
+#[inline(always)]
+pub(crate) unsafe fn is_time(value: VALUE) -> bool {
+    rb_obj_is_kind_of(value, rb_cTime) == TRUE
+}
+
+/// Whether `value` is an object of the kind that a class written in Ruby
+/// or in an extension makes: not an immediate, and not a String, a
+/// number, an Array or any other object that Ruby itself lays out.
+///
+/// SAFETY: `value` is an immediate or an object that is alive.
+#[inline(always)]
+pub(crate) unsafe fn is_plain_object(value: VALUE) -> bool {
+    RB_TYPE_P(value, ruby_value_type::RUBY_T_OBJECT)
+        || RB_TYPE_P(value, ruby_value_type::RUBY_T_DATA)
+        || RB_TYPE_P(value, ruby_value_type::RUBY_T_STRUCT)
+}
+
+/// The instant of the Time `time`, in whatever zone it is: the seconds
+/// since the epoch, rounded down, and the nanoseconds past them, from 0
+/// to 999,999,999. One nanosecond before the epoch is -1 second and
+/// 999,999,999; what a Time holds below a nanosecond is dropped. The
+/// Time is not changed.
+///
+/// SAFETY: GVL held and inside a protect whose closure owns nothing with
+/// a destructor; `time` is a Time, by `is_time`, for the call takes an
+/// Integer or a Float as well and reads it as seconds. It raises
+/// ArgumentError for a Time whose seconds this platform's `time_t` cannot
+/// hold and TypeError for one that was allocated and never initialized,
+/// and for a Time far from the epoch it divides Integers that Ruby keeps
+/// on the heap, by a call of `Integer#divmod` that can be redefined.
+#[inline(always)]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "the fields of a timespec are not i64 on every target"
+)]
+pub(crate) unsafe fn time_instant(time: VALUE) -> (i64, i64) {
+    let moment = rb_time_timespec(time);
+    (moment.tv_sec as i64, moment.tv_nsec as i64)
+}
+
+/// The offset of the Time `time` from UTC, in seconds: an Integer for a
+/// Time in UTC, in the local zone or at an offset of whole seconds, and
+/// a Rational for one made with a fraction of a second in its offset.
+/// What `Time#utc_offset` returns, without the call, and so whatever a
+/// subclass has made of that method. The Time is not changed for anyone
+/// who looks at it: it works out its fields if it never had to before.
+///
+/// SAFETY: GVL held and inside a protect whose closure owns nothing with
+/// a destructor; `time` is a Time, by `is_time`. It raises as
+/// `time_instant` does, and ArgumentError where the operating system
+/// cannot say what the local time of the instant is, and for a Time in
+/// the zone of an object it may ask that object.
+#[inline(always)]
+pub(crate) unsafe fn time_offset(time: VALUE) -> VALUE {
+    rb_time_utc_offset(time)
+}
+
+/// The ID of the method `name`, good for as long as the process.
+pub(crate) fn intern(_ruby: &Ruby, name: &'static str) -> ID {
+    // SAFETY: `_ruby` proves the GVL is held; the name is entered in the
+    // table of Symbols that are never collected.
+    unsafe { rb_intern2(char_ptr(name.as_bytes()), c_len(name.len())) }
+}
+
+/// Calls the method `method` of `receiver` without arguments, whatever
+/// the method's visibility. `call0` with an ID that was looked up before.
+///
+/// The method is Ruby code as far as the caller can tell: it may raise,
+/// it may do anything to any object it can reach, and it may capture a
+/// continuation that returns from this call a second time.
+///
+/// SAFETY: GVL held and inside a protect whose closure owns nothing with a
+/// destructor.
+#[inline(always)]
+pub(crate) unsafe fn call0_by(receiver: VALUE, method: ID) -> VALUE {
+    rb_funcallv(receiver, method, 0, std::ptr::null())
+}
+
+/// `call0_by` for a receiver that may have no such method: `None` then,
+/// and nothing is raised. Whether it has one is asked the way Ruby asks,
+/// which runs the `respond_to?` and the `respond_to_missing?` of the
+/// receiver if it defines them.
+///
+/// SAFETY: as for `call0_by`.
+#[inline(always)]
+pub(crate) unsafe fn call0_if_any(receiver: VALUE, method: ID) -> Option<VALUE> {
+    let returned = rb_check_funcall(receiver, method, 0, std::ptr::null());
+    (returned != UNDEF).then_some(returned)
+}
+
+/// The text that the method `method` of `value` returns, for a message;
+/// `None` if the call raises, or returns something that is no String.
+/// For a method the caller knows to be the value's own way of printing
+/// itself, and never `inspect`.
+pub(crate) fn printed(_ruby: &Ruby, value: VALUE, method: ID) -> Option<String> {
+    // SAFETY: `_ruby` proves the GVL is held and the caller keeps `value`
+    // alive; the call runs under protect, in a closure that captures a
+    // VALUE and a number, and what it returns is read at once.
+    unsafe { text_of(protect(|| call0_by(value, method))) }
 }

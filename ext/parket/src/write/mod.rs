@@ -47,6 +47,9 @@ use self::{
 
 pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     engine::init(ruby, module)?;
+    // How a BigDecimal is read goes by the bigdecimal that is loaded,
+    // until a test or a benchmark says otherwise.
+    engine::set_decimal_route(cell::init(ruby)?);
     let class = module.define_class("Writer", ruby.class_object())?;
     // Writers come from `Parket.write` only. Without this, `Writer.new`
     // and `dup` would produce an object with no Rust state behind it.
@@ -139,6 +142,13 @@ struct Core {
     group_bytes: usize,
     /// The rows of the file so far.
     rows: u64,
+    /// How many conversions that call Ruby were begun, and how many
+    /// calls into Ruby they have returned from. By these a frame that a
+    /// continuation brought back knows that it is one: they are here,
+    /// and not on the stack that came back with it. See `Core::convert`
+    /// and `cell::Calling::after`.
+    conversions: u64,
+    returns: u64,
     /// `None` once the writer is closed, failed or aborted.
     engine: Option<Engine>,
     /// The file under its temporary name; `None` once it was renamed or
@@ -400,6 +410,24 @@ impl Call<'_> {
         Ok(())
     }
 
+    /// What a frame of this call fails with that a continuation brought
+    /// back into a conversion that is over; see `Core::convert`.
+    ///
+    /// If the call itself is over, nothing of the writer is this frame's
+    /// to touch. If it is still the call under way, the continuation was
+    /// called from a later conversion of it, which was thereby left
+    /// where it stood, with some of its columns converted and some not:
+    /// those rows are taken out again, as its protect would have done.
+    fn resumed(&mut self, ruby: &Ruby) -> Error {
+        if self.writer.epoch.get() == self.epoch {
+            let held = self.core.pending;
+            for column in &mut self.core.columns {
+                column.builder.truncate(held);
+            }
+        }
+        Error::new(ruby.exception_runtime_error(), cell::REENTERED)
+    }
+
     /// What a wait of this call ended in. A failure of the encoder or
     /// the sink fails the writer; an interrupt leaves it as it was.
     fn waited(
@@ -565,7 +593,7 @@ impl Writer {
         let options = Options::new(&compression, level, statistics, dictionary, delta)
             .map_err(|message| Error::new(ruby.exception_arg_error(), message))?;
         let plan = guard(|| schema::plan(&specs)).map_err(|error| to_rb(ruby, error))?;
-        let limits = Limits::current(row_group_rows, row_group_bytes);
+        let mut limits = Limits::current(row_group_rows, row_group_bytes);
         // Every column gets its builder, and then its reader. A column
         // without one is of a type that has a place in a file, and that
         // this writer has no way to take values for.
@@ -573,7 +601,7 @@ impl Writer {
         for spec in &specs {
             let builder = ColumnBuilder::new(spec.kind.storage(), spec.nullable);
             let packed = Element::of(spec.kind);
-            let reader = match Reader::of(spec.kind) {
+            let reader = match Reader::of(spec.kind, limits.decimal_route) {
                 Some(reader) => reader,
                 None if limits.buffers_only && packed.is_some() => Reader::Unread,
                 None => {
@@ -595,6 +623,9 @@ impl Writer {
                 builder,
             });
         }
+        // A value that is read by calling Ruby may raise, or run code
+        // that does: the rows of such a file are converted in a protect.
+        limits.protect |= columns.iter().any(|column| column.reader.calls_ruby());
         let (stage, file) = Stage::create(&path.bytes)
             .map_err(|error| to_rb(ruby, ScanError::from(error).with_path(&path)))?;
         let engine = Engine::open(Sink::new(file), &plan, &specs, &options, threads)
@@ -619,6 +650,8 @@ impl Writer {
                 group_rows: 0,
                 group_bytes: 0,
                 rows: 0,
+                conversions: 0,
+                returns: 0,
                 engine: Some(engine),
                 stage: Some(stage),
                 path,

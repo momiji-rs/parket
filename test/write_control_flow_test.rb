@@ -675,9 +675,8 @@ class WriteControlFlowTest < Minitest::Test
   # way to take values for yet: said when the writer is opened.
   def test_the_types_the_writer_takes_no_values_for
     {
-      "date" => "date", "uuid" => "uuid", "timestamp(us, UTC)" => "timestamp", "timestamp(ms)" => "timestamp",
-      "time(ns)" => "time", "time(ms) not null" => "time", "decimal(9, 2)" => "decimal",
-      "decimal(18, 0)" => "decimal", "decimal(38, 10) not null" => "decimal", "fixed_binary(4)" => "fixed_binary"
+      "uuid" => "uuid", "uuid not null" => "uuid", "time(ns)" => "time", "time(us)" => "time",
+      "time(ms) not null" => "time", "fixed_binary(4)" => "fixed_binary", "fixed_binary(16) not null" => "fixed_binary"
     }.each do |type, kind|
       error = assert_raises(Parket::UnsupportedError) do
         Parket.write(@out, schema: { id: :int64, value: type }) { flunk "the block ran" }

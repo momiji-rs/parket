@@ -594,9 +594,11 @@ class WritePolicyTest < Minitest::Test
   # What the settings are without a mode of the test run that sets some:
   # `rake test:threaded` has every file written on threads that are
   # waited for.
+  # A BigDecimal is read by the route that is the cheaper one in the
+  # bigdecimal that is loaded.
   TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
              queue_bytes: 8 << 20, open_groups: 4, encode: true, sink_delay: 0, inline_close: true, spawn: true,
-             buffers_only: false }.freeze
+             buffers_only: false, decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent }.freeze
 
   def test_write_tuning_returns_what_it_replaced
     before = Parket.__send__(:_write_tuning)
@@ -622,6 +624,8 @@ class WritePolicyTest < Minitest::Test
     assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, 5) }
     assert_raises(TypeError) { Parket.__send__(:_write_tuning, handoff_rows: 5, queue_bytes: "many") }
     assert_raises(RangeError) { Parket.__send__(:_write_tuning, handoff_rows: 5, sink_delay: -1) }
+    assert_raises(ArgumentError) { Parket.__send__(:_write_tuning, handoff_rows: 5, decimal_route: :split) }
+    assert_raises(TypeError) { Parket.__send__(:_write_tuning, handoff_rows: 5, decimal_route: "to_s") }
     assert_equal before, Parket.__send__(:_write_tuning)
   end
 
