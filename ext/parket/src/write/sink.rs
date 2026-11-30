@@ -1,25 +1,32 @@
-//! Where the bytes of a file go. `Sink` is the file they are written to:
-//! the stage that a path is written to before it is renamed. `Stage` is
-//! that file's place in the directory: its name while it is written, the
+//! Where the bytes of a file go. `Sink` is what arrow-rs writes them to:
+//! the stage that a path is written to before it is renamed, a duplicate
+//! of the descriptor of a File the caller gave, or `Spill`, the memory
+//! that the thread which appends empties into an IO. `Stage` is the place
+//! of a staged file in its directory: its name while it is written, the
 //! name it is to have, and the rename from one to the other.
 
 use std::{
+    cell::Cell,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::{OpenOptionsExt, PermissionsExt},
+    io::{self, Seek, Write},
+    mem,
+    os::{
+        fd::{AsRawFd, BorrowedFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
     process,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
 
-/// The file a writer writes to, as arrow-rs sees it.
+/// What a writer writes to, as arrow-rs sees it.
 ///
 /// arrow-rs writes to what it is given whenever it lets go of it, also
 /// when that is because the writer failed or was abandoned: what it had
@@ -29,19 +36,71 @@ use std::{
 /// the sink can be told that it is dead, and from then on takes every
 /// byte and writes none.
 pub(crate) struct Sink {
-    file: File,
+    to: To,
     dead: Arc<AtomicBool>,
     /// The process that opened the file.
     pid: u32,
 }
 
+enum To {
+    /// A file of the writer's own making: the stage of a path.
+    Stage(File),
+    /// A duplicate of the descriptor of a File the caller gave. The File
+    /// is the caller's: what is in it stays there when the write fails.
+    Given(File),
+    /// Memory, which the thread that appends writes to an IO from.
+    Spill(Arc<Spill>),
+}
+
+thread_local! {
+    /// Whether this thread is an encoder thread, and so one that may wait
+    /// for room in a `Spill`. The thread that appends is the one that
+    /// makes the room: it must never wait for it.
+    static ENCODER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Says that the calling thread is an encoder thread.
+pub(crate) fn encoder_thread() {
+    ENCODER.with(|encoder| encoder.set(true));
+}
+
 impl Sink {
-    pub(crate) fn new(file: File) -> Self {
+    fn new(to: To) -> Self {
         Self {
-            file,
+            to,
             dead: Arc::new(AtomicBool::new(false)),
             pid: process::id(),
         }
+    }
+
+    /// The sink of a path: the file its `Stage` has created.
+    pub(crate) fn stage(file: File) -> Self {
+        Self::new(To::Stage(file))
+    }
+
+    /// The sink of a File the caller gave, which `file` is a duplicate
+    /// of; see `adopt`.
+    pub(crate) fn given(file: File) -> Self {
+        Self::new(To::Given(file))
+    }
+
+    /// The sink of an IO: memory, of which a worker fills no more than
+    /// `most` bytes before it waits for the thread that appends, which is
+    /// told to write them out once there are `due`.
+    pub(crate) fn spill(most: usize, due: usize) -> Self {
+        Self::new(To::Spill(Arc::new(Spill {
+            held: Mutex::new(Held {
+                bytes: Vec::new(),
+                out: 0,
+                ends: 0,
+                rung: false,
+                waiting: 0,
+            }),
+            room: Condvar::new(),
+            bell: OnceLock::new(),
+            most: most.max(1),
+            due: due.max(1),
+        })))
     }
 
     /// The switch that makes this sink write nothing more.
@@ -49,12 +108,77 @@ impl Sink {
         Arc::clone(&self.dead)
     }
 
-    pub(crate) fn file(&self) -> &File {
-        &self.file
+    /// The file the bytes go to, if they go to one.
+    pub(crate) fn file(&self) -> Option<&File> {
+        match &self.to {
+            To::Stage(file) | To::Given(file) => Some(file),
+            To::Spill(_) => None,
+        }
+    }
+
+    /// The memory the bytes go to, if they go there.
+    pub(crate) fn spilled(&self) -> Option<&Arc<Spill>> {
+        match &self.to {
+            To::Spill(spill) => Some(spill),
+            To::Stage(_) | To::Given(_) => None,
+        }
     }
 
     fn gone(&self) -> bool {
         self.dead.load(Ordering::Acquire) || process::id() != self.pid
+    }
+
+    /// Fails unless a File the caller gave holds the `written` bytes that
+    /// were written to it and nothing else, and is at their end.
+    ///
+    /// The footer of a Parquet file says where in the file everything
+    /// is, counted from the first byte the writer wrote. A File that
+    /// something else wrote to, moved or cut meanwhile would get a
+    /// footer that is wrong about it, and read back as other rows than
+    /// were written, or as none: it gets no footer instead.
+    ///
+    /// This finds the accidents: a File that the caller also wrote to
+    /// through Ruby, rewound, or cut at the end. It is no proof. Bytes
+    /// that were overwritten where they are, or cut and written again,
+    /// leave the size and the offset as they should be.
+    pub(crate) fn intact(&self, written: u64) -> io::Result<()> {
+        let To::Given(file) = &self.to else {
+            return Ok(());
+        };
+        if self.gone() {
+            return Ok(());
+        }
+        let size = file.metadata()?.len();
+        let mut seekable = file;
+        let at = seekable.stream_position()?;
+        if size == written && at == written {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "the File was written to, moved or truncated by something else while the Parquet file \
+             was written to it: it has {size} bytes and is at offset {at}, and {written} bytes \
+             were written; what it holds is not a Parquet file"
+        )))
+    }
+
+    /// Has the operating system write what it holds of the file to the
+    /// device. Not for a thread that holds the GVL: this can take long.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        match self.file() {
+            Some(file) if !self.gone() => file.sync_all(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Cuts a File the caller gave back to its first `bytes` bytes: what
+    /// is taken off is a footer that the write did not get to stand
+    /// behind. Nothing can be done about a file that will not be cut.
+    pub(crate) fn cut(&self, bytes: u64) {
+        if let To::Given(file) = &self.to {
+            if !self.gone() {
+                let _ = file.set_len(bytes);
+            }
+        }
     }
 }
 
@@ -63,12 +187,245 @@ impl Write for Sink {
         if self.gone() {
             return Ok(bytes.len());
         }
-        self.file.write(bytes)
+        match &mut self.to {
+            To::Stage(file) | To::Given(file) => file.write(bytes),
+            To::Spill(spill) => {
+                let (dead, pid) = (&self.dead, self.pid);
+                let gone = || dead.load(Ordering::Acquire) || process::id() != pid;
+                spill.put(bytes, ENCODER.with(Cell::get), gone)?;
+                Ok(bytes.len())
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // A File holds nothing back, and syncing is not what a flush is.
+        // Neither a File nor memory holds anything back, and syncing is
+        // not what a flush is.
         Ok(())
+    }
+}
+
+/// Why a File the caller gave is not written to.
+pub(crate) enum Refused {
+    /// It is not open for writing.
+    ReadOnly,
+    /// It holds this many bytes already.
+    Holds(u64),
+    /// It is empty, and at this offset all the same.
+    At(u64),
+    Os(io::Error),
+}
+
+/// A descriptor of the writer's own for the file that the descriptor
+/// `fd` is open on, which is that of a File the caller gave: the caller
+/// may close its File at any time. The two share one offset, so the
+/// File is wherever the writer has written to.
+///
+/// The file has to be one that can be written to, empty, and at its
+/// start. The footer of a Parquet file counts its offsets from the first
+/// byte the writer wrote, so a file that begins with anything else reads
+/// back as other rows than were written, with no error; and what was in
+/// a longer file before would follow the new footer, where the old one
+/// may still be found.
+pub(crate) fn adopt(fd: RawFd) -> Result<File, Refused> {
+    if fd < 0 {
+        return Err(Refused::Os(io::Error::from_raw_os_error(libc::EBADF)));
+    }
+    // SAFETY: `fd` is non-negative and is only borrowed for the dup
+    // below; a stale number makes the dup fail with EBADF.
+    let owned = unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .map_err(Refused::Os)?;
+    let file = File::from(owned);
+    // SAFETY: asks for the flags of a descriptor that is open.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(Refused::Os(io::Error::last_os_error()));
+    }
+    if flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err(Refused::ReadOnly);
+    }
+    let metadata = file.metadata().map_err(Refused::Os)?;
+    if !metadata.is_file() {
+        // `lib/parket/writer.rb` sends a pipe or a socket another way;
+        // this is a file that became one in between, which none does.
+        return Err(Refused::Os(io::Error::from_raw_os_error(libc::ESPIPE)));
+    }
+    if metadata.len() > 0 {
+        return Err(Refused::Holds(metadata.len()));
+    }
+    let mut seekable = &file;
+    match seekable.stream_position().map_err(Refused::Os)? {
+        0 => Ok(file),
+        at => Err(Refused::At(at)),
+    }
+}
+
+/// The bytes of a file that goes to an IO, between the threads that
+/// produce them and the thread that appends, which is the only one that
+/// may call the IO: `write` is Ruby code.
+///
+/// An encoder thread that finds `most` bytes here waits until the thread
+/// that appends has written some out; what that thread writes into here
+/// itself, a row group it encodes or the footer, never waits, for nobody
+/// else would make the room. So the bytes held here, those on their way
+/// to the IO included, are at most `most` and one write of arrow-rs,
+/// unless the thread that appends put them here itself.
+pub(crate) struct Spill {
+    held: Mutex<Held>,
+    /// Signalled for the encoder thread that waits for room: bytes were
+    /// written out, or the file is over.
+    room: Condvar,
+    /// Tells the thread that appends, if it is waiting, that there is
+    /// something here for it to write. Set once, when the file is opened.
+    bell: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    most: usize,
+    /// The bytes from which on the thread that appends is to write them
+    /// out, wherever it next looks.
+    due: usize,
+}
+
+struct Held {
+    bytes: Vec<u8>,
+    /// The bytes that the thread that appends has taken from here and
+    /// not yet written to the IO.
+    out: usize,
+    /// How many of `bytes` are whole row groups: where the last row
+    /// group that is complete ends, or 0 if none is.
+    ends: usize,
+    /// Whether the bell was rung for what is here.
+    rung: bool,
+    /// The encoder threads that wait for room.
+    waiting: usize,
+}
+
+impl Spill {
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        // Every update is a few assignments, and nothing that can fail
+        // runs with the lock held.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets what tells the thread that appends to look here. It is
+    /// called with no lock of this spill held.
+    pub(crate) fn set_bell(&self, bell: Box<dyn Fn() + Send + Sync>) {
+        // Set once: a file is opened once.
+        let _ = self.bell.set(bell);
+    }
+
+    fn ring(&self) {
+        if let Some(bell) = self.bell.get() {
+            bell();
+        }
+    }
+
+    /// Takes `bytes`. A `patient` caller, an encoder thread, first waits
+    /// while the spill is full, until room is made or the file is `gone`,
+    /// which the bytes then go with.
+    fn put(&self, bytes: &[u8], patient: bool, gone: impl Fn() -> bool) -> io::Result<()> {
+        let mut held = self.lock();
+        if patient {
+            while held.bytes.len().saturating_add(held.out) >= self.most {
+                if gone() {
+                    return Ok(());
+                }
+                if !mem::replace(&mut held.rung, true) {
+                    // Outside the lock: the bell takes the lock of the
+                    // engine, under which the thread that appends looks
+                    // here. What it has done meanwhile is looked at anew.
+                    drop(held);
+                    self.ring();
+                    held = self.lock();
+                    continue;
+                }
+                held.waiting += 1;
+                held = self.room.wait(held).unwrap_or_else(PoisonError::into_inner);
+                held.waiting = held.waiting.saturating_sub(1);
+            }
+        }
+        held.bytes
+            .try_reserve(bytes.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        held.bytes.extend_from_slice(bytes);
+        let ring = patient && held.bytes.len() >= self.due && !mem::replace(&mut held.rung, true);
+        drop(held);
+        if ring {
+            self.ring();
+        }
+        Ok(())
+    }
+
+    /// Says that a row group ends with the bytes that are here.
+    pub(crate) fn group_done(&self) {
+        let mut held = self.lock();
+        held.ends = held.bytes.len();
+    }
+
+    /// Whether the thread that appends is to write out what is here:
+    /// there are `due` bytes, or a row group is complete, or an encoder
+    /// thread waits for room.
+    pub(crate) fn due(&self) -> bool {
+        let held = self.lock();
+        !held.bytes.is_empty()
+            && (held.bytes.len() >= self.due || held.ends > 0 || held.waiting > 0)
+    }
+
+    /// Moves the bytes that are here into `into`, which is empty, and
+    /// leaves its memory here to be filled next. Whether there were any.
+    /// They count as held until `delivered` says they are written.
+    ///
+    /// Where a row group has begun after the last that is complete, and
+    /// what is here is neither `due` nor in an encoder thread's way,
+    /// only the row groups that are complete are taken: an IO is given
+    /// whole row groups for as long as they are small.
+    pub(crate) fn take(&self, into: &mut Vec<u8>) -> bool {
+        let mut held = self.lock();
+        let len = held.bytes.len();
+        if len == 0 {
+            return false;
+        }
+        let ends = held.ends;
+        held.ends = 0;
+        held.rung = false;
+        if ends > 0 && ends < len && len < self.due && held.waiting == 0 {
+            // Fewer than `due` bytes, so these two copies are small.
+            if into.try_reserve(ends).is_ok() {
+                into.extend_from_slice(held.bytes.get(..ends).unwrap_or_default());
+                held.bytes.drain(..ends);
+                held.out = into.len();
+                return true;
+            }
+        }
+        mem::swap(&mut held.bytes, into);
+        held.bytes.clear();
+        held.out = into.len();
+        true
+    }
+
+    /// Says that what `take` gave out was written to the IO: there is
+    /// room for as much again.
+    pub(crate) fn delivered(&self) {
+        let mut held = self.lock();
+        held.out = 0;
+        if held.waiting > 0 {
+            self.room.notify_all();
+        }
+    }
+
+    /// Wakes the encoder threads that wait for room, for them to find
+    /// the file gone. To be called once the sink is dead.
+    pub(crate) fn wake(&self) {
+        // With the lock: a thread that has just found the file alive is
+        // then waiting by the time this notifies.
+        let _held = self.lock();
+        self.room.notify_all();
+    }
+
+    /// The most bytes that are written to the IO in one call: what an
+    /// encoder thread may leave here, so that a String for the IO is
+    /// never larger than the memory it comes from is meant to be.
+    pub(crate) fn piece(&self) -> usize {
+        self.most
     }
 }
 
@@ -175,6 +532,26 @@ impl Stage {
         fs::rename(&self.staged, &self.target)?;
         self.pending = false;
         Ok(())
+    }
+
+    /// Where the file is while it is written.
+    pub(crate) fn staged(&self) -> &Path {
+        &self.staged
+    }
+
+    /// The directory the file is in, as the bytes of its path.
+    pub(crate) fn directory(&self) -> &[u8] {
+        match self.target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.as_os_str().as_bytes(),
+            _ => b".",
+        }
+    }
+
+    /// Has the operating system write the directory of the file to the
+    /// device: the name the file was just given is then there after a
+    /// crash, as the file itself is once it was synced.
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        File::open(Path::new(OsStr::from_bytes(self.directory())))?.sync_all()
     }
 
     /// Removes the staged file, if it is still there and this process's

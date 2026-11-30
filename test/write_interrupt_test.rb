@@ -30,6 +30,8 @@ class WriteInterruptTest < Minitest::Test
   def setup
     @dir = Dir.mktmpdir("parket-write")
     @out = File.join(@dir, "out.parquet")
+    # Every test here is about when a wait ends, and how long it takes.
+    gc_stress_off
   end
 
   def teardown

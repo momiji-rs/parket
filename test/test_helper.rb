@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "bigdecimal"
+require "date"
 require "rbconfig"
 require "timeout"
 require "parket"
@@ -198,6 +200,16 @@ module WriteHelper
     Parket.__send__(:_write_tuning, **previous) if previous
   end
 
+  # Has `rake test:gc` leave the rest of this test alone: what it scans
+  # and writes from here on is not put under GC.stress. For a test that
+  # holds a write against a clock, or that counts on the thread that
+  # appends being quicker than the threads that encode: neither is so
+  # with a collection at every allocation. Every other test of the
+  # writer runs its appends under GC.stress there.
+  def gc_stress_off
+    ::ParketGCStress.rest if defined?(::ParketGCStress)
+  end
+
   # The threads of the extension that are alive and none of this test's:
   # it counts its own from here. A scan or a writer that an earlier test
   # left unfinished keeps its threads until the GC frees it, so this
@@ -254,6 +266,126 @@ module WriteHelper
       nil
     end
   RUBY
+end
+
+# What the tests of the writer append, and how: every way of appending
+# rows, and two schemas with a row for every index, one of the types that
+# are read without a call into Ruby and one of those that are read by one.
+module WriteShapes
+  # Runs the block with GC.stress off: making the rows of a test is not
+  # what a test under GC.stress is about, and takes most of its time.
+  CALM = lambda do |&block|
+    stress = GC.stress
+    GC.stress = false
+    block.call
+  ensure
+    GC.stress = stress
+  end
+
+  # The rows as Hashes, by the names of the columns as Strings or, with
+  # +symbols+, as Symbols.
+  HASHES = lambda do |w, rows, symbols|
+    CALM.call do
+      keys = symbols ? w.schema.names.map(&:to_sym) : w.schema.names
+      rows.map { |row| keys.zip(row).to_h }
+    end
+  end
+
+  # Every way of appending rows, given as Arrays in schema order.
+  SHAPES = {
+    "<<" => ->(w, rows) { rows.each { |row| w << row } },
+    "append_rows" => ->(w, rows) { w.append_rows(rows) },
+    "<< of Hashes with String keys" => ->(w, rows) { HASHES.call(w, rows, false).each { |row| w << row } },
+    "<< of Hashes with Symbol keys" => ->(w, rows) { HASHES.call(w, rows, true).each { |row| w << row } },
+    "append_rows of Hashes with String keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, false)) },
+    "append_rows of Hashes with Symbol keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, true)) },
+    # A column a row has nil for is one it need not have a key for.
+    "append_rows of Hashes without their nils" => lambda { |w, rows|
+      w.append_rows(CALM.call { HASHES.call(w, rows, true).map(&:compact) })
+    },
+    # Arrays and Hashes of both kinds by turns, and Hashes that have some
+    # columns under their Strings and the others under their Symbols.
+    "append_rows of Arrays and Hashes" => lambda { |w, rows|
+      strings = HASHES.call(w, rows, false)
+      symbols = HASHES.call(w, rows, true)
+      mixed = CALM.call do
+        rows.each_index.map do |index|
+          case index % 4
+          when 0 then symbols[index]
+          when 1 then rows[index]
+          when 2 then strings[index]
+          else strings[index].each_with_index.to_h { |(name, cell), column| [column.odd? ? name.to_sym : name, cell] }
+          end
+        end
+      end
+      w.append_rows(mixed)
+    },
+    "append_batch of a Hash with String keys" => lambda { |w, rows|
+      w.append_batch(w.schema.names.each_with_index.to_h { |name, index| [name, rows.map { |row| row[index] }] })
+    },
+    "append_batch of a Hash with Symbol keys" => lambda { |w, rows|
+      w.append_batch(w.schema.names.each_with_index.to_h { |name, index| [name.to_sym, rows.map { |row| row[index] }] })
+    },
+    "append_batch of Arrays" => lambda { |w, rows|
+      w.append_batch(Array.new(w.schema.size) { |index| rows.map { |row| row[index] } })
+    }
+  }.freeze
+
+  # Floats by their text as well, which tells -0.0 from 0.0, and Strings
+  # with their encoding.
+  def tagged(value)
+    case value
+    when Array then value.map { |element| tagged(element) }
+    when Float then value.nan? ? :nan : [value, value.to_s]
+    when String then [value, value.encoding]
+    else value
+    end
+  end
+
+  # All the types that are read where they are, in one file.
+  MIXED = {
+    "id" => "int64 not null", "flag" => "boolean", "tiny" => "int8", "small" => "uint16 not null",
+    "wide" => "uint64", "ratio" => "float32", "score" => "float64 not null", "name" => "string not null",
+    "cat" => "string", "blob" => "binary"
+  }.freeze
+
+  def mixed_row(index)
+    [index, (index.even? unless (index % 7).zero?), (index % 256) - 128, index % 65_536,
+     ((2**64) - 1 - index unless (index % 5).zero?), (index * 0.25 unless (index % 3).zero?), index * -0.5,
+     "user-#{index}", (%w[alpha beta gamma][index % 3] unless (index % 11).zero?),
+     (index % 4 == 1 ? nil : [index].pack("N") * (index % 3))]
+  end
+
+  # The six columns of a payment and four more: dates, timestamps of
+  # every kind and decimals in their three storages. Their values are
+  # read by calling Ruby, so the rows of this file are converted inside
+  # a protect, by itself.
+  PAID = {
+    "id" => "int64 not null", "user_id" => "int32 not null", "state" => "string", "amount" => "decimal(12, 2)",
+    "currency" => "string", "paid_at" => "timestamp(us, UTC)", "day" => "date", "wall" => "timestamp(ms) not null",
+    "exact" => "timestamp(ns, UTC)", "cents" => "decimal(9, 0) not null", "rate" => "decimal(38, 10)"
+  }.freeze
+
+  def paid_row(index)
+    instant = 1_767_225_600 + (index * 61)
+    [index, index % 60_000, (%w[paid refunded failed][index % 3] unless (index % 13).zero?),
+     (BigDecimal("#{index * 7}.#{format("%02d", index % 100)}") unless (index % 5).zero?), %w[TWD USD JPY][index % 3],
+     # A Time at an offset, in UTC, or none: the instant is what counts.
+     ((index.even? ? Time.at(instant, index, :usec, in: "+08:00") : Time.at(instant, index, :usec).utc) unless (index % 7).zero?),
+     (Date.new(2026, 1, 1) + index unless (index % 4).zero?), Time.at(instant, index % 1000, :millisecond).utc,
+     (Time.at(instant, index * 1_000_003 % 1_000_000_000, :nsec) unless (index % 9).zero?),
+     # An Integer and a BigDecimal by turns.
+     (index.even? ? index * 3 : BigDecimal(index * 3)),
+     (BigDecimal("#{index}e18") + BigDecimal("0.#{format("%010d", index)}") unless (index % 6).zero?)]
+  end
+
+  # Runs the block with a collection at every allocation.
+  def stressed
+    GC.stress = true
+    yield
+  ensure
+    GC.stress = false
+  end
 end
 
 Minitest::Test.include(FixtureHelper)

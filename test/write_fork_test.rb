@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "fileutils"
+require "stringio"
 require "tmpdir"
 
 # A writer belongs to the process that opened it: the file under its
@@ -119,6 +120,70 @@ class WriteForkTest < Minitest::Test
         assert_equal ROWS, read_rows, "#{threads} threads"
         assert_equal ["out.parquet"], files
         File.delete(@out)
+      end
+    end
+  end
+
+  # A File and an IO are no more the child's to write to than a path is:
+  # it raises as it does for a path, and neither while it tries nor when
+  # it exits and frees the writer does one byte reach them. The parent
+  # completes the file.
+  def test_a_forked_child_writes_nothing_to_the_file_or_the_io_of_its_parent
+    with_write_tuning(handoff_rows: 4, inline_close: true) do
+      [0, 2].each do |threads|
+        # What the two row groups of the first eight rows take in a file.
+        File.open(File.join(@dir, "two.parquet"), "w") do |held|
+          writer = Parket.write(held, schema: SCHEMA, threads: 0, row_group_rows: 4)
+          writer.append_rows(ROWS)
+          writer.abort
+        end
+        two_groups = File.size(File.join(@dir, "two.parquet"))
+        File.open(@out, "w") do |held|
+          writer = Parket.write(held, schema: SCHEMA, threads:, row_group_rows: 4)
+          writer.append_rows(ROWS)
+          # The threads of the parent have written what they were given:
+          # what the File grows by from here on would be the child's.
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+          sleep 0.001 until File.size(@out) == two_groups || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+          assert_equal two_groups, File.size(@out), "#{threads} threads"
+          output, status = in_child(leave: :exit) do
+            before = File.size(@out)
+            outcomes = attempts(writer).first(5)
+            GC.start
+            outcomes << (File.size(@out) == before).to_s
+          end
+
+          assert_predicate status, :success?, "#{threads} threads"
+          assert_equal [refused, refused, refused, refused, "nil", "true"], output, "#{threads} threads"
+          writer << [10, "ten"]
+          writer.close
+        end
+
+        assert_equal ROWS + [[10, "ten"]], read_rows, "#{threads} threads"
+        # An IO that counts the calls it gets, in whichever process.
+        calls = 0
+        taken = +"".b
+        io = Object.new
+        io.define_singleton_method(:write) do |bytes|
+          calls += 1
+          taken << bytes
+          bytes.bytesize
+        end
+        writer = Parket.write(io, schema: SCHEMA, threads:, row_group_rows: 4)
+        writer.append_rows(ROWS)
+        before = calls
+        output, status = in_child(leave: :exit) do
+          outcomes = attempts(writer).first(5)
+          GC.start
+          outcomes << (calls - before).to_s
+        end
+
+        assert_predicate status, :success?, "#{threads} threads"
+        assert_equal [refused, refused, refused, refused, "nil", "0"], output, "#{threads} threads"
+        writer << [10, "ten"]
+        writer.close
+        Parket.open(StringIO.new(taken)) { |f| assert_equal ROWS + [[10, "ten"]], f.each_row(as: :array).to_a }
       end
     end
   end

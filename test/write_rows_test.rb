@@ -600,113 +600,6 @@ class WriteRowsTest < Minitest::Test
                  %([[1, "a"], [2, nil], [3, "c"], [1, "a"], [2, nil], [3, "c"]]\n), output
   end
 
-  # A Hash compares the key it is asked for with its own by `eql?`, which
-  # is Ruby code once someone has redefined it for Strings: a call like
-  # any other the writer makes for a value. ARGV: the file, and what the
-  # method does when it is called for the tenth time: "raise", "throw",
-  # "writer" to append to the writer, "compact" to move the heap, or
-  # "continue" to capture a continuation there and call it from the
-  # sixtieth call, in a later chunk.
-  #
-  # The key the method is called for is a String of a subclass: the Hash
-  # compares two plain Strings itself. And Ruby 3.4 calls a redefined
-  # `eql?` of a String only where its `==` is redefined as well.
-  PATCHED = <<~'RUBY'
-    require "continuation"
-    require "parket"
-
-    out, what = ARGV
-    $calls = 0
-    $writer = nil
-    $seen = []
-
-    class String
-      alias_method :plain_eql?, :eql?
-      alias_method :plain_equal?, :==
-
-      def ==(other) = plain_equal?(other)
-
-      # Counted where the two are the same text: a Hash also compares
-      # keys that are not, where their hashes happen to look alike, and
-      # how often that is differs from one process to the next.
-      def eql?(other)
-        if $writer && plain_eql?(other)
-          $calls += 1
-          case [$what, $calls]
-          in ["raise", 10] then raise IOError, "no comparison"
-          in ["throw", 10] then throw :out, :thrown
-          in ["writer", 10]
-            begin
-              $writer << { id: 0 }
-            rescue Parket::Error => error
-              $seen << "#{error.class}: #{error.message}"
-            end
-          in ["compact", Integer] then GC.compact if ($calls % 7).zero?
-          in ["continue", 10] then callcc { |continuation| $saved = continuation } if $saved.nil?
-          in ["continue", 60]
-            unless $resumed
-              $resumed = true
-              $saved.call
-            end
-          else nil
-          end
-        end
-        plain_eql?(other)
-      end
-    end
-
-    $what = what
-    Name = Class.new(String)
-    Parket.__send__(:_write_tuning, handoff_rows: 8, grid_rows: 8)
-    rows = Array.new(40) { |index| { Name.new("id") => index, Name.new("name") => "n#{index}" } }
-    writer = Parket.write(out, schema: { id: "int32 not null", name: :string })
-    $writer = writer
-    begin
-      thrown = catch(:out) do
-        writer.append_rows(rows)
-        nil
-      end
-      $seen << "thrown #{thrown}" if thrown
-    rescue IOError, RuntimeError => error
-      $seen << "#{error.class}: #{error.message}"
-    end
-    $seen << "#{writer.num_rows} rows"
-    writer << { Name.new("id") => 99, Name.new("name") => "after" } unless what == "continue"
-    $writer = nil
-    file = writer.close
-    puts $seen, "closed with #{file.num_rows} rows", "#{$calls.positive?} #{$calls >= 80}"
-    read = Parket.open(out) { |f| f.each_row(as: :array).to_a }
-    puts read.all? { |id, name| id == 99 ? name == "after" : name == "n#{id}" }, read.map(&:first).inspect
-  RUBY
-
-  def patched(what)
-    output, status = run_ruby(PATCHED, @out, what)
-
-    assert_predicate status, :success?, "#{what}: #{status.inspect} #{output}"
-    output
-  end
-
-  # What the comparison raises or throws goes to the caller, and the rows
-  # of the chunk are not appended; the writer is in use for it, and its
-  # heap may move.
-  def test_a_comparison_of_keys_that_is_ruby_code
-    all = (0...40).to_a + [99]
-
-    assert_equal "IOError: no comparison\n0 rows\nclosed with 1 rows\ntrue false\ntrue\n[99]\n", patched("raise")
-    assert_equal "thrown thrown\n0 rows\nclosed with 1 rows\ntrue false\ntrue\n[99]\n", patched("throw")
-    assert_equal "Parket::Error: writer is in use\n40 rows\nclosed with 41 rows\ntrue true\ntrue\n#{all.inspect}\n",
-                 patched("writer")
-    assert_equal "40 rows\nclosed with 41 rows\ntrue true\ntrue\n#{all.inspect}\n", patched("compact")
-  end
-
-  # A continuation that returns from a comparison a second time, after
-  # the chunk it was made in was handed off, ends the append: the rows of
-  # the chunks before the one it was called from are in the file.
-  def test_a_continuation_out_of_a_comparison_of_keys
-    assert_equal "RuntimeError: writer re-entered through a continuation after the value it was reading had been read\n" \
-                 "24 rows\nclosed with 24 rows\ntrue false\ntrue\n#{(0...24).to_a.inspect}\n", patched("continue")
-  end
-
   # --- values a column does not take -----------------------------------
 
   def test_nil_in_a_column_that_is_not_nullable
@@ -770,6 +663,8 @@ class WriteRowsTest < Minitest::Test
   # message says about how long it is, and takes no time.
   def test_a_number_of_a_million_digits_is_not_printed
     huge = (10**1_000_000) + 7
+    # Against the clock: not with a collection at every allocation.
+    gc_stress_off
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     assert_equal 'row 0, column "c" (uint64): an Integer of about 1000001 digits is out of range for uint64',

@@ -32,7 +32,8 @@ module Parket
 
   # What Writer#close returns: the file that was written.
   #
-  # path::           where it is: a frozen String.
+  # path::           where it is: a frozen String, or nil for a file that
+  #                  was written to a File or an IO.
   # num_rows::       how many rows it has.
   # num_row_groups:: how many row groups.
   # bytesize::       its size in bytes.
@@ -111,7 +112,7 @@ module Parket
       def open(destination, schema:, compression: :zstd, compression_level: nil, row_group_rows: ROW_GROUP_ROWS,
                row_group_bytes: ROW_GROUP_BYTES, statistics: true, dictionary: :auto, delta: true, metadata: nil,
                threads: nil, fsync: false)
-        path = path_of(destination)
+        kind, target = destination_of(destination)
         schema = written_schema(schema)
         native = schema.__send__(:to_native)
         codec = codec_name(compression)
@@ -123,33 +124,102 @@ module Parket
         delta = flag(delta, "delta")
         pairs = metadata_seed(metadata)
         threads = threads.nil? ? Parket.default_threads : Parket.__send__(:check_threads, threads, "threads")
-        raise ArgumentError, "fsync: true is not available for a path" if flag(fsync, "fsync")
-
-        writer = _open_path(path, native, codec, level, rows, bytes, statistics, dictionary, delta, threads)
-        writer.__send__(:set_up, schema, path, pairs)
+        fsync = flag(fsync, "fsync")
+        settings = [native, codec, level, rows, bytes, statistics, dictionary, delta, threads]
+        writer = case kind
+                 when :path then _open_path(target, fsync, *settings)
+                 when :file then _open_file(target.fileno, fsync, *settings)
+                 else open_io(target, fsync, settings)
+                 end
+        writer.__send__(:set_up, schema, (target if kind == :path), pairs)
         writer
       end
 
-      # The destination as a path: a String, or an object with +to_path+
-      # that is no IO. Every IO responds to +to_path+, pipes included, and
-      # so does a File behind a delegator, as a Tempfile is, whose name may
-      # be gone or belong to another file by now: neither is a path.
-      def path_of(destination)
-        return -destination.dup if ::String === destination
-
-        if !(::IO === destination) && responds?(destination, :to_path) && !::IO.try_convert(destination)
-          path = destination.to_path
-          return -path.dup if ::String === path
-
-          raise TypeError, "#{class_of(destination)}#to_path returned #{class_of(path)}, expected a String"
+      # What kind of destination +destination+ is, and what is written
+      # to: +:path+ and a frozen String, +:file+ and a File on a regular
+      # file, or +:io+ and an object to call +write+ on. The dispatch is
+      # that of Reader.open_source for its sources. ::IO is tested before
+      # +to_path+ because every IO, pipes included, responds to +to_path+.
+      def destination_of(destination)
+        case destination
+        when ::String then [:path, -destination.dup]
+        when ::File then file_or_io(destination)
+        when ::IO then [:io, destination]
+        else
+          if responds?(destination, :to_path)
+            path_like(destination)
+          elsif responds?(destination, :write)
+            [:io, destination]
+          else
+            raise TypeError, "cannot write to #{class_of(destination)}: expected a String path, a File, an IO, " \
+                             "or an object that responds to to_path or write"
+          end
         end
-        raise TypeError, "cannot write to #{class_of(destination)}: expected a String path " \
-                         "or an object that responds to to_path"
+      end
+
+      # An object with +to_path+. A Tempfile is one, but it is a File
+      # behind a delegator: its open descriptor is the file, while its
+      # name may be gone or belong to another file by now. One that is
+      # closed is only its name, like a Pathname.
+      def path_like(destination)
+        file = ::IO.try_convert(destination)
+        return file_or_io(file) if ::File === file && !file.closed?
+
+        path = destination.to_path
+        return [:path, -path.dup] if ::String === path
+
+        raise TypeError, "#{class_of(destination)}#to_path returned #{class_of(path)}, expected a String"
+      end
+
+      # The extension writes to a File through its descriptor, so what
+      # Ruby still holds of earlier writes to it has to be out first: a
+      # File that is not empty is then seen not to be. A File on anything
+      # but a regular file (a pipe, a socket, a terminal) is written to
+      # like any IO, by its +write+.
+      def file_or_io(file)
+        file.flush
+        file.stat.file? ? [:file, file] : [:io, file]
+      end
+
+      # Opens a writer on an object with +write+, and puts the object in
+      # binary mode if it has one: an IO in text mode would convert the
+      # bytes of the file to its external encoding, or their line ends.
+      def open_io(destination, fsync, settings)
+        if fsync
+          raise ArgumentError, "fsync: true is for a path or a File; an IO is written by its write method, " \
+                               "and what becomes of the bytes there is the IO's business"
+        end
+
+        writer = _open_io(destination, copied_by_write?(destination), *settings)
+        begin
+          destination.binmode if responds?(destination, :binmode)
+          opened = true
+        ensure
+          writer.abort unless opened
+        end
+        writer
       end
 
       RESPOND_TO = ::Kernel.instance_method(:respond_to?)
       CLASS_OF = ::Kernel.instance_method(:class)
-      private_constant :RESPOND_TO, :CLASS_OF
+      METHOD = ::Kernel.instance_method(:method)
+      private_constant :RESPOND_TO, :CLASS_OF, :METHOD
+
+      # Whether the +write+ of +destination+ is StringIO#write itself, as
+      # the extension defines it. That copies what it is given, so the
+      # writer empties each String once it was written, and megabytes of
+      # them do not wait for the collector beside the copy the StringIO
+      # has. Any other +write+ may keep its String, and is left with it;
+      # IO#write keeps the bytes itself until the next collection,
+      # whatever is done to the String.
+      def copied_by_write?(destination)
+        return false unless defined?(::StringIO)
+
+        write = METHOD.bind_call(destination, :write)
+        write.owner.equal?(::StringIO) && write.source_location.nil?
+      rescue ::NameError
+        false
+      end
 
       # +respond_to?+ and +class+ for any object, a BasicObject included,
       # as Reader has them for its sources.
@@ -263,12 +333,13 @@ module Parket
       end
     end
 
-    private_class_method :_open_path
+    private_class_method :_open_path, :_open_file, :_open_io
 
     # The Parket::Schema of the file: what a reader of it will find.
     attr_reader :schema
 
-    # Where the file is being written: a frozen String.
+    # Where the file is being written: a frozen String, or nil if it is
+    # written to a File or an IO.
     attr_reader :path
 
     # The key-value metadata of the file: a Hash that starts as a copy of
@@ -285,17 +356,30 @@ module Parket
     # and gives the file its name. Returns a Parket::WrittenFile, and the
     # same one on every later call.
     #
-    # If this returns, the file is in place and complete. If it raises,
-    # nothing is at the destination that was not there before. On a
-    # writer that failed or was aborted it raises Parket::ClosedError.
+    # For a path: if this returns, the file is in place and complete. If
+    # it raises, nothing is at the destination that was not there before,
+    # with one exception: under <tt>fsync: true</tt>, a sync of the
+    # directory that fails does so after the file was given its name, and
+    # is raised as its Errno with the file in place and the writer closed.
+    #
+    # For a File or an IO: if this returns, the footer is written. If it
+    # raises, the File or the IO holds a part of the file without a
+    # footer, which no reader takes for a file. Whatever leaves the
+    # +write+ of an IO other than its return, its own exception or an
+    # interrupt, fails the writer, whatever the IO was given by then.
+    #
+    # On a writer that failed or was aborted it raises
+    # Parket::ClosedError, which says what it failed with.
     def close
       return @written if @written
 
       # Only what is about to be written is checked: a writer that is
-      # over says so, whatever its metadata holds by now.
-      pairs = _state == :open ? Writer.__send__(:metadata_pairs, @metadata) : []
-      figures = _close(pairs)
-      @written ||= WrittenFile.__send__(:new, self, @path, @schema, pairs.to_h.freeze, figures)
+      # over says so, whatever its metadata holds by now. What was written
+      # is kept: a close that raised after the file was in place leaves
+      # the file to be returned by the next.
+      @pairs = Writer.__send__(:metadata_pairs, @metadata) if _state == :open
+      figures = _close(@pairs || [])
+      @written ||= WrittenFile.__send__(:new, self, @path, @schema, (@pairs || []).to_h.freeze, figures)
     end
 
     def inspect
@@ -313,8 +397,9 @@ module Parket
   end
 
   class << self
-    # Writes a Parquet file. +destination+ is its path: a String, or an
-    # object with +to_path+ (Pathname). +schema+ says what the columns
+    # Writes a Parquet file to +destination+: a path (a String, or an
+    # object with +to_path+ such as a Pathname), a File, or an IO or any
+    # other object with +write+ (StringIO). +schema+ says what the columns
     # are: a Hash of column name to type, as Parket::Schema.new takes it,
     # or a Parket::Schema, such as the one of a reader.
     #
@@ -335,16 +420,40 @@ module Parket
     # Without a block, returns the Writer, for the caller to #close or
     # #abort. A writer that is neither is aborted when it is collected.
     #
-    # The file is written beside its destination under another name, one
-    # that starts with a dot and ends in <tt>.tmp</tt>, and takes the name
-    # of the destination when it is complete. A file that is there already
-    # is replaced at that moment and not before, and the new file takes
-    # over its mode. A destination that is a symbolic link is followed,
-    # and what it leads to is replaced.
+    # A path is written atomically. The file is written beside its
+    # destination under another name, one that starts with a dot and ends
+    # in <tt>.tmp</tt>, and takes the name of the destination when it is
+    # complete. A file that is there already is replaced at that moment
+    # and not before, and the new file takes over its mode. A destination
+    # that is a symbolic link is followed, and what it leads to is
+    # replaced.
     #
-    # Every option is checked, and the file created, before the block
-    # runs: a bad option raises ArgumentError or TypeError and creates
-    # nothing, and a directory that does not exist raises Errno::ENOENT.
+    # A File or an IO is not written atomically: a write that fails or is
+    # given up leaves it with the first part of a file and no footer,
+    # which every reader rejects.
+    #
+    # A File on a regular file, also one behind a delegator (Tempfile),
+    # is flushed and then written through its descriptor, by the
+    # extension, without a call of its methods. It must be open for
+    # writing (IOError), and empty and at its start (ArgumentError): a
+    # Parquet file is the whole file. Its position moves with what is
+    # written; it is neither closed nor renamed.
+    #
+    # Anything else with +write+ (a pipe, a socket, a StringIO, an object
+    # of your own) is put in binary mode if it has +binmode+, and then
+    # given the file by calls of +write+ on the thread that appends, each
+    # with a binary String: whole row groups while they are small, and
+    # four to eight megabytes at a time of what is larger. A +write+ that
+    # returns fewer bytes than it was given is called again with what is
+    # left, in pieces of about twice what it took; one that returns 0 or
+    # no Integer raises Parket::Error; what it raises itself is raised as
+    # it is. Whatever the IO held before is still there: start it empty.
+    #
+    # Every option is checked, and the destination opened, before the
+    # block runs: a bad option raises ArgumentError or TypeError and
+    # creates nothing, a directory that does not exist raises
+    # Errno::ENOENT, and a destination that is none of the above raises
+    # TypeError.
     #
     # compression::       +:zstd+ (the default), +:snappy+, +:gzip+,
     #                     +:brotli+, +:lz4_raw+ or +:uncompressed+, as a
@@ -371,6 +480,11 @@ module Parket
     #                     are started when the file has enough rows to hand
     #                     one some, and a small file is written without.
     #                     The file is the same bytes whatever the number.
+    # fsync::             +true+ has the operating system write the file to
+    #                     its device before the call returns: a path's file
+    #                     before it is renamed and its directory after, or
+    #                     the descriptor of a File. ArgumentError with an
+    #                     IO. Off by default.
     def write(destination, **options)
       writer = Writer.__send__(:open, destination, **options)
       return writer unless block_given?

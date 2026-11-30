@@ -38,8 +38,8 @@ module ParketTestModes
       end
     RUBY
 
-    # PARKET_GC=stress: the scans of the suite under GC.stress, where
-    # that can be afforded.
+    # PARKET_GC=stress: the scans and the writes of the suite under
+    # GC.stress, where that can be afforded.
     #
     # The whole suite under GC.stress would take days: every allocation
     # of every test would run a collection. What has to be stressed is
@@ -48,8 +48,28 @@ module ParketTestModes
     # each_batch, Column#to_a, Column#to_buffer) and off again around
     # every call of the scan's block, which is the test's code.
     #
+    # And the extension while it reads Ruby objects: a writer is opened,
+    # appended to (<<, append_rows, append_batch) and closed under
+    # GC.stress as well, whatever it writes to, and for those of its
+    # calls that get a full collection at every allocation the heap is
+    # compacted by each. The rows of an append are made before it and
+    # outside of it, and so is everything Parket.write does in Ruby;
+    # what runs inside is the extension, and the Ruby code that it
+    # calls: a method of a value, the `write` of an IO.
+    #
+    # A call of a writer counts as WRITE_CALL values beside those it
+    # reads: what it allocates goes by the call more than by its rows
+    # (the exception of a value it refuses is thirty objects), and a test
+    # that appends a row at a time a thousand times is not to spend its
+    # allowance a value at a time.
+    #
+    # A test that holds a write against a clock, or counts on the thread
+    # that appends being quicker than the threads that encode, says so
+    # (`gc_stress_off` in test/test_helper.rb) and is left alone.
+    #
     # Some tests make thousands of scans, so each test has an allowance,
-    # counted in the values its scans build (rows times columns). Its
+    # counted in the values its scans build and its appends read (rows
+    # times columns; the columns, for opening and for closing). Its
     # first scans, up to PARKET_GC_FULL_CELLS values, run with
     # GC.stress = true: a full collection at every allocation. The next,
     # up to PARKET_GC_CELLS values, run with GC.stress = 1: a collection
@@ -77,6 +97,9 @@ module ParketTestModes
             YOUNG => Integer(ENV.fetch("PARKET_GC_CELLS", "4096"))
           }.freeze
 
+          # What a call of a writer counts as, in values; see above.
+          WRITE_CALL = Integer(ENV.fetch("PARKET_GC_WRITE_CALL", "16"))
+
           @left = ALLOWANCE.dup
           @scans = { true => 0, YOUNG => 0, nil => 0 }
 
@@ -91,6 +114,18 @@ module ParketTestModes
           class << self
             def refill
               @left.replace(ALLOWANCE)
+            end
+
+            # Leaves the rest of the test that is running alone: nothing
+            # it scans or writes from here on is stressed.
+            def rest
+              @left.transform_values! { 0 }
+            end
+
+            # What to set GC.stress to for a call of a writer that reads
+            # +cells+ values; see `level`.
+            def write_level(cells)
+              level(cells && (cells + WRITE_CALL))
             end
 
             # What to set GC.stress to for a scan of +cells+ values, or nil
@@ -124,8 +159,22 @@ module ParketTestModes
               GC.stress = false
             end
 
+            # Runs a call of a writer with GC.stress at +level+, and with
+            # the heap compacted at every collection if those are full
+            # ones: the names of its columns and the IO it writes to are
+            # all that a writer holds of Ruby, and they must stay put.
+            def write(level)
+              compact = GC.auto_compact if level == true && GC.respond_to?(:auto_compact)
+              GC.auto_compact = true unless compact.nil?
+              GC.stress = level
+              yield
+            ensure
+              GC.stress = false
+              GC.auto_compact = compact unless compact.nil?
+            end
+
             def summary
-              "PARKET_GC=stress: #{@scans[true]} scans ran under GC.stress = true, " \
+              "PARKET_GC=stress: #{@scans[true]} scans and writes ran under GC.stress = true, " \
                 "#{@scans[YOUNG]} under GC.stress = #{YOUNG}, #{@scans[nil]} without"
             end
 
@@ -193,9 +242,75 @@ module ParketTestModes
           end
         end
 
+        module ParketGCStress
+          # The entry points of the extension a writer is opened by.
+          # They are what is stressed, and not Parket.write around them:
+          # that is Ruby from the schema down, hundreds of allocations
+          # in which the extension does nothing.
+          module Opening
+            private
+
+            def _open_path(*arguments) = ParketGCStress.opening(arguments) { super }
+            def _open_file(*arguments) = ParketGCStress.opening(arguments) { super }
+            def _open_io(*arguments) = ParketGCStress.opening(arguments) { super }
+          end
+
+          module Writer
+            def <<(row)
+              level = ParketGCStress.write_level(schema.size)
+              return super unless level
+
+              ParketGCStress.write(level) { super(row) }
+            end
+
+            def append_rows(rows)
+              level = ParketGCStress.write_level((rows.size * schema.size if rows.is_a?(Array)))
+              return super unless level
+
+              ParketGCStress.write(level) { super(rows) }
+            end
+
+            def append_batch(columns)
+              first = case columns
+                      when Hash then columns.each_value.first
+                      when Array then columns.first
+                      end
+              level = ParketGCStress.write_level((first.size * schema.size if first.respond_to?(:size)))
+              return super unless level
+
+              ParketGCStress.write(level) { super(columns) }
+            end
+
+            private
+
+            # The entry point behind Writer#close, for the same reason
+            # as those of Opening.
+            def _close(pairs)
+              level = ParketGCStress.write_level(schema.size)
+              return super unless level
+
+              ParketGCStress.write(level) { super(pairs) }
+            end
+          end
+
+          # Runs the block, which opens a writer with +arguments+, at the
+          # level that as many values as the writer has columns get.
+          def self.opening(arguments, &block)
+            # `===`: a destination may be an object without `is_a?`.
+            columns = arguments.find { |argument| ::Array === argument }
+            level = write_level(columns&.size)
+            level ? write(level, &block) : block.call
+          end
+        end
+
         Parket::Reader.prepend(ParketGCStress::Reader)
         Parket::Column.prepend(ParketGCStress::Column)
-        at_exit { warn ParketGCStress.summary }
+        Parket::Writer.prepend(ParketGCStress::Writer)
+        Parket::Writer.singleton_class.prepend(ParketGCStress::Opening)
+        # Said once, by the process that ran the tests: a child that a
+        # test forks runs this as well when it exits.
+        tests = Process.pid
+        at_exit { warn ParketGCStress.summary if Process.pid == tests }
       end
     RUBY
   }.freeze
@@ -237,7 +352,7 @@ namespace :test do
     ParketTestModes.preloaded(:threads) { |rubyopt| ParketTestModes.run("RUBYOPT" => rubyopt) }
   end
 
-  desc "Run the tests with their first scans under GC.stress (PARKET_GC=stress); takes four times as long"
+  desc "Run the tests with their first scans and writes under GC.stress (PARKET_GC=stress); takes five times as long"
   task gc: :compile do
     ParketTestModes.preloaded(:gc) { |rubyopt| ParketTestModes.run("PARKET_GC" => "stress", "RUBYOPT" => rubyopt) }
   end

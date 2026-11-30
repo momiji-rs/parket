@@ -7,8 +7,10 @@ require "tmpdir"
 # What Parket.write writes, read back through Parket.open: every type the
 # writer takes values for, with and without nulls, through every way of
 # appending; the schema, the key-value metadata and the statistics of the
-# file; and the same under the garbage collector at its worst.
+# file. The same under the garbage collector is in write_gc_test.rb.
 class WriteRoundtripTest < Minitest::Test
+  include WriteShapes
+
   def setup
     @dir = Dir.mktmpdir("parket-write")
     @out = File.join(@dir, "out.parquet")
@@ -71,88 +73,11 @@ class WriteRoundtripTest < Minitest::Test
                           BigDecimal("1e-10"), BigDecimal("12345678901234567890.0123456789")]
   }.each_value(&:freeze).freeze
 
-  # Runs the block with GC.stress off: making the rows of a test is not
-  # what a test under GC.stress is about, and takes most of its time.
-  CALM = lambda do |&block|
-    stress = GC.stress
-    GC.stress = false
-    block.call
-  ensure
-    GC.stress = stress
-  end
-
-  # The rows as Hashes, by the names of the columns as Strings or, with
-  # +symbols+, as Symbols.
-  HASHES = lambda do |w, rows, symbols|
-    CALM.call do
-      keys = symbols ? w.schema.names.map(&:to_sym) : w.schema.names
-      rows.map { |row| keys.zip(row).to_h }
-    end
-  end
-
-  # Every way of appending rows, given as Arrays in schema order.
-  SHAPES = {
-    "<<" => ->(w, rows) { rows.each { |row| w << row } },
-    "append_rows" => ->(w, rows) { w.append_rows(rows) },
-    "<< of Hashes with String keys" => ->(w, rows) { HASHES.call(w, rows, false).each { |row| w << row } },
-    "<< of Hashes with Symbol keys" => ->(w, rows) { HASHES.call(w, rows, true).each { |row| w << row } },
-    "append_rows of Hashes with String keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, false)) },
-    "append_rows of Hashes with Symbol keys" => ->(w, rows) { w.append_rows(HASHES.call(w, rows, true)) },
-    # A column a row has nil for is one it need not have a key for.
-    "append_rows of Hashes without their nils" => lambda { |w, rows|
-      w.append_rows(CALM.call { HASHES.call(w, rows, true).map(&:compact) })
-    },
-    # Arrays and Hashes of both kinds by turns, and Hashes that have some
-    # columns under their Strings and the others under their Symbols.
-    "append_rows of Arrays and Hashes" => lambda { |w, rows|
-      strings = HASHES.call(w, rows, false)
-      symbols = HASHES.call(w, rows, true)
-      mixed = CALM.call do
-        rows.each_index.map do |index|
-          case index % 4
-          when 0 then symbols[index]
-          when 1 then rows[index]
-          when 2 then strings[index]
-          else strings[index].each_with_index.to_h { |(name, cell), column| [column.odd? ? name.to_sym : name, cell] }
-          end
-        end
-      end
-      w.append_rows(mixed)
-    },
-    "append_batch of a Hash with String keys" => lambda { |w, rows|
-      w.append_batch(w.schema.names.each_with_index.to_h { |name, index| [name, rows.map { |row| row[index] }] })
-    },
-    "append_batch of a Hash with Symbol keys" => lambda { |w, rows|
-      w.append_batch(w.schema.names.each_with_index.to_h { |name, index| [name.to_sym, rows.map { |row| row[index] }] })
-    },
-    "append_batch of Arrays" => lambda { |w, rows|
-      w.append_batch(Array.new(w.schema.size) { |index| rows.map { |row| row[index] } })
-    }
-  }.freeze
-
   def with_tuning(**settings)
     previous = Parket.__send__(:_write_tuning, **settings)
     yield
   ensure
     Parket.__send__(:_write_tuning, **previous) if previous
-  end
-
-  def stressed
-    GC.stress = true
-    yield
-  ensure
-    GC.stress = false
-  end
-
-  # Floats by their text as well, which tells -0.0 from 0.0, and Strings
-  # with their encoding.
-  def tagged(value)
-    case value
-    when Array then value.map { |element| tagged(element) }
-    when Float then value.nan? ? :nan : [value, value.to_s]
-    when String then [value, value.encoding]
-    else value
-    end
   end
 
   def write(schema, rows, shape: "append_rows", **options)
@@ -264,19 +189,6 @@ class WriteRoundtripTest < Minitest::Test
   end
 
   # --- all the types in one file, across hand-offs and row groups ------
-
-  MIXED = {
-    "id" => "int64 not null", "flag" => "boolean", "tiny" => "int8", "small" => "uint16 not null",
-    "wide" => "uint64", "ratio" => "float32", "score" => "float64 not null", "name" => "string not null",
-    "cat" => "string", "blob" => "binary"
-  }.freeze
-
-  def mixed_row(index)
-    [index, (index.even? unless (index % 7).zero?), (index % 256) - 128, index % 65_536,
-     ((2**64) - 1 - index unless (index % 5).zero?), (index * 0.25 unless (index % 3).zero?), index * -0.5,
-     "user-#{index}", (%w[alpha beta gamma][index % 3] unless (index % 11).zero?),
-     (index % 4 == 1 ? nil : [index].pack("N") * (index % 3))]
-  end
 
   def test_all_types_in_one_file_through_every_shape
     rows = Array.new(1000) { |index| mixed_row(index) }
@@ -544,29 +456,6 @@ class WriteRoundtripTest < Minitest::Test
 
   # --- the types whose values are read by asking Ruby -------------------
 
-  # The six columns of a payment and four more: dates, timestamps of
-  # every kind and decimals in their three storages. Their values are
-  # read by calling Ruby, so the rows of this file are converted inside
-  # a protect, by itself.
-  PAID = {
-    "id" => "int64 not null", "user_id" => "int32 not null", "state" => "string", "amount" => "decimal(12, 2)",
-    "currency" => "string", "paid_at" => "timestamp(us, UTC)", "day" => "date", "wall" => "timestamp(ms) not null",
-    "exact" => "timestamp(ns, UTC)", "cents" => "decimal(9, 0) not null", "rate" => "decimal(38, 10)"
-  }.freeze
-
-  def paid_row(index)
-    instant = 1_767_225_600 + (index * 61)
-    [index, index % 60_000, (%w[paid refunded failed][index % 3] unless (index % 13).zero?),
-     (BigDecimal("#{index * 7}.#{format("%02d", index % 100)}") unless (index % 5).zero?), %w[TWD USD JPY][index % 3],
-     # A Time at an offset, in UTC, or none: the instant is what counts.
-     ((index.even? ? Time.at(instant, index, :usec, in: "+08:00") : Time.at(instant, index, :usec).utc) unless (index % 7).zero?),
-     (Date.new(2026, 1, 1) + index unless (index % 4).zero?), Time.at(instant, index % 1000, :millisecond).utc,
-     (Time.at(instant, index * 1_000_003 % 1_000_000_000, :nsec) unless (index % 9).zero?),
-     # An Integer and a BigDecimal by turns.
-     (index.even? ? index * 3 : BigDecimal(index * 3)),
-     (BigDecimal("#{index}e18") + BigDecimal("0.#{format("%010d", index)}") unless (index % 6).zero?)]
-  end
-
   def test_the_types_that_ask_ruby_in_one_file_through_every_shape
     rows = Array.new(1000) { |index| paid_row(index) }
     SHAPES.each_key do |shape|
@@ -600,93 +489,6 @@ class WriteRoundtripTest < Minitest::Test
     end
 
     assert_equal files[0], files[1]
-  end
-
-  def test_the_types_that_ask_ruby_under_gc_stress
-    rows = Array.new(40) { |index| paid_row(index) }
-    with_tuning(handoff_rows: 9, grid_rows: 4) do
-      SHAPES.each_key do |shape|
-        %i[to_s exponent].each do |route|
-          with_tuning(decimal_route: route) { stressed { write(PAID, rows, shape:, row_group_rows: 25) } }
-
-          assert_equal rows, read_rows, [shape, route]
-        end
-      end
-    end
-  end
-
-  def test_the_types_that_ask_ruby_with_the_heap_compacted_between_appends
-    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
-
-    rows = Array.new(90) { |index| paid_row(index) }
-    SHAPES.each do |shape, append|
-      error = nil
-      Parket.write(@out, schema: PAID) do |w|
-        rows.each_slice(30) do |slice|
-          GC.verify_compaction_references(expand_heap: true, toward: :empty)
-          append.call(w, slice)
-        end
-        GC.verify_compaction_references(expand_heap: true, toward: :empty)
-        bad = PAID.keys.zip(paid_row(90)).to_h { |name, cell| [name, [name == "amount" ? BigDecimal("1.005") : cell]] }
-        error = assert_raises(RangeError) { w.append_batch(bad) }
-      end
-
-      assert_equal 'row 90, column "amount" (decimal(12, 2)): 1.005 has 3 fractional digits and the column keeps 2',
-                   error.message, shape
-      assert_equal "amount", error.column
-      assert_equal rows, read_rows, shape
-    end
-  end
-
-  def test_the_types_that_ask_ruby_with_auto_compact
-    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
-
-    rows = Array.new(200) { |index| paid_row(index) }
-    previous = GC.auto_compact
-    GC.auto_compact = true
-    with_tuning(handoff_rows: 16, grid_rows: 8) do
-      SHAPES.each do |shape, append|
-        Parket.write(@out, schema: PAID, row_group_rows: 70) do |w|
-          rows.each_slice(20) do |slice|
-            append.call(w, slice)
-            GC.start
-          end
-        end
-
-        assert_equal rows, read_rows, shape
-      end
-    end
-  ensure
-    GC.auto_compact = previous unless previous.nil?
-  end
-
-  # Value errors of these columns with a collection at every allocation:
-  # the message of a decimal is made of the text the value prints.
-  def test_value_errors_of_the_types_that_ask_ruby_under_gc_stress
-    refused = []
-    stressed do
-      Parket.write(@out, schema: { d: "date not null", t: "timestamp(ms)", n: "decimal(5, 2)" }) do |w|
-        [[Date.new(2026, 1, 1), Time.at(1).utc, BigDecimal("1.5")], [Time.at(0), nil, nil], [Date.new(2026, 1, 2), 5, 1],
-         [Date.new(2026, 1, 3), Time.at(2**70), 1], [Date.new(2026, 1, 4), nil, BigDecimal("1.234")],
-         [Date.new(2026, 1, 5), nil, BigDecimal("1000")], [Date.new(2026, 1, 6), nil, 0.5],
-         [Date.new(2026, 1, 7), Time.at(2).utc, -7]].each do |row|
-          w.append_rows([row])
-        rescue Parket::RowError => error
-          refused << [error.row, error.column, error.class, error.message[/: (.*)/, 1]]
-        end
-      end
-    end
-
-    assert_equal [[Date.new(2026, 1, 1), Time.at(1), BigDecimal("1.5")], [Date.new(2026, 1, 7), Time.at(2), BigDecimal("-7")]],
-                 read_rows
-    assert_equal [
-      [1, "d", TypeError, "expected a Date, got Time; which zone's day? call to_date"],
-      [1, "t", TypeError, "expected a Time, got Integer 5; a number has no unit: make a Time of it, as in Time.at(seconds)"],
-      [1, "t", RangeError, "this Time is out of range for timestamp(ms), which holds the 292 million years either side of 1970"],
-      [1, "n", RangeError, "1.234 has 3 fractional digits and the column keeps 2"],
-      [1, "n", RangeError, "1000 is out of range for decimal(5, 2)"],
-      [1, "n", TypeError, "expected a BigDecimal or an Integer, got Float 0.5; a Float is not exact: use BigDecimal"]
-    ], refused
   end
 
   # --- statistics ------------------------------------------------------
@@ -787,146 +589,5 @@ class WriteRoundtripTest < Minitest::Test
       assert_equal tagged(f.each_row(as: :array, columns: names).to_a), tagged(read_rows)
       Parket.open(@out) { |copy| assert_equal names.map { |name| f.schema[name] }, copy.schema.fields }
     end
-  end
-
-  # --- the garbage collector -------------------------------------------
-
-  # Every shape with a collection at every allocation, and hand-offs and
-  # row groups in between.
-  def test_every_shape_under_gc_stress
-    rows = Array.new(60) { |index| mixed_row(index) }
-    with_tuning(handoff_rows: 9, grid_rows: 4) do
-      SHAPES.each_key do |shape|
-        file = stressed { write(MIXED, rows, shape:, row_group_rows: 25, metadata: { "k" => "v" }) }
-        groups = stressed { file.row_groups }
-
-        assert_equal [25, 25, 10], groups.map(&:num_rows), shape
-        assert_equal tagged(rows), tagged(read_rows), shape
-      end
-    end
-  end
-
-  def test_every_shape_under_gc_stress_inside_a_protect
-    rows = Array.new(40) { |index| mixed_row(index) }
-    with_tuning(protect: true, handoff_rows: 9, grid_rows: 4) do
-      SHAPES.each_key do |shape|
-        stressed { write(MIXED, rows, shape:) }
-
-        assert_equal tagged(rows), tagged(read_rows), shape
-      end
-    end
-  end
-
-  def test_value_errors_under_gc_stress
-    refused = []
-    stressed do
-      Parket.write(@out, schema: { a: "int8 not null", b: :string }) do |w|
-        [[1, "a"], [300, "b"], [2, 5], [nil, "c"], [3, "\xFF"], [2**80, "d"], :row, { a: 3, c: "x" }, { "b" => "y" },
-         { a: 300, "a" => 1 }, { a: 3 }.compare_by_identity, { a: 4, "b" => "z" }].each do |row|
-          w << row
-        rescue Parket::RowError => error
-          refused << [error.row, error.column, error.class, error.message]
-        end
-      end
-    end
-
-    assert_equal [[1, "a"], [4, "z"]], read_rows
-    assert_equal [
-      [1, "a", RangeError, 'row 1, column "a" (int8 not null): 300 is out of range for int8'],
-      [1, "b", TypeError, 'row 1, column "b" (string): expected a String or a Symbol, got Integer 5'],
-      [1, "a", TypeError, 'row 1, column "a" (int8 not null): nil in a column that is not nullable'],
-      [1, "b", EncodingError, 'row 1, column "b" (string): a String that is not valid UTF-8'],
-      [1, "a", RangeError, 'row 1, column "a" (int8 not null): 1208925819614629174706176 is out of range for int8'],
-      [1, nil, TypeError, "row 1: expected an Array of 2 values or a Hash keyed by column name, got Symbol"],
-      [1, nil, ArgumentError, 'row 1: unknown column "c"; the schema has "a", "b"'],
-      [1, "a", TypeError, 'row 1, column "a" (int8 not null): nil in a column that is not nullable'],
-      [1, nil, ArgumentError, 'row 1: column "a" twice, as a String and as a Symbol'],
-      [1, nil, ArgumentError, "row 1: a Hash that compares its keys by identity (compare_by_identity) cannot be " \
-                              "looked up by the names of the columns"]
-    ], refused
-  end
-
-  # Everything that may move is moved between the appends of one writer:
-  # the rows, their Strings, and the names the writer keeps of its
-  # columns, by which a Hash of columns is read and an error names one.
-  def test_every_shape_with_the_heap_compacted_between_appends
-    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
-
-    rows = Array.new(90) { |index| mixed_row(index) }
-    SHAPES.each do |shape, append|
-      error = nil
-      Parket.write(@out, schema: MIXED) do |w|
-        rows.each_slice(30) do |slice|
-          GC.verify_compaction_references(expand_heap: true, toward: :empty)
-          append.call(w, slice)
-        end
-        GC.verify_compaction_references(expand_heap: true, toward: :empty)
-        bad = MIXED.keys.zip(mixed_row(90)).to_h { |name, cell| [name, [name == "cat" ? 5 : cell]] }
-        error = assert_raises(TypeError) { w.append_batch(bad) }
-      end
-
-      assert_equal 'row 90, column "cat" (string): expected a String or a Symbol, got Integer 5', error.message, shape
-      assert_equal "cat", error.column
-      assert_equal tagged(rows), tagged(read_rows), shape
-    end
-  end
-
-  def test_every_shape_with_auto_compact
-    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
-
-    rows = Array.new(200) { |index| mixed_row(index) }
-    previous = GC.auto_compact
-    GC.auto_compact = true
-    with_tuning(handoff_rows: 16, grid_rows: 8) do
-      SHAPES.each do |shape, append|
-        Parket.write(@out, schema: MIXED, row_group_rows: 70) do |w|
-          rows.each_slice(20) do |slice|
-            append.call(w, slice)
-            GC.start
-          end
-        end
-
-        assert_equal tagged(rows), tagged(read_rows), shape
-      end
-    end
-  ensure
-    GC.auto_compact = previous unless previous.nil?
-  end
-
-  # A row is converted when it is appended: what becomes of it afterwards
-  # is nothing to the file.
-  def test_rows_changed_or_dropped_after_they_were_appended
-    Parket.write(@out, schema: { id: :int32, s: :string, b: :binary }) do |w|
-      100.times do |index|
-        row = [index, +"value-#{index}", +"bytes-#{index}"]
-        w << row
-        row[1].replace("changed")
-        row[2].clear
-        row.clear
-      end
-      rows = Array.new(100) { |index| [index + 100, +"value-#{index + 100}", +"bytes-#{index + 100}"] }
-      w.append_rows(rows)
-      rows.each { |row| row.each { |cell| cell.clear if cell.is_a?(String) } }
-      rows.clear
-      GC.start
-      # And rows that are Hashes.
-      100.times do |index|
-        row = { :id => index + 200, "s" => +"value-#{index + 200}", :b => +"bytes-#{index + 200}" }
-        w << row
-        row["s"].replace("changed")
-        row[:b].clear
-        row.clear
-      end
-      rows = Array.new(100) { |index| { "id" => index + 300, "s" => +"value-#{index + 300}", "b" => +"bytes-#{index + 300}" } }
-      w.append_rows(rows)
-      rows.each do |row|
-        row.each_value { |cell| cell.clear if cell.is_a?(String) }
-        row.clear
-      end
-      rows.clear
-      GC.start
-    end
-
-    assert_equal Array.new(400) { |index| [index, "value-#{index}", "bytes-#{index}".b] }, read_rows
   end
 end

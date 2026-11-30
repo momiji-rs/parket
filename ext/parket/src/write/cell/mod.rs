@@ -77,12 +77,6 @@ pub(crate) fn init(ruby: &Ruby) -> Result<Route, Error> {
     Ok(Route::of_version(&version))
 }
 
-/// What a frame fails with that a continuation (`callcc`) brought back
-/// after the call into Ruby it was captured in had returned once
-/// already: the rows it was converting are long converted, or given up.
-pub(crate) const REENTERED: &str =
-    "writer re-entered through a continuation after the value it was reading had been read";
-
 /// What a conversion that calls Ruby keeps beside the builders, where
 /// the code that runs after its protect finds it: on the machine stack
 /// of the call that appends. A conversion calls Ruby for the values of
@@ -170,7 +164,7 @@ impl Trace {
     pub(crate) unsafe fn after(this: *mut Self, before: u64) {
         let returns = (*this).returns;
         if returns.read() != before {
-            ffi::raise_runtime_error(REENTERED);
+            ffi::raise_runtime_error(super::REENTERED);
         }
         returns.write(before.wrapping_add(1));
     }

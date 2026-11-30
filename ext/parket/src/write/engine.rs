@@ -3,6 +3,8 @@
 //! choice each makes between the two encodings a column has, the threads
 //! that encode, the splice of finished row groups into the file in their
 //! order, the waits of the thread that appends, and `Parket._write_tuning`.
+//! A file that goes to an IO is spliced into memory, which the thread that
+//! appends is woken to write out: see `sink::Spill`.
 //!
 //! The thread that appends converts with the GVL held and hands the rows
 //! over; it never holds the GVL around encoding that another thread does.
@@ -46,7 +48,7 @@ use super::{
     column::Parts,
     props::{self, Options},
     schema::{ColumnSpec, Kind, Plan},
-    sink::Sink,
+    sink::{self, Sink, Spill},
 };
 
 pub(crate) fn init(_ruby: &Ruby, module: &RModule) -> Result<(), Error> {
@@ -121,6 +123,53 @@ static INLINE_CLOSE: AtomicBool = AtomicBool::new(true);
 /// for an operating system that refuses one.
 static SPAWN: AtomicBool = AtomicBool::new(true);
 
+/// The bytes of a file that goes to an IO that an encoder thread may
+/// leave in memory before it waits for the thread that appends to write
+/// them to the IO, and the bytes from which on that thread is to write
+/// them: see `sink::Spill`. Half of the first, so that an encoder thread
+/// goes on while what it produced before is written.
+///
+/// Each write to an IO lets go of the GVL, and beside a busy thread it is
+/// a time slice until it is back: a row group written in pieces of a few
+/// kilobytes would take seconds. And the bytes on their way to an IO are
+/// held twice for a moment, here and in the String the IO is given.
+static SPILL_BYTES: AtomicUsize = AtomicUsize::new(8 << 20);
+static DRAIN_BYTES: AtomicUsize = AtomicUsize::new(4 << 20);
+
+/// A pause in the encoding of every hand-off, in milliseconds, that
+/// nothing cuts short: an encoder thread that is deep in arrow-rs when
+/// its file is given up. Only a test sets it.
+static ENCODE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Something that is to go wrong in the writers opened from now on,
+/// which only a test asks for, to stand in for a device or a thread that
+/// fails where none can be made to: see `Rigged`.
+static FAULT: AtomicUsize = AtomicUsize::new(0);
+
+/// What `FAULT` asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rigged {
+    None,
+    /// The sync of the file fails.
+    FileSync,
+    /// The sync of the directory fails, after the rename.
+    DirectorySync,
+    /// An encoder thread panics outside of every `guard`, with a
+    /// hand-off in its hands.
+    Panic,
+}
+
+impl Rigged {
+    fn current() -> Self {
+        match FAULT.load(Ordering::Relaxed) {
+            1 => Self::FileSync,
+            2 => Self::DirectorySync,
+            3 => Self::Panic,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Whether a writer opens for a column that it reads no values for, if
 /// the column has a packed form: its values can then be appended as a
 /// `Parket::Buffer` and in no other way. Off unless a test or a benchmark
@@ -167,7 +216,7 @@ enum Setting {
     Route(&'static AtomicU8),
 }
 
-static SETTINGS: [(&str, Setting); 13] = [
+static SETTINGS: [(&str, Setting); 17] = [
     ("handoff_rows", Setting::Count(&HANDOFF_ROWS)),
     ("grid_rows", Setting::Count(&GRID_ROWS)),
     ("handoff_bytes", Setting::Count(&HANDOFF_BYTES)),
@@ -181,11 +230,16 @@ static SETTINGS: [(&str, Setting); 13] = [
     ("spawn", Setting::Flag(&SPAWN)),
     ("buffers_only", Setting::Flag(&BUFFERS_ONLY)),
     ("decimal_route", Setting::Route(&DECIMAL_ROUTE)),
+    ("spill_bytes", Setting::Count(&SPILL_BYTES)),
+    ("drain_bytes", Setting::Count(&DRAIN_BYTES)),
+    ("encode_delay", Setting::Millis(&ENCODE_DELAY_MS)),
+    ("fault", Setting::Count(&FAULT)),
 ];
 
 /// `Parket._write_tuning(handoff_rows:, grid_rows:, handoff_bytes:,
 /// column_bytes:, protect:, queue_bytes:, open_groups:, encode:,
-/// sink_delay:, inline_close:, spawn:, buffers_only:, decimal_route:)`: sets the given
+/// sink_delay:, inline_close:, spawn:, buffers_only:, decimal_route:,
+/// spill_bytes:, drain_bytes:, encode_delay:, fault:)`: sets the given
 /// settings for the writers opened from now on, and returns all of them as
 /// they were before the call, as a Hash that can be passed back to restore
 /// them.
@@ -280,6 +334,14 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
         }
     }
     Ok(previous)
+}
+
+/// `SPILL_BYTES` and `DRAIN_BYTES` as they are now.
+pub(crate) fn spill_bytes() -> (usize, usize) {
+    (
+        SPILL_BYTES.load(Ordering::Relaxed),
+        DRAIN_BYTES.load(Ordering::Relaxed),
+    )
 }
 
 /// When rows are handed off, and when a row group ends: the settings
@@ -449,7 +511,8 @@ struct Shared {
     work: Condvar,
     /// Signalled for the thread that appends, when it waits: a hand-off
     /// was encoded, a row group went into the file, an encoder thread
-    /// failed or ended, or Ruby has an interrupt for it.
+    /// failed or ended, there is something for it to write to the IO, or
+    /// Ruby has an interrupt for it.
     news: Condvar,
     /// Set, under the lock, when the file is over for whatever reason. An
     /// encoder thread reads it without the lock between two hand-offs.
@@ -458,6 +521,14 @@ struct Shared {
     encode: bool,
     /// See `SINK_DELAY_MS`.
     sink_delay: Duration,
+    /// See `ENCODE_DELAY_MS`.
+    encode_delay: Duration,
+    /// See `FAULT`.
+    fault: Rigged,
+    /// The memory the file is spliced into, if it goes to an IO.
+    spill: Option<Arc<Spill>>,
+    /// Stops the sink from writing; see `Sink`.
+    dead: Arc<AtomicBool>,
 }
 
 struct State {
@@ -656,9 +727,48 @@ impl Shared {
         };
         self.work.notify_all();
         self.news.notify_all();
+        self.release();
         // Outside the lock: the threads need it to learn that they are
         // done.
         drop(scrap);
+    }
+
+    /// Lets go the encoder thread that waits for the thread that appends
+    /// to make room in the spill: the file is over, and the sink dead.
+    fn release(&self) {
+        if let Some(spill) = &self.spill {
+            spill.wake();
+        }
+    }
+
+    /// Ends the file as one that failed with `error`; see `State::fail`.
+    /// From here on the sink takes what is written to it and keeps none
+    /// of it: the thread that appends is yet to hear of the failure, and
+    /// until then nothing more of a file that is lost is to reach its
+    /// destination.
+    fn fail(&self, state: &mut State, error: ScanError) -> Scrap {
+        self.dead.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
+        self.release();
+        state.fail(error)
+    }
+
+    /// Whether there is something in the spill for the thread that
+    /// appends to write to the IO.
+    fn spilled(&self) -> bool {
+        self.spill.as_ref().is_some_and(|spill| spill.due())
+    }
+
+    /// Whether a wait for `want` is over: it is met, or the thread that
+    /// appends has something to write to the IO first.
+    fn over(&self, want: Want, state: &State) -> bool {
+        want.met(state) || self.spilled()
+    }
+
+    /// Tells the thread that appends, if it waits, to look at the spill.
+    fn ring(&self) {
+        let state = self.lock();
+        self.tell(&state);
     }
 
     /// Does what there is to do for the file, one thing after the other:
@@ -680,12 +790,16 @@ impl Shared {
                             state.spliced += 1;
                             Scrap::none()
                         }
-                        Err(error) => state.fail(error),
+                        Err(error) => self.fail(&mut state, error),
                     };
                     state = self.settle(state, scrap);
                 }
                 Found::Encode(task) => {
                     drop(state);
+                    if linger && self.fault == Rigged::Panic {
+                        // What no `guard` catches: see `Worker::drop`.
+                        panic!("an encoder thread was asked to panic");
+                    }
                     let (group, column, bytes) = (task.group, task.column, task.bytes);
                     let outcome = self.encode(task);
                     state = self.lock();
@@ -718,12 +832,12 @@ impl Shared {
                                 // Not reached: a row group stays where it
                                 // is while a thread has one of its chunks.
                                 (_, done) => {
-                                    drop(state.fail(ScanError::Format(DIED.to_owned())));
+                                    drop(self.fail(&mut state, ScanError::Format(DIED.to_owned())));
                                     done.scrap()
                                 }
                             }
                         }
-                        Err(error) => state.fail(error),
+                        Err(error) => self.fail(&mut state, error),
                     };
                     state = self.settle(state, scrap);
                 }
@@ -768,6 +882,9 @@ impl Shared {
             let Some(lane) = self.lanes.get(column) else {
                 return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
             };
+            if !self.encode_delay.is_zero() {
+                thread::sleep(self.encode_delay);
+            }
             for job in jobs {
                 // A file that is over needs none of this.
                 if self.stopped.load(Ordering::Acquire) {
@@ -798,7 +915,7 @@ impl Shared {
             return Ok(file);
         }
         let mut file = file;
-        guard(move || {
+        let file = guard(move || {
             let mut writer = file.next_row_group()?;
             for seat in group.seats {
                 let Some(chunk) = seat.chunk else {
@@ -807,8 +924,16 @@ impl Shared {
                 (*chunk).append_to_row_group(&mut writer)?;
             }
             writer.close()?;
+            // arrow-rs keeps the last kilobytes of what it writes until
+            // there are more. A row group is to be in the sink whole when
+            // it is said to be: an IO is given whole row groups.
+            file.flush().map_err(ScanError::from)?;
             Ok(file)
-        })
+        })?;
+        if let Some(spill) = &self.spill {
+            spill.group_done();
+        }
+        Ok(file)
     }
 
     /// Sleeps for the delay a test asked for, if any. `false` if the file
@@ -900,6 +1025,7 @@ impl Worker {
 
     fn run(self) {
         block_signals();
+        sink::encoder_thread();
         self.shared.work(true);
     }
 }
@@ -918,9 +1044,8 @@ impl Drop for Worker {
             // The thread that appends must then get an error, not wait
             // for a row group that will never be complete.
             if thread::panicking() {
-                let scrap = state.fail(ScanError::Format(DIED.to_owned()));
-                self.shared.stopped.store(true, Ordering::Release);
-                scrap
+                self.shared
+                    .fail(&mut state, ScanError::Format(DIED.to_owned()))
             } else {
                 Scrap::none()
             }
@@ -974,7 +1099,7 @@ impl Blocking for Waiting<'_> {
     fn block(&self) {
         let mut state = self.shared.lock();
         state.waiting = true;
-        while !(mem::take(&mut state.interrupted) || self.want.met(&state)) {
+        while !(mem::take(&mut state.interrupted) || self.shared.over(self.want, &state)) {
             state = wait(&self.shared.news, state);
         }
         state.waiting = false;
@@ -1006,13 +1131,14 @@ impl Blocking for Leaving<'_> {
 }
 
 impl Shared {
-    /// Waits, with the GVL held, until `want` is met or until `until`.
-    /// Whether it is met.
+    /// Waits, with the GVL held, until `want` is met or there is
+    /// something to write to the IO, or until `until`. Whether the wait
+    /// is over for one of the two.
     fn linger(&self, want: Want, until: Instant) -> bool {
         let mut state = self.lock();
         state.waiting = true;
         let met = loop {
-            if want.met(&state) {
+            if self.over(want, &state) {
                 break true;
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -1052,6 +1178,19 @@ impl Shared {
     }
 }
 
+/// How a wait of the thread that appends ended.
+pub(crate) enum Waited {
+    /// What was waited for is there.
+    Met,
+    /// There is something to write to the IO, which is the caller's to
+    /// do: `write` is Ruby code. The wait is to be made again after.
+    Drain,
+    /// Nothing is known: the wait is to be made again. It was made with
+    /// the GVL released, and Ruby may have run code when it was taken
+    /// back, so the engine is not looked at again from here.
+    Again,
+}
+
 /// Why a wait of the thread that appends ended without what it was for.
 pub(crate) enum Halt {
     /// An encoder thread, or the sink, failed. The file is lost.
@@ -1089,10 +1228,57 @@ pub(crate) struct Engine {
     held: Duration,
     /// The file writer, from when the footer is written.
     finished: Option<SerializedFileWriter<Sink>>,
+    /// The bytes of the file before its footer, once that is written.
+    body: u64,
     /// Stops the sink from writing; see `Sink`.
     dead: Arc<AtomicBool>,
     /// The process that opened the file.
     pid: u32,
+}
+
+/// What ends a file from outside of every call of its writer: the same
+/// as the engine does when it is dropped, for a writer that cannot be
+/// asked for its engine. See `Writer::breach`.
+pub(crate) struct Switch {
+    shared: Arc<Shared>,
+    pid: u32,
+}
+
+impl Switch {
+    /// Whether this process is the one that opened the file.
+    pub(crate) fn ours(&self) -> bool {
+        process::id() == self.pid
+    }
+
+    /// Ends the file: the sink writes nothing more, and the encoder
+    /// threads are told. Neither waits for them nor calls Ruby.
+    pub(crate) fn off(&self) {
+        // In a forked child the file is not this process's to end, and
+        // a lock may be held by a thread that does not exist here.
+        if process::id() != self.pid {
+            return;
+        }
+        self.shared.dead.store(true, Ordering::Release);
+        self.shared.cancel();
+    }
+}
+
+/// The sync of a file, as a wait with the GVL released.
+struct Syncing<'a> {
+    sink: &'a Sink,
+    /// How it went, once it was made.
+    outcome: Mutex<Option<io::Result<()>>>,
+}
+
+impl Blocking for Syncing<'_> {
+    fn block(&self) {
+        let outcome = self.sink.sync();
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    }
+
+    fn unblock(&self) {
+        // Nothing cuts a sync short.
+    }
 }
 
 impl Drop for Engine {
@@ -1131,6 +1317,7 @@ impl Engine {
     ) -> Result<Self, ScanError> {
         guard(|| {
             let dead = sink.dead();
+            let spill = sink.spilled().cloned();
             let (with_dictionary, without) = options.properties(columns);
             let file =
                 SerializedFileWriter::new(sink, Arc::clone(&plan.root), Arc::new(with_dictionary))?;
@@ -1180,7 +1367,21 @@ impl Engine {
                 stopped: AtomicBool::new(false),
                 encode: ENCODE.load(Ordering::Relaxed),
                 sink_delay: Duration::from_millis(SINK_DELAY_MS.load(Ordering::Relaxed)),
+                encode_delay: Duration::from_millis(ENCODE_DELAY_MS.load(Ordering::Relaxed)),
+                fault: Rigged::current(),
+                spill,
+                dead: Arc::clone(&dead),
             });
+            if let Some(spill) = &shared.spill {
+                // Weak: the spill is held by the file writer, which the
+                // state it would hold on to holds.
+                let waiter = Arc::downgrade(&shared);
+                spill.set_bell(Box::new(move || {
+                    if let Some(shared) = waiter.upgrade() {
+                        shared.ring();
+                    }
+                }));
+            }
             let open_groups = OPEN_GROUPS.load(Ordering::Relaxed).max(1);
             Ok(Self {
                 shared,
@@ -1197,6 +1398,7 @@ impl Engine {
                 hold: pipeline::hold(),
                 held: Duration::ZERO,
                 finished: None,
+                body: 0,
                 dead,
                 pid: process::id(),
             })
@@ -1209,9 +1411,48 @@ impl Engine {
         (process::id() != self.pid).then_some(self.pid)
     }
 
-    /// The file the bytes went to, once the footer is written.
+    /// The file the bytes went to, if they went to one, once the footer
+    /// is written.
     pub(crate) fn file(&self) -> Option<&File> {
-        self.finished.as_ref().map(|file| file.inner().file())
+        self.finished.as_ref().and_then(|file| file.inner().file())
+    }
+
+    /// What ends the file without the engine; see `Switch`.
+    pub(crate) fn switch(&self) -> Switch {
+        Switch {
+            shared: Arc::clone(&self.shared),
+            pid: self.pid,
+        }
+    }
+
+    /// Whether the file goes to an IO, and there is something of it for
+    /// the thread that appends to write there now.
+    pub(crate) fn spilled(&self) -> bool {
+        self.shared.spilled()
+    }
+
+    /// Moves what the file has for an IO into `into`, which is empty.
+    /// Whether there was anything. `delivered` is to follow once it is
+    /// written; see `sink::Spill`.
+    pub(crate) fn take_spilled(&self, into: &mut Vec<u8>) -> bool {
+        self.shared
+            .spill
+            .as_ref()
+            .is_some_and(|spill| spill.take(into))
+    }
+
+    pub(crate) fn delivered(&self) {
+        if let Some(spill) = &self.shared.spill {
+            spill.delivered();
+        }
+    }
+
+    /// The most bytes an IO is given in one call.
+    pub(crate) fn piece(&self) -> usize {
+        self.shared
+            .spill
+            .as_ref()
+            .map_or(usize::MAX, |spill| spill.piece())
     }
 
     /// Waits until there is room for the next hand-off: until fewer raw
@@ -1219,7 +1460,7 @@ impl Engine {
     /// hand-off opens a row group, until fewer row groups than may be are
     /// waiting to go into the file. An `Ok` means the hand-off can be
     /// made; nothing was changed either way.
-    pub(crate) fn make_room(&mut self, ruby: &Ruby) -> Result<(), Halt> {
+    pub(crate) fn make_room(&mut self, ruby: &Ruby) -> Result<Waited, Halt> {
         let want = Want::Room {
             queue: self.queue_bytes,
             opens: (!self.open).then_some(self.opened),
@@ -1230,14 +1471,16 @@ impl Engine {
 
     /// Waits until every row group that was opened is in the file. The
     /// last of them has to be ended first.
-    pub(crate) fn drain(&mut self, ruby: &Ruby) -> Result<(), Halt> {
+    pub(crate) fn await_groups(&mut self, ruby: &Ruby) -> Result<Waited, Halt> {
         let want = Want::Spliced {
             opened: self.opened,
         };
         self.wait(ruby, want)
     }
 
-    /// Waits until `want` is met.
+    /// Waits until `want` is met, or until there is something else for
+    /// the caller to do first; see `Waited`. The caller makes the wait
+    /// again for as long as it is not `Met`.
     ///
     /// A wait starts with the GVL held: giving it up costs nothing while
     /// no other Ruby thread wants it, and a whole time slice, about
@@ -1252,36 +1495,43 @@ impl Engine {
     ///
     /// A wait with the GVL released ends when Ruby has an interrupt for
     /// this thread. One that is to be acted on now comes back as
-    /// `Halt::Raised`; one that Ruby defers leaves the wait to go on.
-    fn wait(&mut self, ruby: &Ruby, want: Want) -> Result<(), Halt> {
-        loop {
-            {
-                let mut state = self.shared.lock();
-                if let Some(error) = state.error.take() {
-                    return Err(Halt::Failed(error));
-                }
-                if state.stopped {
-                    return Err(Halt::Failed(ScanError::Format(STOPPED.to_owned())));
-                }
-                if want.met(&state) {
-                    return Ok(());
-                }
+    /// `Halt::Raised`; one that Ruby defers leaves the wait to be made
+    /// again. Either way nothing of the engine is touched once the GVL
+    /// is back: what Ruby runs then may be a continuation that brings
+    /// this frame back long after the engine is gone, and the caller is
+    /// the one who can tell.
+    fn wait(&mut self, ruby: &Ruby, want: Want) -> Result<Waited, Halt> {
+        {
+            let mut state = self.shared.lock();
+            if let Some(error) = state.error.take() {
+                return Err(Halt::Failed(error));
             }
-            if self.held < self.hold {
-                let started = Instant::now();
-                let met = self.shared.linger(want, started + (self.hold - self.held));
-                self.held += started.elapsed();
-                if met {
-                    continue;
-                }
+            if state.stopped {
+                return Err(Halt::Failed(ScanError::Format(STOPPED.to_owned())));
             }
-            let waiting = Waiting {
-                shared: &self.shared,
-                want,
-            };
-            let outcome = gvl::without_gvl(ruby, &waiting);
-            self.held = Duration::ZERO;
-            outcome.map_err(Halt::Raised)?;
+            if want.met(&state) {
+                return Ok(Waited::Met);
+            }
+            if self.shared.spilled() {
+                return Ok(Waited::Drain);
+            }
+        }
+        if self.held < self.hold {
+            let started = Instant::now();
+            let over = self.shared.linger(want, started + (self.hold - self.held));
+            self.held += started.elapsed();
+            if over {
+                return Ok(Waited::Again);
+            }
+        }
+        self.held = Duration::ZERO;
+        let waiting = Waiting {
+            shared: &self.shared,
+            want,
+        };
+        match gvl::without_gvl(ruby, &waiting) {
+            Ok(()) => Ok(Waited::Again),
+            Err(error) => Err(Halt::Raised(error)),
         }
     }
 
@@ -1449,13 +1699,63 @@ impl Engine {
             return Err(ScanError::Format(NO_FILE.to_owned()));
         };
         let file = self.finished.insert(file);
+        let body = &mut self.body;
         guard(|| {
+            // Every row group is in the sink: a File the caller gave
+            // must hold them and nothing else, or it gets no footer.
+            file.flush().map_err(ScanError::from)?;
+            *body = file.bytes_written() as u64;
+            file.inner().intact(*body).map_err(ScanError::from)?;
             for (key, value) in pairs {
                 file.append_key_value_metadata(KeyValue::new(key, value));
             }
             let metadata = file.finish()?;
             Ok((metadata, file.bytes_written() as u64))
         })
+    }
+
+    /// Has the operating system write the file, whose footer is written,
+    /// to the device, with the GVL released: a sync takes milliseconds
+    /// at best.
+    ///
+    /// Ruby acts on no interrupt here. The file is complete, and what a
+    /// File the caller gave holds cannot be taken back: an exception
+    /// from here would leave a complete file behind a `close` that
+    /// raised. An interrupt waits for the `close` to return; one that
+    /// is waiting already has Ruby refuse to let go of the GVL, and the
+    /// sync is then made with it held.
+    pub(crate) fn sync(&mut self, ruby: &Ruby) -> Result<(), ScanError> {
+        let Some(file) = self.finished.as_ref() else {
+            return Err(ScanError::Format(NO_FILE.to_owned()));
+        };
+        if self.shared.fault == Rigged::FileSync {
+            return Err(io::Error::from_raw_os_error(libc::EIO).into());
+        }
+        let syncing = Syncing {
+            sink: file.inner(),
+            outcome: Mutex::new(None),
+        };
+        gvl::without_gvl_or_interrupts(ruby, &syncing);
+        let made = syncing
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Ok(made.unwrap_or_else(|| file.inner().sync())?)
+    }
+
+    /// Whether the sync of the directory is to fail; see `FAULT`.
+    pub(crate) fn directory_fault(&self) -> bool {
+        self.shared.fault == Rigged::DirectorySync
+    }
+
+    /// Takes the footer off a File the caller gave again: for a write
+    /// that fails after the footer, whose file is not to pass for a
+    /// complete one.
+    pub(crate) fn unfooter(&self) {
+        if let Some(file) = &self.finished {
+            file.inner().cut(self.body);
+        }
     }
 
     /// Ends the file for its encoder threads and waits, within limits,

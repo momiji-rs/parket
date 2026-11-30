@@ -772,7 +772,7 @@ impl Call<'_> {
         match self.core().convert(ruby, source, rows) {
             Ok(converted) => Ok(converted),
             Err(Halted::Raised(error)) => Err(error),
-            Err(Halted::Stale) => Err(self.resumed(ruby)),
+            Err(Halted::Stale) => Err(self.stale(ruby)),
         }
     }
 }

@@ -24,20 +24,20 @@ use magnus::{
 };
 use rb_sys::{
     rb_absint_size, rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values,
-    rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_big2str, rb_cTime,
-    rb_check_funcall, rb_class_name, rb_data_type_t, rb_eRuntimeError, rb_enc_from_index,
+    rb_ary_push, rb_ary_resize, rb_ary_store, rb_ascii8bit_encoding, rb_attr_get, rb_big2str,
+    rb_cTime, rb_check_funcall, rb_class_name, rb_data_type_t, rb_eRuntimeError, rb_enc_from_index,
     rb_enc_get, rb_enc_get_index, rb_enc_interned_str, rb_enc_str_coderange, rb_enc_str_new,
     rb_exc_new, rb_exc_new_str, rb_exc_raise, rb_extend_object, rb_float_value, rb_funcallv,
     rb_gc_mark, rb_hash_aset, rb_hash_bulk_insert, rb_hash_foreach, rb_hash_lookup2,
     rb_hash_new_capa, rb_id2sym, rb_integer_pack, rb_intern2, rb_ivar_get, rb_ivar_set, rb_ll2inum,
-    rb_obj_class, rb_obj_freeze, rb_obj_freeze_inline, rb_obj_is_kind_of, rb_str_intern,
-    rb_str_new, rb_sym2str, rb_syserr_new_str, rb_time_timespec, rb_time_timespec_new,
-    rb_time_utc_offset, rb_typeddata_is_kind_of, rb_ull2inum, rb_utf8_encindex, rb_utf8_encoding,
-    rb_utf8_str_new, rb_yield, ruby_coderange_type, ruby_stack_check, ruby_value_type,
-    special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse, Qnil, Qtrue, Qundef, ENCODING_GET,
-    FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP, INTEGER_PACK_LITTLE_ENDIAN, LONG2FIX,
-    RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P, RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE, RSTRING_LEN,
-    RSTRING_PTR, RTYPEDDATA_GET_DATA,
+    rb_obj_class, rb_obj_freeze, rb_obj_freeze_inline, rb_obj_frozen_p, rb_obj_is_kind_of,
+    rb_str_intern, rb_str_new, rb_str_resize, rb_sym2str, rb_syserr_new_str, rb_time_timespec,
+    rb_time_timespec_new, rb_time_utc_offset, rb_typeddata_is_kind_of, rb_ull2inum,
+    rb_utf8_encindex, rb_utf8_encoding, rb_utf8_str_new, rb_yield, ruby_coderange_type,
+    ruby_stack_check, ruby_value_type, special_consts::FIXNUM_MAX, st_retval, timespec, Qfalse,
+    Qnil, Qtrue, Qundef, ENCODING_GET, FIXABLE, FIXNUM_P, FLONUM_P, INTEGER_PACK_2COMP,
+    INTEGER_PACK_LITTLE_ENDIAN, LONG2FIX, RARRAY_CONST_PTR, RARRAY_LEN, RB_FLOAT_TYPE_P,
+    RB_SYMBOL_P, RB_TYPE_P, RHASH_SIZE, RSTRING_LEN, RSTRING_PTR, RTYPEDDATA_GET_DATA,
 };
 
 pub(crate) use rb_sys::{ID, VALUE};
@@ -1249,4 +1249,79 @@ pub(crate) fn printed(_ruby: &Ruby, value: VALUE, method: ID) -> Option<String> 
     // alive; the call runs under protect, in a closure that captures a
     // VALUE and a number, and what it returns is read at once.
     unsafe { text_of(protect(|| call0_by(value, method))) }
+}
+
+/// Calls the method `write` (its ID) of `io` with a new binary String
+/// that holds a copy of the `len` bytes at `bytes`, and returns what the
+/// method returns. A copy, because whoever is given the String may keep
+/// it: it must not be memory that the writer goes on to reuse.
+///
+/// With `consumes`, the method is one that is known to be done with the
+/// String when it returns, and the String is emptied then: its bytes are
+/// freed at once, where they would wait for the collector otherwise.
+/// Emptying a String is safe whatever became of it, also if the method
+/// kept it after all; one that it froze is left as it is.
+///
+/// The method is Ruby code as far as the caller can tell. It may raise,
+/// be interrupted, call the writer, and capture a continuation that
+/// returns from this call a second time: the caller looks at its own
+/// state before it looks at anything else when this returns.
+///
+/// SAFETY: `io` is alive, and stays where it is: the writer's mark hook
+/// reports it. `bytes` points to `len` bytes that nothing frees, moves or
+/// writes to before the String is made, which is before any Ruby code
+/// runs. The call runs under protect, in a closure that captures a
+/// VALUE, an ID, a pointer and a length: a jump out of it skips no
+/// destructor.
+pub(crate) unsafe fn io_write(
+    _ruby: &Ruby,
+    io: VALUE,
+    write: ID,
+    bytes: *const u8,
+    len: usize,
+    consumes: bool,
+) -> Result<VALUE, Error> {
+    protect(|| {
+        let string = rb_str_new(bytes.cast::<c_char>(), c_len(len));
+        // The String is an argument of the call, read through a pointer
+        // to this frame: on the machine stack for as long as the call.
+        let returned = call(io, write, string);
+        if consumes && rb_obj_frozen_p(string) != TRUE {
+            rb_str_resize(string, 0);
+        }
+        returned
+    })
+}
+
+/// The most characters of an exception's message that `raised_text`
+/// repeats.
+const MOST_MESSAGE_CHARS: usize = 200;
+
+/// What the exception `exception` says, for the text of a later error
+/// that names it: the name of its class, and its message if it was
+/// raised with a String for one. No method of the exception is called:
+/// `message` and `to_s` may be anything.
+pub(crate) fn raised_text(_ruby: &Ruby, exception: VALUE) -> String {
+    // SAFETY: `_ruby` proves the GVL is held and the caller keeps
+    // `exception` alive. The calls that allocate or intern run under
+    // protect, in closures that capture only a VALUE; what they return
+    // is read at once.
+    unsafe {
+        let class = text_of(protect(|| rb_class_name(rb_obj_class(exception))));
+        // Where `Exception#initialize` keeps the message it is given.
+        let message = text_of(protect(|| {
+            rb_attr_get(exception, rb_intern2(char_ptr(b"mesg"), 4))
+        }));
+        let class = class.unwrap_or_else(|| "an exception".to_owned());
+        match message {
+            Some(message) if !message.is_empty() => {
+                let mut short: String = message.chars().take(MOST_MESSAGE_CHARS).collect();
+                if short.len() < message.len() {
+                    short.push('…');
+                }
+                format!("{class}: {short}")
+            }
+            _ => class,
+        }
+    }
 }

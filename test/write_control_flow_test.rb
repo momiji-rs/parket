@@ -2,16 +2,14 @@
 
 require "test_helper"
 require "fileutils"
-require "pathname"
-require "stringio"
-require "tempfile"
 require "timeout"
 require "tmpdir"
 
 # The life of a writer: what Parket.write returns and when the file
 # appears, every way of leaving its block and what each leaves behind,
-# close and abort, the file under its temporary name, and a writer that
-# fails, is forgotten, or is used from two places at once.
+# close and abort, its encoder threads, and a writer that is used from two
+# places at once. Where a file goes is in write_sink_test.rb, and a writer
+# that fails or is forgotten in write_failure_test.rb.
 class WriteControlFlowTest < Minitest::Test
   SCHEMA = { id: "int64 not null", name: :string }.freeze
   ROWS = Array.new(10) { |index| [index, "name-#{index}"] }.freeze
@@ -454,209 +452,7 @@ class WriteControlFlowTest < Minitest::Test
     assert_raises(NoMethodError) { Parket._write_tuning }
   end
 
-  # --- the file under its temporary name -------------------------------
-
-  def test_the_file_is_written_under_another_name_that_no_listing_of_parquet_files_matches
-    Parket.write(@out, schema: SCHEMA) do |w|
-      w.append_rows(ROWS)
-      stage = files
-
-      assert_equal 1, stage.size
-      assert_match STAGE, stage[0]
-      assert_equal Process.pid, stage[0][STAGE, 1].to_i
-      assert_empty Dir.glob("*.parquet", base: @dir)
-      assert_empty Dir.glob("**/*.parquet", base: @dir)
-      assert_empty Dir.glob("*", base: @dir)
-      assert_empty Dir[File.join(@dir, "*.parquet")]
-      refute(stage.any? { |name| File.fnmatch("*.parquet", name, File::FNM_DOTMATCH) })
-    end
-
-    assert_equal ["out.parquet"], files
-    assert_equal ["out.parquet"], Dir.glob("*.parquet", base: @dir)
-  end
-
-  def test_two_writers_of_one_destination_have_two_stages
-    first = Parket.write(@out, schema: SCHEMA)
-    second = Parket.write(@out, schema: SCHEMA)
-
-    assert_equal 2, files.grep(STAGE).size
-    first << [1, "first"]
-    second << [2, "second"]
-    first.close
-
-    assert_equal [[1, "first"]], read_rows
-    second.close
-
-    assert_equal [[2, "second"]], read_rows
-    assert_equal ["out.parquet"], files
-  end
-
-  # A name too long to add to is staged under a short one.
-  def test_a_long_name_is_staged_under_a_short_one
-    long = File.join(@dir, "#{"n" * 240}.parquet")
-    Parket.write(long, schema: SCHEMA) do |w|
-      w << ROWS[0]
-
-      assert_equal 1, files.size
-      assert_match(/\A\.parket\.#{Process.pid}\.\d+\.tmp\z/, files[0])
-    end
-
-    assert_equal [File.basename(long)], files
-    assert_equal [ROWS[0]], read_rows(long)
-  end
-
-  def test_a_new_file_has_the_mode_of_any_new_file
-    Parket.write(@out, schema: SCHEMA) { |w| w << ROWS[0] }
-
-    assert_equal 0o666 & ~File.umask, File.stat(@out).mode & 0o777
-  end
-
-  # A file that is there is replaced when the new one is complete, not
-  # before, and the new one takes over its mode.
-  def test_a_file_that_was_there_is_replaced_at_close_and_its_mode_kept
-    [0o600, 0o644, 0o444].each do |mode|
-      Parket.write(@out, schema: SCHEMA) { |w| w << [0, "old"] }
-      File.chmod(mode, @out)
-      Parket.write(@out, schema: SCHEMA) do |w|
-        w.append_rows(ROWS)
-
-        assert_equal [[0, "old"]], read_rows
-      end
-
-      assert_equal ROWS, read_rows
-      assert_equal mode, File.stat(@out).mode & 0o777
-      assert_equal ["out.parquet"], files
-      File.chmod(0o644, @out)
-    end
-  end
-
-  # A reader that has the old file open goes on reading the old file.
-  def test_a_reader_of_the_replaced_file_keeps_its_file
-    Parket.write(@out, schema: SCHEMA) { |w| w << [0, "old"] }
-    Parket.open(@out) do |f|
-      Parket.write(@out, schema: SCHEMA) { |w| w.append_rows(ROWS) }
-
-      assert_equal [[0, "old"]], f.each_row(as: :array).to_a
-    end
-    assert_equal ROWS, read_rows
-  end
-
-  def test_a_destination_that_is_a_symbolic_link_is_followed
-    target = File.join(@dir, "target.parquet")
-    Dir.mkdir(File.join(@dir, "links"))
-    absolute = File.join(@dir, "links", "absolute.parquet")
-    relative = File.join(@dir, "links", "relative.parquet")
-    chained = File.join(@dir, "links", "chained.parquet")
-    File.symlink(target, absolute)
-    File.symlink("../target.parquet", relative)
-    File.symlink("relative.parquet", chained)
-    [absolute, relative, chained].each_with_index do |link, index|
-      file = Parket.write(link, schema: SCHEMA) do |w|
-        w << [index, "through a link"]
-
-        assert_equal 1, files.grep(/\A\.target\.parquet\.\d+\.\d+\.tmp\z/).size
-      end
-
-      assert_equal link, file.path
-      assert File.symlink?(link)
-      refute File.symlink?(target)
-      assert_equal [[index, "through a link"]], read_rows(target)
-      assert_equal %w[links target.parquet], files
-      assert_equal 3, Dir.children(File.join(@dir, "links")).size
-    end
-  end
-
-  def test_a_link_to_nothing_is_written_through
-    link = File.join(@dir, "link.parquet")
-    File.symlink("missing.parquet", link)
-    Parket.write(link, schema: SCHEMA) { |w| w << ROWS[0] }
-
-    assert File.symlink?(link)
-    assert_equal [ROWS[0]], read_rows(File.join(@dir, "missing.parquet"))
-  end
-
-  # --- destinations ----------------------------------------------------
-
-  def test_a_pathname_is_a_path
-    file = Parket.write(Pathname.new(@out), schema: SCHEMA) { |w| w << ROWS[0] }
-
-    assert_equal @out, file.path
-    assert_instance_of String, file.path
-    assert_equal [ROWS[0]], read_rows
-  end
-
-  def test_a_path_is_taken_as_its_bytes_and_copied
-    path = +File.join(@dir, "名前 🦀.parquet")
-    writer = Parket.write(path, schema: SCHEMA)
-    path << "changed"
-    writer << ROWS[0]
-    writer.close
-
-    assert_equal ["名前 🦀.parquet"], files
-    assert_equal File.join(@dir, "名前 🦀.parquet"), writer.path
-    assert_equal Encoding::UTF_8, writer.path.encoding
-  end
-
-  def test_a_relative_path
-    Dir.chdir(@dir) do
-      Parket.write("relative.parquet", schema: SCHEMA) do |w|
-        w << ROWS[0]
-
-        assert_equal 1, files.grep(/\A\.relative\.parquet\.\d+\.\d+\.tmp\z/).size
-      end
-    end
-
-    assert_equal ["relative.parquet"], files
-  end
-
-  def test_a_directory_that_does_not_exist
-    missing = File.join(@dir, "missing", "out.parquet")
-    error = assert_raises(Errno::ENOENT) { Parket.write(missing, schema: SCHEMA) { flunk "the block ran" } }
-
-    assert_equal "No such file or directory - #{missing}", error.message
-    assert_empty files
-  end
-
-  def test_a_destination_that_is_a_directory
-    [@dir, "#{@dir}/", File.join(@dir, "."), File.join(@dir, "sub", "..")].each do |directory|
-      Dir.mkdir(File.join(@dir, "sub")) unless Dir.exist?(File.join(@dir, "sub"))
-      error = assert_raises(Errno::EISDIR) { Parket.write(directory, schema: SCHEMA) { flunk "the block ran" } }
-
-      assert_equal "Is a directory - #{directory}", error.message
-      assert_equal ["sub"], files
-    end
-  end
-
-  def test_a_destination_that_is_no_path
-    {
-      nil => "NilClass", 5 => "Integer", :sym => "Symbol", ["a"] => "Array", StringIO.new => "StringIO",
-      $stdout => "IO", Object.new => "Object"
-    }.each do |destination, name|
-      error = assert_raises(TypeError) { Parket.write(destination, schema: SCHEMA) { flunk "the block ran" } }
-
-      assert_equal "cannot write to #{name}: expected a String path or an object that responds to to_path",
-                   error.message
-    end
-    File.open(File.join(@dir, "held"), "w") do |file|
-      assert_raises(TypeError) { Parket.write(file, schema: SCHEMA) }
-    end
-    Tempfile.create("parket", @dir) do |file|
-      assert_raises(TypeError) { Parket.write(file, schema: SCHEMA) }
-    end
-    # A File behind a delegator, which has a path and is no path.
-    held = Tempfile.new("parket", @dir)
-    error = assert_raises(TypeError) { Parket.write(held, schema: SCHEMA) }
-
-    assert_equal "cannot write to Tempfile: expected a String path or an object that responds to to_path",
-                 error.message
-    assert_equal 0, File.size(held.path)
-    held.close!
-    assert_raises(TypeError) { Parket.write(BasicObject.new, schema: SCHEMA) }
-    assert_equal "path contains a null byte",
-                 assert_raises(ArgumentError) { Parket.write("#{@out}\0x", schema: SCHEMA) }.message
-    assert_raises(ArgumentError) { Parket.write(schema: SCHEMA) }
-    assert_empty files - ["held"]
-  end
+  # --- what a writer is opened with ------------------------------------
 
   def test_a_file_cannot_be_written_without_a_schema
     assert_equal "missing keyword: :schema", assert_raises(ArgumentError) { Parket.write(@out) }.message
@@ -685,118 +481,6 @@ class WriteControlFlowTest < Minitest::Test
       assert_equal %(column "value": #{type.inspect}: parket cannot write #{kind} columns), error.message
       assert_empty files
     end
-  end
-
-  # --- a writer nobody closed ------------------------------------------
-
-  # The GC gives the file of a forgotten writer up: it removes what was
-  # written, and never completes it.
-  def test_a_writer_that_is_collected_leaves_nothing
-    Thread.new do
-      20.times do
-        writer = Parket.write(@out, schema: SCHEMA)
-        writer.append_rows(ROWS)
-      end
-    end.join
-
-    assert_operator files.grep(STAGE).size, :>, 0
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
-    GC.start while files.any? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
-
-    assert_empty files
-  end
-
-  def test_a_process_that_exits_with_an_open_writer_leaves_nothing
-    script = <<~'RUBY'
-      require "parket"
-      writer = Parket.write(ARGV[0], schema: { id: :int64 }, row_group_rows: 100)
-      writer.append_rows(Array.new(1000) { |index| [index] })
-      puts Dir.children(File.dirname(ARGV[0])).size
-    RUBY
-    output, status = run_ruby(script, @out)
-
-    assert_predicate status, :success?, output
-    assert_equal "1\n", output
-    assert_empty files
-  end
-
-  # --- a writer that fails ---------------------------------------------
-
-  # A file that may not grow past a limit: the error is raised once, as
-  # what it is, and after that the writer says what happened to it.
-  def test_a_write_that_fails_is_raised_once_and_leaves_nothing
-    script = <<~'RUBY'
-      require "parket"
-      out = ARGV[0]
-      Signal.trap("XFSZ", "IGNORE")
-      Process.setrlimit(Process::RLIMIT_FSIZE, 64 * 1024)
-      rows = Array.new(20_000) { |index| [index, "name-#{index}-#{index.hash}"] }
-      writer = Parket.write(out, schema: { id: "int64 not null", name: :string }, compression: :uncompressed,
-                                 threads: Integer(ARGV[1]))
-      begin
-        10.times { writer.append_rows(rows) }
-        writer.close
-        puts "no error"
-      rescue SystemCallError => error
-        puts error.class, error.message == "File too large - #{out}"
-      end
-      puts writer.closed?, writer.num_rows.positive?, writer.inspect.end_with?("(failed)>")
-      [-> { writer << [1, "a"] }, -> { writer.append_rows(rows) }, -> { writer.append_batch([[1], ["a"]]) },
-       -> { writer.close }].each do |call|
-        call.call
-        puts "no error"
-      rescue Parket::ClosedError => error
-        puts error.message
-      end
-      p writer.abort
-      puts Dir.children(File.dirname(out)).inspect, Parket.__send__(:_live_workers)
-    RUBY
-    # Whoever writes the row group that does not fit, the thread that
-    # appends or an encoder thread, the error is the one of the file,
-    # raised by the append or the close that comes next.
-    [0, 1, 4].each do |threads|
-      output, status = run_ruby(script, @out, threads)
-
-      assert_predicate status, :success?, output
-      failed = "writer failed: Errno::EFBIG: File too large (os error 27)"
-      assert_equal ["Errno::EFBIG", "true", "true", "true", "true", failed, failed, failed, failed, "nil", "[]", "0"],
-                   output.lines(chomp: true), "#{threads} threads"
-    end
-  end
-
-  def test_the_block_form_of_a_write_that_fails
-    script = <<~'RUBY'
-      require "parket"
-      Signal.trap("XFSZ", "IGNORE")
-      Process.setrlimit(Process::RLIMIT_FSIZE, 64 * 1024)
-      rows = Array.new(20_000) { |index| [index, "name-#{index}-#{index.hash}"] }
-      begin
-        Parket.write(ARGV[0], schema: { id: "int64 not null", name: :string }, row_group_rows: 1_000_000) do |w|
-          w.append_rows(rows)
-        end
-        puts "no error"
-      rescue SystemCallError => error
-        puts error.class
-      end
-      puts Dir.children(File.dirname(ARGV[0])).inspect
-    RUBY
-    output, status = run_ruby(script, @out)
-
-    assert_predicate status, :success?, output
-    assert_equal %w[Errno::EFBIG []], output.lines(chomp: true)
-  end
-
-  def test_a_destination_that_became_a_directory
-    writer = Parket.write(@out, schema: SCHEMA)
-    writer.append_rows(ROWS)
-    Dir.mkdir(@out)
-    error = assert_raises(SystemCallError) { writer.close }
-
-    assert_includes [Errno::EISDIR, Errno::ENOTEMPTY, Errno::EEXIST], error.class
-    assert_predicate writer, :closed?
-    assert_match(/\Awriter failed: Errno::E\w+: /, assert_raises(Parket::ClosedError) { writer.close }.message)
-    assert_equal ["out.parquet"], files
-    assert File.directory?(@out)
   end
 
   # --- encoder threads -------------------------------------------------
@@ -898,6 +582,9 @@ class WriteControlFlowTest < Minitest::Test
   # it is in use, and whoever only looks gets an answer.
   def test_a_writer_that_waits_is_in_use_and_answers
     rows = Array.new(40) { |index| [index, "name-#{index}"] }
+    # Which hand-off waits goes by the thread that appends being quicker
+    # than the thread that encodes.
+    gc_stress_off
     with_tuning(handoff_rows: 4, sink_delay: 3000, queue_bytes: 1, inline_close: true) do
       writer = nil
       thread = Thread.new do
@@ -960,88 +647,6 @@ class WriteControlFlowTest < Minitest::Test
       assert(seen.all? { |count, *rest| count.is_a?(Integer) && rest[0, 4] == [false, @out, 2, { "k" => "v" }] })
       assert(seen.all? { |count, *, inspect| inspect == "#<Parket::Writer path=#{@out.inspect} rows=#{count}>" })
       assert_equal seen.map(&:first).sort, seen.map(&:first)
-    end
-  end
-
-  # A second thread that appends while a call is under way is told that
-  # the writer is in use, and the call goes on. Between two calls its
-  # append goes through like any other.
-  def test_a_second_thread_cannot_append_to_a_writer_that_is_in_a_call
-    rows = Array.new(20_000) { |index| [index, "name-#{index}"] }
-    with_tuning(handoff_rows: 64) do
-      writer = Parket.write(@out, schema: SCHEMA)
-      done = false
-      refused = []
-      added = 0
-      intruder = Thread.new do
-        calls = [-> { writer << [-1, "intruder"] }, -> { writer.append_rows([[-1, "intruder"]]) },
-                 -> { writer.append_batch([[-1], ["intruder"]]) }]
-        until done
-          calls.each do |call|
-            call.call
-            added += 1
-          rescue Parket::Error => error
-            refused << error
-          end
-          Thread.pass
-        end
-      end
-      appended = 0
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
-      until refused.size >= 3
-        flunk "no thread got a turn during an append" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        writer.append_rows(rows)
-        appended += rows.size
-      end
-      done = true
-      intruder.join
-
-      assert_equal ["writer is in use"], refused.map(&:message).uniq
-      assert_equal [Parket::Error], refused.map(&:class).uniq
-      assert_equal appended + added, writer.close.num_rows
-      Parket.open(@out) { |f| assert_equal added, f.column("id").to_a.count(-1) }
-    end
-  end
-
-  # Ruby code that runs inside an append, here a signal handler, finds
-  # the writer in use whatever it asks of it but to look.
-  def test_a_call_made_from_inside_an_append_finds_the_writer_in_use
-    rows = Array.new(20_000) { |index| [index, "name-#{index}"] }
-    with_tuning(handoff_rows: 64) do
-      writer = Parket.write(@out, schema: SCHEMA)
-      inside = false
-      outcomes = nil
-      previous = Signal.trap("USR1") do
-        next unless inside && outcomes.nil?
-
-        outcomes = [-> { writer << ROWS[0] }, -> { writer.append_rows(ROWS) }, -> { writer.close },
-                    -> { writer.abort }, -> { writer.num_rows.positive? }, -> { writer.closed? }].map do |call|
-          call.call
-        rescue Parket::Error => error
-          "#{error.class}: #{error.message}"
-        end
-      end
-      sender = Thread.new do
-        while outcomes.nil?
-          Process.kill("USR1", Process.pid)
-          sleep 0.002
-        end
-      end
-      appended = 0
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
-      while outcomes.nil?
-        flunk "no signal arrived during an append" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        inside = true
-        writer.append_rows(rows)
-        inside = false
-        appended += rows.size
-      end
-      sender.join
-      Signal.trap("USR1", previous || "DEFAULT")
-      in_use = "Parket::Error: writer is in use"
-
-      assert_equal [in_use, in_use, in_use, in_use, true, false], outcomes
-      assert_equal appended, writer.close.num_rows
     end
   end
 

@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "fileutils"
+require "stringio"
 require "tmpdir"
 
 # The options of Parket.write, and what the writer decides by itself: a
@@ -544,14 +545,22 @@ class WritePolicyTest < Minitest::Test
     assert_refused TypeError, "threads must be an Integer, got String", threads: "2"
   end
 
+  # Off unless asked for; what it does to each kind of destination, and
+  # when it fails, is in write_sink_test.rb.
   def test_fsync
-    Parket.write(@out, schema: SCHEMA, fsync: false) { |w| w.append_rows(ROWS) }
+    [false, true].each do |fsync|
+      Parket.write(@out, schema: SCHEMA, fsync:) { |w| w.append_rows(ROWS) }
 
-    assert_equal ROWS, read_rows
-    FileUtils.rm(@out)
-    assert_refused ArgumentError, "fsync: true is not available for a path", fsync: true
+      assert_equal ROWS, read_rows
+      FileUtils.rm(@out)
+    end
     assert_refused TypeError, "fsync must be true or false, got NilClass", fsync: nil
     assert_refused TypeError, "fsync must be true or false, got Integer", fsync: 1
+    # A File is synced, and an IO is not one that can be.
+    File.open(@out, "w") { |held| Parket.write(held, schema: SCHEMA, fsync: true) { |w| w.append_rows(ROWS) } }
+
+    assert_equal ROWS, read_rows
+    assert_raises(ArgumentError) { Parket.write(StringIO.new, schema: SCHEMA, fsync: true) { flunk "the block ran" } }
   end
 
   def test_bad_metadata
@@ -598,7 +607,8 @@ class WritePolicyTest < Minitest::Test
   # bigdecimal that is loaded.
   TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
              queue_bytes: 8 << 20, open_groups: 4, encode: true, sink_delay: 0, inline_close: true, spawn: true,
-             buffers_only: false, decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent }.freeze
+             buffers_only: false, decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent,
+             spill_bytes: 8 << 20, drain_bytes: 4 << 20, encode_delay: 0, fault: 0 }.freeze
 
   def test_write_tuning_returns_what_it_replaced
     before = Parket.__send__(:_write_tuning)

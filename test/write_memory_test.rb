@@ -5,10 +5,11 @@ require "fileutils"
 require "tmpdir"
 
 # What a writer holds in memory does not grow with the file. The rows
-# that are not handed off yet, the rows that are not encoded yet, and at
-# most four row groups that are encoded and not in the file yet: each is
-# held to a size, so the whole is, however much is written and however
-# slowly the file takes it.
+# that are not handed off yet, the rows that are not encoded yet, at most
+# four row groups that are encoded and not in the file yet, and of a file
+# that goes to an IO the megabytes on their way there: each is held to a
+# size, so the whole is, however much is written and however slowly the
+# file, or the IO, takes it.
 #
 # Each write runs in a process of its own, which reports the most memory
 # it ever held before the write and after it.
@@ -24,8 +25,11 @@ class WriteMemoryTest < Minitest::Test
   end
 
   # ARGV: the file, the way of appending ("push", "rows" or "batch"), the
-  # number of rows, the bytes of a row group, and the milliseconds a row
-  # group takes to go into the file.
+  # number of rows, the bytes of a row group, the milliseconds a row
+  # group takes to go into the file, and what the writer is given: "path"
+  # or nothing for the file, "file" for a File on it, or "io" for an
+  # object that counts what its `write` is given and keeps none of it,
+  # and takes the milliseconds over every call instead.
   #
   # A row is one value of 100 KB, different in every row: sixteen
   # Strings, each given the number of its row before it is appended, so
@@ -39,7 +43,14 @@ class WriteMemoryTest < Minitest::Test
     #{WriteHelper::PEAK_RSS}
 
     out, shape, rows, group_bytes, delay = ARGV[0], ARGV[1], Integer(ARGV[2]), Integer(ARGV[3]), Integer(ARGV[4])
-    Parket.__send__(:_write_tuning, sink_delay: delay, queue_bytes: 8 << 20, open_groups: 4)
+    kind = ARGV[5] || "path"
+    Parket.__send__(:_write_tuning, sink_delay: kind == "io" ? 0 : delay, queue_bytes: 8 << 20, open_groups: 4)
+    counter = Object.new
+    counter.define_singleton_method(:write) do |bytes|
+      sleep(delay / 1000.0) if delay.positive?
+      bytes.bytesize
+    end
+    destination = { "path" => out, "io" => counter }[kind] || File.open(out, "w")
     random = Random.new(42)
     values = Array.new(16) { random.bytes(34 * 1024) + ("v" * (66 * 1024)) }
     value = lambda do |row|
@@ -48,8 +59,8 @@ class WriteMemoryTest < Minitest::Test
     GC.start
     abort "no way to read the peak RSS here" unless (before = peak_rss)
 
-    file = Parket.write(out, schema: { blob: "binary not null" }, row_group_bytes: group_bytes, compression: :snappy,
-                             threads: 4) do |w|
+    file = Parket.write(destination, schema: { blob: "binary not null" }, row_group_bytes: group_bytes,
+                                     compression: :snappy, threads: 4) do |w|
       case shape
       when "push" then rows.times { |row| w << [value.call(row)] }
       when "rows" then (0...rows).step(16) { |from| w.append_rows(Array.new(16) { |at| [value.call(from + at)] }) }
@@ -130,6 +141,43 @@ class WriteMemoryTest < Minitest::Test
       assert_operator bytes, :>, 15 * BOUND / 10, shape
       assert_operator after - before, :<=, BOUND, "#{shape}: #{(after - before) / MIB} MiB for a file of #{bytes / MIB}"
     end
+  end
+
+  # A File is the file of a path without its name: the writer holds no
+  # more for it.
+  def test_a_file_does_not_make_the_writer_hold_more
+    before, after, rows, groups, bytes = measure(LONG_VALUES, [["rows", 6000, GROUP_BYTES, 0, "file"]])[0]
+
+    assert_equal [6000, 37], [rows, groups]
+    assert_operator after - before, :<=, BOUND, "#{(after - before) / MIB} MiB for a file of #{bytes / MIB}"
+  end
+
+  # What a write to an IO may add: what any write may, and the megabytes
+  # that are on their way to the IO, which are there twice for a moment,
+  # in the writer and in the String the IO is given. Those Strings are
+  # Ruby's to free, and it frees them a collection or two after they
+  # were written: 64 MiB for them.
+  IO_BOUND = BOUND + (64 * MIB)
+
+  # The same into an IO, quick or slow, three times as much as fits the
+  # bound: the row groups wait in the writer until the thread that
+  # appends has written them out, eight megabytes at a time, and the
+  # threads that encode wait for that. A file three times as long takes
+  # no more.
+  def test_an_io_does_not_make_the_writer_hold_more
+    runs = [["rows", 6000, GROUP_BYTES, 0, "io"], ["push", 6000, GROUP_BYTES, 0, "io"], ["batch", 6000, GROUP_BYTES, 5, "io"],
+            ["rows", 18_000, GROUP_BYTES, 0, "io"]]
+    grown = measure(LONG_VALUES, runs).zip(runs).map do |figures, run|
+      before, after, rows, _groups, bytes = figures
+
+      assert_equal run[1], rows, run
+      assert_operator bytes, :>, IO_BOUND, run
+      assert_operator after - before, :<=, IO_BOUND, "#{run}: #{(after - before) / MIB} MiB for a file of #{bytes / MIB}"
+      after - before
+    end
+
+    assert_operator grown[3], :<=, (grown[0] * 5 / 4) + (16 * MIB),
+                    "#{grown[0] / MIB} MiB for 6,000 rows, #{grown[3] / MIB} for 18,000"
   end
 
   # A long stream of short rows: four times the rows take no more memory.
