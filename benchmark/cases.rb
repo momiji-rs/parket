@@ -7,6 +7,9 @@
 #
 # Nothing here requires parket or parquet-ruby: a scan only names their
 # constants inside a lambda, so the worker decides which gem its process loads.
+#
+# The write cases are in `write_cases.rb`, which is loaded when one of them
+# is asked for (`Bench.write_cases`).
 
 require "date"
 require "etc"
@@ -116,7 +119,12 @@ module Bench
   # a scan returns say nothing of the objects it was handed, so the check
   # pass samples them from there (`Bench.consumed_shape`), and the report
   # judges by that sample whether the two gems were given the same work.
-  Scan = Struct.new(:unit, :call, :run, :consumes)
+  #
+  # A write is a +:value+ scan whose +run+ takes the destination path and
+  # the input its case builds before the clock. +given+ says what that
+  # input is ("Array rows", "Parket::Buffer columns"): two gems that were
+  # given different things are not compared like for like.
+  Scan = Struct.new(:unit, :call, :run, :consumes, :given)
 
   # A column the two gems are specified to read as different Ruby objects,
   # so that their checksums differ although both read what the file holds.
@@ -149,10 +157,28 @@ module Bench
   # columns the gems read differently by design, as { name => Mapping }.
   # +pending+ lists the implementations that are not expected to run the
   # case yet; see `Bench.skip_errors`.
+  #
+  # A write case (+writes+) reads no file: its +shape+ names the data of
+  # `WriteData`, which is also the shape the floor builds, and +write+ is
+  # its `WriteSpec`. +input+ builds what the write is given, before the
+  # clock: a lambda, or one per implementation where the gems are given
+  # different things; one that takes an argument is handed the worker's
+  # scratch directory. Its floors are [run, threads] pairs for `wfloor`.
+  # +bundle+ names the Gemfile of its workers where that is not
+  # benchmark/Gemfile ("bigdecimal3").
   Case = Struct.new(:id, :suite, :shape, :title, :scans, :floors, :pq_from, :threads, :contended, :expect, :mapped,
-                    :pending, keyword_init: true) do
+                    :pending, :input, :writes, :write, :bundle, keyword_init: true) do
     def path(data_dir = DATA_DIR)
-      shape && File.join(data_dir, "#{shape}.parquet")
+      shape && !writes ? File.join(data_dir, "#{shape}.parquet") : nil
+    end
+
+    # What +impl+ is given to write, built now; nil for a case that builds
+    # its rows inside the clock.
+    def build_input(impl, directory)
+      builder = input.is_a?(Hash) ? input[impl] : input
+      return nil unless builder
+
+      builder.arity.zero? ? builder.call : builder.call(directory)
     end
 
     def pending?(impl)
@@ -580,7 +606,9 @@ module Bench
   # threads, and raises NoDecodeThreads where it can and a count above 0
   # started none.
   def self.thread_state(kase, impl, path)
-    return {} unless impl == "parket" && kase.threads
+    # A write has no file to scan, and its encoder threads are gone by the
+    # time the call returns.
+    return {} unless impl == "parket" && kase.threads && !kase.writes
     return { decode_threads: 0 } if kase.threads.zero?
 
     count = decode_threads(path, kase.threads)
@@ -1009,8 +1037,33 @@ module Bench
   CASES = build_cases
   CASE_BY_ID = CASES.to_h { |kase| [kase.id, kase] }.freeze
 
+  SUITES = %i[quick full write write-full].freeze
+
+  # The write cases, built when something asks for one. Not with the file:
+  # the matrix of them is some ten thousand objects, and a worker that
+  # times a read would start every scan on a heap that much fuller, and
+  # collect at other moments, than the one its baseline was measured on.
+  def self.write_cases
+    @write_cases ||= begin
+      require_relative "write_cases"
+      build_write_cases
+    end
+  end
+
+  # A case of either half of the matrix, or nil.
+  def self.find_case(id)
+    CASE_BY_ID[id] || (@write_case_by_id ||= write_cases.to_h { |kase| [kase.id, kase] })[id]
+  end
+
+  # `full` holds `quick`, and `write-full` holds `write`. The read suites
+  # and the write suites share no case.
   def self.cases_for(suite)
-    suite == :full ? CASES : CASES.select { |kase| kase.suite == :quick }
+    case suite
+    when :full then CASES
+    when :write then write_cases.select { |kase| kase.suite == :write }
+    when :"write-full" then write_cases
+    else CASES.select { |kase| kase.suite == :quick }
+    end
   end
 
   # ---------------------------------------------------------------------

@@ -59,9 +59,20 @@ namespace :bench do
        chdir: ParketBench::ROOT
   end
 
-  desc "Install the benchmark workers' bundle (parquet-ruby) into benchmark/vendor/bundle, if it is not there"
+  desc "Install the benchmark workers' bundles (parquet-ruby, on bigdecimal 4 and on 3) into " \
+       "benchmark/vendor/bundle, if they are not there"
   task :bundle do
     sh FileUtils::RUBY, ParketBench::RUN, "--setup", chdir: ParketBench::ROOT
+  end
+
+  # The write suites need no data files: every case builds its input from a
+  # closed form and writes to a scratch directory, so datagen is not run.
+  { write: "write", "write:full": "write-full" }.each do |name, suite|
+    desc "Benchmark Parket.write against parquet-ruby and the arrow-rs floor, #{suite} suite " \
+         "(BENCH_ARGS passes options to #{ParketBench::RUN})"
+    task name => %w[compile bench:build bench:bundle] do
+      sh FileUtils::RUBY, ParketBench::RUN, "--suite", suite, *ParketBench.arguments, chdir: ParketBench::ROOT
+    end
   end
 
   # Neither task runs the benchmark: a run takes ten minutes or an hour, and

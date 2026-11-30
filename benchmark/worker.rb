@@ -6,6 +6,8 @@
 #   ruby -Ilib benchmark/worker.rb parket R1 [--reps 5] [--warmup 1] [--data DIR]
 #   ruby -Ilib benchmark/worker.rb parket R1 --check
 #   ruby -Ilib benchmark/worker.rb parket R1 --probe
+#   ruby -Ilib benchmark/worker.rb parquet-ruby WR.base.snappy [--check [--keep FILE]] [--spin] [--out DIR]
+#   ruby -Ilib benchmark/worker.rb parket WR.base.snappy --digest FILE
 #
 # `run.rb` starts every implementation the same way, under `bundle exec` with
 # benchmark/Gemfile. Started as above the worker runs too, but on a smaller
@@ -33,6 +35,20 @@
 #          a short case many times per rep, so its peak depends on how fast
 #          the case is, and it counts the threads of a `threads:` case with
 #          two more scans.
+#
+# A write case builds what it is given first, outside every clock, and
+# writes each call to a path of its own under `--out` (benchmark/data/out),
+# which is removed again outside the clock. Its passes:
+#
+# --check  writes once and reads the file back through parket's reader,
+#          whichever gem wrote it: the checksum of its cells, its schema,
+#          its row groups and encodings. `--keep FILE` writes it there and
+#          leaves it, for the floor to copy its layout from.
+# --probe  as above: one write beside the ticker.
+# --spin   one write beside a Ruby thread that only counts, and what that
+#          thread lost to the write.
+# --digest FILE  writes nothing: reads FILE back as --check does. This is
+#          how the floor's file is held to the same closed form.
 
 # Before anything else is loaded, so that every method is compiled the same
 # way in every worker.
@@ -49,10 +65,19 @@ module Bench
       @reps = 5
       @warmup = 1
       @data_dir = DATA_DIR
+      @out_dir = nil
+      @keep = nil
+      @digest = nil
       until argv.empty?
         case (option = argv.shift)
         when "--check" then @mode = :check
         when "--probe" then @mode = :probe
+        when "--spin" then @mode = :spin
+        when "--digest"
+          @mode = :digest
+          @digest = File.expand_path(argv.shift)
+        when "--keep" then @keep = File.expand_path(argv.shift)
+        when "--out" then @out_dir = File.expand_path(argv.shift)
         when "--reps" then @reps = Integer(argv.shift)
         when "--warmup" then @warmup = Integer(argv.shift)
         when "--data" then @data_dir = File.expand_path(argv.shift)
@@ -60,17 +85,24 @@ module Bench
         end
       end
       unless @case_id
-        abort "usage: worker.rb <#{RUBY_IMPLS.join('|')}> <case> [--check|--probe] [--reps N] [--warmup N] [--data DIR]"
+        abort "usage: worker.rb <#{RUBY_IMPLS.join('|')}> <case> [--check [--keep FILE]|--probe|--spin|" \
+              "--digest FILE] [--reps N] [--warmup N] [--data DIR] [--out DIR]"
       end
-      @case = CASE_BY_ID.fetch(@case_id) { abort "worker: unknown case #{@case_id}" }
-      @scan = @case.scans.fetch(@impl) { abort "worker: case #{@case_id} has no #{@impl} scan" }
+      @case = Bench.find_case(@case_id) || abort("worker: unknown case #{@case_id}")
+      write_only = @mode == :spin || @digest || @keep || @out_dir
+      abort "worker: --spin, --digest, --keep and --out are for write cases" if write_only && !@case.writes
+      @scan = @case.scans.fetch(@impl) { abort "worker: case #{@case_id} has no #{@impl} scan" } unless @digest
       @path = @case.path(@data_dir)
+      @written = 0
     end
 
     def run
       version = load_implementation
-      head = { impl: @impl, case: @case_id, call: @scan.call, file: @path && File.basename(@path),
+      head = { impl: @impl, case: @case_id, call: @scan&.call, file: @path && File.basename(@path),
                impl_version: version, ruby: RUBY_DESCRIPTION, yjit: yjit?, **launch_state }
+      # Which bundle the process runs in shows in the library a decimal
+      # cell is read through.
+      head[:bigdecimal] = BigDecimal::VERSION if @case.writes && defined?(BigDecimal::VERSION)
       # parket's own default: what a case that names no count runs on.
       head[:default_threads] = Parket.default_threads if @impl == "parket"
       body = measure
@@ -81,9 +113,20 @@ module Bench
     private
 
     def measure
-      __send__(@mode)
+      return __send__(@mode) unless @case.writes
+
+      # The passes of a write case are loaded for a write case only, so
+      # that the worker of a read case starts on the heap it always did.
+      require_relative "write_worker"
+      extend WritePasses
+      # Before the input is built: a build that cannot write would build
+      # two million rows to learn it.
+      Bench.need_writer! if @impl == "parket" && @mode != :digest
+      __send__(:"write_#{@mode}")
     rescue *Bench.skip_errors(@case, @impl) => e
       { skipped: "#{e.class}: #{e.message}" }
+    ensure
+      remove_scratch if @scratch
     end
 
     # The timed result with the decode threads of a `threads:` case, or the
@@ -185,7 +228,16 @@ module Bench
         call
         seconds = Bench.now - started
       end
-      inner = Bench.inner_for(seconds)
+      calibrated(Bench.inner_for(seconds)) do |inner|
+        started = Bench.now
+        inner.times { call }
+        (Bench.now - started) / inner
+      end
+    end
+
+    # The count of calls per rep, corrected from whole passes: the block
+    # runs one pass at a count and returns the mean seconds of a call.
+    def calibrated(inner)
       CALIBRATION_PASSES.times do
         break if inner == 1
 
@@ -193,12 +245,10 @@ module Bench
         # case as often as one rep will, and its mean is a warm call's time.
         # The count from the first call alone is several times too low,
         # because that call paid for everything a process pays for once.
-        started = Bench.now
-        inner.times { call }
-        elapsed = Bench.now - started
-        break if elapsed >= REP_LONG_ENOUGH * MIN_REP_SECONDS
+        mean = yield(inner)
+        break if mean * inner >= REP_LONG_ENOUGH * MIN_REP_SECONDS
 
-        inner = Bench.inner_for(elapsed / inner)
+        inner = Bench.inner_for(mean)
       end
       inner
     end

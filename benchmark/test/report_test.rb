@@ -350,8 +350,8 @@ class ReportTest < Minitest::Test
     report = report([pending_case], timed: { %w[parket T1] => skipped }, expected: { "T1" => "2000000:a0838b0d" })
     assert report.sound?
     text = printed(report)
-    assert_includes text, "== Skipped: pending in benchmark/cases.rb, or a `threads:` case whose threads cannot be " \
-                          "counted here =="
+    assert_includes text, "== Skipped: pending in the case matrix (this build does not implement them yet), or a " \
+                          "`threads:` case whose threads cannot be counted here =="
     assert_includes text, "  parket: #{skip_reason}\n    T1"
   end
 

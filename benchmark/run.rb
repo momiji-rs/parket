@@ -8,12 +8,15 @@
 #   bundle exec rake bench            # build everything, then --suite quick
 #   bundle exec rake bench:full
 #   ruby benchmark/run.rb --suite quick --only 'R1,B*' --impls parket,floor
+#   ruby benchmark/run.rb --suite write            # the write cases of the headline
+#   ruby benchmark/run.rb --suite write-full --rounds 1
 #   ruby benchmark/run.rb --list
 #
 # It only starts processes and reads their JSON; all the measuring is done by
 # `worker.rb` (one fresh process per implementation and case) and by the
-# `floor` binary. Compare numbers within one run only: the same code differs
-# by 20% between sessions on the same machine, the ratios do not.
+# `floor` and `wfloor` binaries. Compare numbers within one run only: the
+# same code differs by 20% between sessions on the same machine, the ratios
+# do not.
 
 # For the closed-form oracle, which digests ten million cells in Ruby.
 RubyVM::YJIT.enable if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable)
@@ -29,12 +32,19 @@ require "rbconfig"
 require "socket"
 require "time"
 require_relative "cases"
+require_relative "write_report"
 
 module Bench
   WORKER = File.join(ROOT, "benchmark", "worker.rb")
   # The tools are built into a target directory of their own; rakelib/bench.rake
   # says why.
   FLOOR = File.join(ROOT, "target", "bench", "release", "floor")
+  # The floor of the write cases.
+  WFLOOR = File.join(ROOT, "target", "bench", "release", "wfloor")
+  # Where the write cases put their files, each process in a directory of
+  # its own that it removes again. Under benchmark/data, which git ignores
+  # and which is on the volume the read cases read from.
+  OUT_DIR = File.join(DATA_DIR, "out")
   EXTENSION = Dir[File.join(ROOT, "lib", "parket", "parket.{bundle,so}")].first
   RESULTS_DIR = File.join(ROOT, "benchmark", "results")
 
@@ -46,6 +56,22 @@ module Bench
     "BUNDLE_PATH" => File.join(ROOT, "benchmark", "vendor", "bundle"),
     "BUNDLE_FROZEN" => "true"
   }.freeze
+
+  # The bundles a worker can start under, by the name a case gives
+  # (`Case#bundle`): the workers' bundle, and the same with bigdecimal 3 in
+  # place of 4, for the write cases with a decimal column that are run a
+  # second time. Both install into the one benchmark/vendor/bundle, which
+  # is why BUNDLE_PATH is absolute: Bundler takes a relative one from the
+  # directory of the Gemfile.
+  GEMFILES = { nil => "Gemfile", "bigdecimal3" => "Gemfile.bigdecimal3" }.freeze
+
+  # What the results of a floor are kept under. Read cases of one file and
+  # selection share a floor. Write cases of one shape, run and thread count
+  # do too, unless the floor copies its layout from the file parket wrote
+  # for the case (+layouts+, by case id), which makes it that case's own.
+  def self.floor_key(kase, name, second, layouts)
+    kase.writes ? [kase.shape, name, second, layouts[kase.id]] : [kase.shape, name, second]
+  end
 
   # Ruby workers whose heaps differ by more than this before their first
   # scan were not started alike. Loading one gem or the other moves the
@@ -79,12 +105,14 @@ module Bench
     # Starting alike makes the comparison fair; it does not make it
     # independent of the heap. The report lists the results that are mostly
     # collection (`Report#collection`).
-    def worker(impl, case_id, *options)
-      bundle("exec", RbConfig.ruby, "-I#{File.join(ROOT, 'lib')}", WORKER, impl, case_id, *options)
+    def worker(impl, case_id, *options, gemfile: nil)
+      bundle("exec", RbConfig.ruby, "-I#{File.join(ROOT, 'lib')}", WORKER, impl, case_id, *options, gemfile: gemfile)
     end
 
-    def bundle(*command)
-      [@env.merge(BUNDLE_ENV), [*@bundle, *command]]
+    # +gemfile+ is a key of GEMFILES.
+    def bundle(*command, gemfile: nil)
+      env = @env.merge(BUNDLE_ENV, "BUNDLE_GEMFILE" => File.join(ROOT, "benchmark", GEMFILES.fetch(gemfile)))
+      [env, [*@bundle, *command]]
     end
 
     def plain(*command)
@@ -125,19 +153,23 @@ module Bench
     end
   end
 
-  # Installs the workers' bundle if it is not there yet.
+  # Installs the workers' bundles that are not there yet: both of them, so
+  # that a write suite never finds half of its cases without their gems.
   def self.setup(launcher)
-    if launcher.capture(*launcher.bundle("check")).last
-      puts "the benchmark bundle is installed in benchmark/vendor/bundle"
-      return true
-    end
+    GEMFILES.each_pair.map do |name, gemfile|
+      if launcher.capture(*launcher.bundle("check", gemfile: name)).last
+        puts "the benchmark bundle of benchmark/#{gemfile} is installed in benchmark/vendor/bundle"
+        next true
+      end
 
-    puts "installing the benchmark bundle into benchmark/vendor/bundle"
-    launcher.system(*launcher.bundle("install"))
+      puts "installing the benchmark bundle of benchmark/#{gemfile} into benchmark/vendor/bundle"
+      launcher.system(*launcher.bundle("install", gemfile: name))
+    end.all?
   end
 
   class Run
-    Options = Struct.new(:suite, :rounds, :reps, :warmup, :only, :impls, :data_dir, :results_dir, keyword_init: true)
+    Options = Struct.new(:suite, :rounds, :reps, :warmup, :only, :impls, :data_dir, :results_dir, :out_dir,
+                         :own_layout, keyword_init: true)
 
     def initialize(options, launcher)
       @options = options
@@ -146,6 +178,8 @@ module Bench
       @timed = {}
       @checks = {}
       @floors = {}
+      @floor_checks = {}
+      @layouts = {}
       @failures = []
       @manifest = read_manifest
       @oracle = Oracle.new
@@ -157,6 +191,7 @@ module Bench
       # Before the stamp, which has to name the bytes that were measured.
       files = read_files
       stamp = stamp_before(files)
+      run_layouts
       @options.rounds.times { |round| run_round(round) }
       run_checks
       stamp[:loadavg_after] = loadavg
@@ -165,6 +200,8 @@ module Bench
       path = report.write(@options.results_dir)
       puts "\nresults: #{path.delete_prefix("#{ROOT}/")}"
       report.sound?
+    ensure
+      FileUtils.rm_rf(@kept) if @kept
     end
 
     private
@@ -189,7 +226,11 @@ module Bench
     end
 
     def manifest_entry(kase)
-      kase.shape && @manifest["#{kase.shape}.parquet"]
+      kase.shape && !kase.writes && @manifest["#{kase.shape}.parquet"]
+    end
+
+    def write_cases
+      @cases.select(&:writes)
     end
 
     def data_files
@@ -212,13 +253,26 @@ module Bench
               "`bundle exec rake bench` generates the data and its manifest"
       end
       abort "run: the parket extension is not built; run `bundle exec rake compile`" if impl?("parket") && !EXTENSION
-      if impl?("floor") && !File.executable?(FLOOR)
-        abort "run: #{FLOOR} is not built; run `bundle exec rake bench:build`"
+      # Every file a write case leaves is read back through parket's
+      # reader, whichever implementation wrote it.
+      if write_cases.any? && !EXTENSION
+        abort "run: the parket extension is not built, and the check pass of a write case reads the file back " \
+              "through it; run `bundle exec rake compile`"
       end
-      return if (@options.impls & RUBY_IMPLS).empty? || @launcher.capture(*@launcher.bundle("check")).last
+      { FLOOR => @cases.any? { |kase| !kase.writes && kase.floors.any? },
+        WFLOOR => write_cases.any? { |kase| kase.floors.any? } }.each do |binary, needed|
+        next unless impl?("floor") && needed && !File.executable?(binary)
 
-      abort "run: the benchmark bundle is not installed in benchmark/vendor/bundle, and every Ruby worker " \
-            "starts under it; run `bundle exec rake bench:bundle`"
+        abort "run: #{binary} is not built; run `bundle exec rake bench:build`"
+      end
+      return if (@options.impls & RUBY_IMPLS).empty?
+
+      @cases.map(&:bundle).uniq.each do |name|
+        next if @launcher.capture(*@launcher.bundle("check", gemfile: name)).last
+
+        abort "run: the benchmark bundle of benchmark/#{GEMFILES.fetch(name)} is not installed in " \
+              "benchmark/vendor/bundle, and every Ruby worker starts under one; run `bundle exec rake bench:bundle`"
+      end
     end
 
     # Loads the gem once to learn what is being measured. A parquet-ruby
@@ -272,9 +326,75 @@ module Bench
         # A fixed order would give one implementation the page cache and
         # the CPU state the other left behind in every round.
         impls.rotate(round).each do |impl|
-          impl == "floor" ? run_floors(kase, round) : run_worker(kase, impl, round)
+          if impl != "floor" then run_worker(kase, impl, round)
+          elsif kase.writes then run_write_floors(kase, round)
+          else run_floors(kase, round)
+          end
         end
       end
+    end
+
+    # A worker of +kase+ in the bundle the case names, with the options
+    # every pass of it takes.
+    def worker(kase, impl, *options)
+      options += ["--data", @options.data_dir]
+      return @launcher.worker(impl, kase.id, *options) unless kase.writes
+
+      @launcher.worker(impl, kase.id, *options, "--out", @options.out_dir, gemfile: kase.bundle)
+    end
+
+    # --- the layout of parket's files -------------------------------------
+
+    # Before anything is timed, parket writes the file of each write case
+    # once and keeps it: the floor of the case then encodes under the row
+    # groups and the encodings parket really wrote (`wfloor --like`), and
+    # not under what this harness takes its rules to be. The pass is also
+    # parket's check pass, so the file is read back here.
+    #
+    # A build that cannot run the case yet says so here, and is not started
+    # for it again: its floor then runs under the rules as `wfloor` has
+    # them, which is all there is to compare parquet-ruby with.
+    def run_layouts
+      write_cases.each do |kase|
+        impl = layout_from(kase)
+        next unless impl
+
+        key = [impl, kase.id]
+        entry = (@timed[key] = { status: "ok", rounds: [], rss_kb: [] })
+        path = File.join(kept, "#{kase.id}.parquet")
+        out, err, ok = @launcher.capture(*worker(kase, impl, "--check", "--keep", path))
+        check = parse(out) if ok
+        if check.nil?
+          fail_worker(entry, [*key, "--check"], err)
+        elsif check["skipped"]
+          entry.merge!(status: "skipped", reason: check["skipped"], call: check["call"])
+          progress("layout", kase.id, impl, Report.skip_word(check["skipped"]))
+        else
+          @checks[key] = check
+          # `--own-layout` holds parket's file against the rules as the
+          # floor reads them, instead of handing the floor the file.
+          @layouts[kase.id] = path unless impl == "parket" && @options.own_layout
+          progress("layout", kase.id, impl, "#{check['row_group_rows'].size} row groups, #{check['bytes']} bytes")
+        end
+      end
+    end
+
+    # The implementation whose file the floor of a write case copies its
+    # layout from, if any: parket where the case has a parket side, and
+    # parquet-ruby where it is a case of parquet-ruby alone, whose row
+    # groups (those of `flush_threshold:`) no rule here predicts. A
+    # conversion-only write leaves no file, and a case without a floor
+    # needs none.
+    def layout_from(kase)
+      return nil if kase.write.conversion || kase.floors.empty?
+      return ("parket" if impl?("parket")) if kase.scans.key?("parket")
+
+      "parquet-ruby" if kase.scans.key?("parquet-ruby") && impl?("parquet-ruby")
+    end
+
+    # The directory of the files this run keeps, removed when it ends.
+    def kept
+      @kept ||= File.join(@options.out_dir, "run#{Process.pid}").tap { |directory| FileUtils.mkdir_p(directory) }
     end
 
     def run_worker(kase, impl, round)
@@ -282,8 +402,7 @@ module Bench
       entry = (@timed[key] ||= { status: "ok", rounds: [], rss_kb: [] })
       return unless entry[:status] == "ok"
 
-      env, command = @launcher.worker(impl, kase.id, "--reps", @options.reps.to_s, "--warmup", @options.warmup.to_s,
-                                      "--data", @options.data_dir)
+      env, command = worker(kase, impl, "--reps", @options.reps.to_s, "--warmup", @options.warmup.to_s)
       out, err, ok, rss = @launcher.measure(env, command)
       result = parse(out) if ok
       if result.nil?
@@ -293,7 +412,7 @@ module Bench
         # `threads:` case where it cannot count its own threads; anything
         # else has failed above.
         entry.merge!(status: "skipped", reason: result["skipped"], call: result["call"])
-        progress("round #{round + 1}/#{@options.rounds}", kase.id, impl, "skipped")
+        progress("round #{round + 1}/#{@options.rounds}", kase.id, impl, Report.skip_word(result["skipped"]))
       else
         entry[:rounds] << result
         entry[:rss_kb] << rss
@@ -319,6 +438,30 @@ module Bench
           entry[:rss_kb] << rss
           progress("round #{round + 1}/#{@options.rounds}", "#{kase.shape}:#{name}", "floor",
                    "#{Report.ms(result['times_s'].min)} ms#{" (batch #{batch})" unless batch == 8192}")
+        end
+      end
+    end
+
+    # The floors of a write case: `wfloor` under the layout of parket's
+    # file where there is one, on the threads the case names and then on
+    # one. Cases of one shape, run and layout share a floor.
+    def run_write_floors(kase, round)
+      kase.floors.each do |name, threads|
+        key = Bench.floor_key(kase, name, threads, @layouts)
+        entry = (@floors[key] ||= { status: "ok", rounds: [], rss_kb: [] })
+        next if entry[:rounds].size > round || entry[:status] != "ok"
+
+        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id]),
+                   "--reps", @options.reps.to_s, "--warmup", @options.warmup.to_s, "--out", @options.out_dir]
+        out, err, ok, rss = @launcher.measure(*@launcher.plain(*command))
+        result = parse(out) if ok
+        label = "#{kase.shape}:#{name}:t#{threads}"
+        if result.nil?
+          fail_worker(entry, ["wfloor", label], err)
+        else
+          entry[:rounds] << result
+          entry[:rss_kb] << rss
+          progress("round #{round + 1}/#{@options.rounds}", label, "floor", "#{Report.ms(result['times_s'].min)} ms")
         end
       end
     end
@@ -352,20 +495,54 @@ module Bench
           next unless impl?(impl) && @timed.dig([impl, kase.id], :status) == "ok"
 
           key = [impl, kase.id]
-          out, err, ok = @launcher.capture(*@launcher.worker(impl, kase.id, "--check", "--data", @options.data_dir))
-          check = parse(out) if ok
-          next fail_worker({}, [*key, "--check"], err) unless check
-          next fail_worker({}, [*key, "--check"], unverified(check)) if check["skipped"]
+          # parket's check of a write case ran before the rounds.
+          check = @checks[key]
+          unless check
+            out, err, ok = @launcher.capture(*worker(kase, impl, "--check"))
+            check = parse(out) if ok
+            next fail_worker({}, [*key, "--check"], err) unless check
+            next fail_worker({}, [*key, "--check"], unverified(check)) if check["skipped"]
+          end
 
-          progress("check", kase.id, impl, check["checksum"])
-          probing = @launcher.worker(impl, kase.id, "--probe", "--data", @options.data_dir)
-          out, err, ok, rss = @launcher.measure(*probing)
+          progress("check", kase.id, impl, check["checksum"] || "nothing to read back")
+          out, err, ok, rss = @launcher.measure(*worker(kase, impl, "--probe"))
           probe = parse(out) if ok
           next fail_worker({}, [*key, "--probe"], err) unless probe
           next fail_worker({}, [*key, "--probe"], unverified(probe)) if probe["skipped"]
 
           @checks[key] = check.merge("gvl" => probe["gvl"], "rss_loaded_kb" => probe["rss_loaded_kb"], "rss_kb" => rss)
+          # Of a write beside a busy thread: what that thread lost to it.
+          @checks[key]["spin"] = probe["spin"] if probe["spin"]
         end
+        check_write_floors(kase) if kase.writes && impl?("floor")
+      end
+    end
+
+    # The floor's file is held to the closed form as the gems' files are:
+    # `wfloor --keep` writes it once (and compares it with its own arrays),
+    # and a worker reads it back through parket. Once per shape, run and
+    # layout: the same file on any number of threads, which the bytes of
+    # the timed runs show.
+    def check_write_floors(kase)
+      kase.floors.each do |name, threads|
+        key = Bench.floor_key(kase, name, threads, @layouts)
+        checked = key.dup.tap { |parts| parts[2] = nil }
+        next if @floor_checks.key?(checked) || @floors.dig(key, :status) != "ok"
+
+        @floor_checks[checked] = nil
+        path = File.join(kept, "floor-#{kase.shape}-#{name}.parquet")
+        command = [WFLOOR, *Bench.wfloor_arguments(kase.shape, name, threads, @layouts[kase.id]), "--keep", path]
+        label = ["wfloor", "#{kase.shape}:#{name}", "--keep"]
+        _out, err, ok = @launcher.capture(*@launcher.plain(*command))
+        next fail_worker({}, label, err) unless ok
+
+        out, err, ok = @launcher.capture(*worker(kase, "parket", "--digest", path))
+        File.delete(path) if File.exist?(path)
+        check = parse(out) if ok
+        next fail_worker({}, [*label, "--digest"], err) unless check
+
+        progress("check", "#{kase.shape}:#{name}", "floor", check["checksum"])
+        @floor_checks[checked] = check
       end
     end
 
@@ -380,8 +557,20 @@ module Bench
     def results
       {
         timed: @timed, checks: @checks, floors: @floors, failures: @failures,
-        expected: @cases.to_h { |kase| [kase.id, @oracle.checksum(kase, manifest_entry(kase)&.fetch("params"))] }
+        floor_checks: @floor_checks, layouts: @layouts,
+        expected: @cases.to_h { |kase| [kase.id, expected(kase)] }
       }
+    end
+
+    # The checksum a case must produce: of a read, what the file holds by
+    # its closed form; of a write, what the rows it was given read back as.
+    # A write that leaves no file (a loop that only builds rows, a
+    # conversion-only run) has none.
+    def expected(kase)
+      return @oracle.checksum(kase, manifest_entry(kase)&.fetch("params")) unless kase.writes
+      return nil if kase.write.conversion || (kase.scans.keys - ["ruby"]).empty?
+
+      WriteData.checksum(kase.write.shape_of)
     end
 
     def stamp_before(files)
@@ -397,9 +586,17 @@ module Bench
         crates: crate_versions(%w[parquet arrow-array arrow-buffer arrow-schema magnus rb-sys snap zstd]),
         parquet_ruby: @parquet_ruby,
         params: { suite: @options.suite, rounds: @options.rounds, reps: @options.reps, warmup: @options.warmup,
-                  only: @options.only, impls: @options.impls, env_parket_threads: ENV.fetch("PARKET_THREADS", nil) },
+                  only: @options.only, impls: @options.impls, env_parket_threads: ENV.fetch("PARKET_THREADS", nil),
+                  **write_params },
         files: files
       }
+    end
+
+    # What a run of write cases adds to the stamp's parameters.
+    def write_params
+      return {} if write_cases.empty?
+
+      { out_dir: @options.out_dir, own_layout: @options.own_layout ? true : false }
     end
 
     def sh(*command)
@@ -434,6 +631,15 @@ module Bench
 
   # Turns the raw worker output into rows, ratios and verdicts.
   class Report
+    include WriteReport
+
+    # How a skip is named: a case whose feature the build does not have yet
+    # is "not implemented", which is not the same as one that was passed
+    # over on this machine.
+    def self.skip_word(reason)
+      reason.to_s.start_with?("NotImplementedError") ? "not implemented" : "skipped"
+    end
+
     def self.ms(seconds)
       value = seconds * 1000
       if value >= 100 then format("%.1f", value)
@@ -455,10 +661,14 @@ module Bench
       @floors = results[:floors]
       @failures = results[:failures]
       @expected = results[:expected]
+      @floor_checks = results[:floor_checks] || {}
+      @layouts = results[:layouts] || {}
       @stamp = stamp
       @options = options
       @summary = @cases.map { |kase| summarize(kase) }
-      @faults = unverified + unlike_launches + unlike_floors
+      # The ratios of a write case that take a time from another case.
+      @summary.each { |kase| kase[:ratios].merge!(write_ratios(kase)) if kase[:writes] }
+      @faults = unverified + unlike_launches + unlike_floors + write_faults
     end
 
     # Everything that makes the numbers of this run untrustworthy, a wrong
@@ -485,6 +695,13 @@ module Bench
            "a rep is the mean of `calls` calls) =="
       puts table(detail_rows, right: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
       puts "gc is the collections in a rep and, in brackets, the part of the timed reps that was spent in them."
+      print_read_ratios unless @summary.all? { |kase| kase[:writes] }
+      sections = [*write_sections, threads, contention, object_floors, gvl, collection, shapes, mappings, skipped,
+                  problems]
+      sections.each { |lines| puts "", lines unless lines.empty? }
+    end
+
+    def print_read_ratios
       puts "\n== parket against parquet-ruby and the arrow floor =="
       puts table(ratio_rows, right: [2, 3, 4, 5, 6, 8, 9])
       puts "pq/parket above 1 means parket is faster; shape says what that ratio compares: like (both gems hand over " \
@@ -498,12 +715,9 @@ module Bench
       unless @summary.all? { |kase| kase[:floors].empty? }
         puts "The floor reads the file as parket does: by position (pread), through one descriptor on every thread."
       end
-      if @summary.any? { |kase| kase[:id] == "O1" }
-        puts "O1 opens the file and reads its footer, which is all its floor does: there x floor is 1 within noise."
-      end
-      [threads, contention, object_floors, gvl, collection, shapes, mappings, skipped, problems].each do |lines|
-        puts "", lines unless lines.empty?
-      end
+      return unless @summary.any? { |kase| kase[:id] == "O1" }
+
+      puts "O1 opens the file and reads its footer, which is all its floor does: there x floor is 1 within noise."
     end
 
     def write(dir)
@@ -521,7 +735,7 @@ module Bench
     # --- per-case summary ----------------------------------------------
 
     def summarize(kase)
-      floors = kase.floors.map { |name, batch| floor_result(kase.shape, name, batch) }.compact
+      floors = kase.floors.map { |name, second| floor_result(kase, name, second) }.compact
       impls = kase.scans.keys.filter_map { |impl| impl_result(kase, impl) }
       floor_best = floors.first && floors.first[:best_s]
       impls.each { |r| r[:x_floor] = r[:best_s] / floor_best if r[:best_s] && floor_best }
@@ -531,7 +745,8 @@ module Bench
       ratio = (pq / parket[:best_s] if pq && parket && parket[:best_s])
       shapes = compared_shapes(impls, pq_case)
       {
-        id: kase.id, title: kase.title, file: kase.shape && "#{kase.shape}.parquet", suite: kase.suite,
+        id: kase.id, title: kase.title, file: kase.shape && !kase.writes ? "#{kase.shape}.parquet" : nil,
+        suite: kase.suite, writes: kase.writes ? true : false, write: (write_summary(kase) if kase.writes),
         threads: kase.threads, contended: kase.contended ? true : false,
         expected_checksum: @expected[kase.id], results: impls, floors: floors,
         ratios: {
@@ -587,7 +802,8 @@ module Bench
         rss_scan_mb: peak && loaded && ((peak - loaded) / 1024.0).round(1),
         rss_peak_timed_mb: timed_peak && (timed_peak / 1024.0).round(1),
         checksum: check["checksum"], check: verdict(kase, impl, check),
-        shape: check["shape"], gvl: check["gvl"]
+        shape: check["shape"], gvl: check["gvl"],
+        **(kase.writes ? written(rounds, check) : {})
       )
     end
 
@@ -596,9 +812,10 @@ module Bench
     # calling thread, and never more than it had tasks. +dictionary+ names
     # the columns it read as keys into dictionaries, and +scans+ says how
     # many scans the case is (one per column for buffers read apart).
-    def floor_result(shape, name, batch)
-      entry = @floors[[shape, name, batch]]
+    def floor_result(kase, name, batch)
+      entry = @floors[Bench.floor_key(kase, name, batch, @layouts)]
       return nil unless entry && entry[:status] == "ok" && entry[:rounds].any?
+      return write_floor_result(kase, name, batch, entry) if kase.writes
 
       rounds = entry[:rounds]
       first = rounds.first
@@ -755,6 +972,8 @@ module Bench
     def unverified
       measured.filter_map do |kase, r|
         next unless kase[:expected_checksum] && !%w[ok WRONG].include?(r[:check])
+        # The loop of a stream case builds the rows and writes no file.
+        next if kase[:writes] && r[:impl] == "ruby"
 
         "#{r[:impl]} #{kase[:id]}: timed, but its checksum was not compared with the closed form " \
           "#{kase[:expected_checksum]}"
@@ -801,7 +1020,8 @@ module Bench
       @summary.flat_map do |kase|
         floor = kase[:floors].first
         parket = parket_of(kase)
-        next [] unless floor && parket
+        # A write floor is held to the file, not to a plan: `write_faults`.
+        next [] unless floor && parket && !kase[:writes]
 
         found = [unlike_batches(kase, floor, parket), unlike_threads(kase, floor, parket),
                  unlike_decode_threads(kase, floor, parket), *unlike_strings(kase, floor, parket)]
@@ -868,7 +1088,7 @@ module Bench
     # Worth a line under Problems, but no reason to distrust the run.
     def notes
       short_reps + below_floor + slower_with_threads + buffers_over_floor + major_collections + unverified_shapes +
-        stale_flags
+        stale_flags + write_notes
     end
 
     # Reps start after a full collection and a scan keeps nothing, so its
@@ -917,7 +1137,8 @@ module Bench
           shortest = lengths.min
           next unless shortest && shortest < 0.5 * MIN_REP_SECONDS
 
-          name = r[:impl] == "floor" ? "floor #{kase[:file]}:#{r[:case]}" : "#{r[:impl]} #{kase[:id]}"
+          file = kase[:writes] ? "#{kase[:write][:shape]}:#{r[:case]}:t#{r[:threads]}" : "#{kase[:file]}:#{r[:case]}"
+          name = r[:impl] == "floor" ? "floor #{file}" : "#{r[:impl]} #{kase[:id]}"
           "  SHORT REPS #{name}: a rep lasted #{Report.ms(shortest)} ms where #{Report.ms(MIN_REP_SECONDS)} ms " \
             "is the aim; its time is that of a process still warming up"
         end
@@ -944,7 +1165,7 @@ module Bench
     THREADS_TOLERANCE = 1.02
 
     def slower_with_threads
-      thread_groups.flat_map do |_name, cases|
+      thread_groups.merge(thread_groups(writes: true)).flat_map do |_name, cases|
         serial = parket_of(cases.find { |kase| kase[:threads].zero? })
         next [] unless serial
 
@@ -980,8 +1201,12 @@ module Bench
 
     # The `threads:` cases, grouped into one selection on one file each
     # and ordered by thread count: { "P1.B1.rg16" => [t0, t1, t4, t8] }.
-    def thread_groups
-      counted = @summary.select { |kase| kase[:threads] }
+    #
+    # Of the read cases, or with +writes+ of the write cases, whose
+    # `threads:` are encoder threads and are reported in a table of their
+    # own (`WriteReport#write_threads`).
+    def thread_groups(writes: false)
+      counted = @summary.select { |kase| kase[:threads] && kase[:writes] == writes }
       counted.group_by { |kase| kase[:id].sub(/\.t\d+\z/, "") }.transform_values do |cases|
         cases.sort_by { |kase| kase[:threads] }
       end
@@ -993,7 +1218,7 @@ module Bench
         next unless pending.fetch(kase[:id]).pending?(r[:impl])
 
         "  NOT PENDING #{kase[:id]}: #{r[:impl]} runs it, but the matrix still marks it pending; take the flag " \
-          "away in benchmark/cases.rb so that a skip fails from now on"
+          "away in benchmark/#{kase[:writes] ? 'write_cases' : 'cases'}.rb so that a skip fails from now on"
       end
     end
 
@@ -1171,7 +1396,10 @@ module Bench
     end
 
     def result_row(kase, result)
-      return [result[:impl], result[:call], result[:status], *[""] * 11] unless result[:status] == "ok"
+      unless result[:status] == "ok"
+        status = result[:status] == "skipped" ? Report.skip_word(result[:reason]) : result[:status]
+        return [result[:impl], result[:call], status, *[""] * 11]
+      end
 
       speedup = kase[:ratios][:parquet_ruby_over_parket] if result[:impl] == "parket"
       rss = result[:rss_peak_mb] && "#{result[:rss_peak_mb]}#{" (#{result[:rss_scan_mb]})" if result[:rss_scan_mb]}"
@@ -1182,7 +1410,7 @@ module Bench
        result[:check].to_s,
        case result[:impl]
        when "parket" then shape_word(kase)
-       when "floor" then floor_plan(result)
+       when "floor" then kase[:writes] ? write_floor_plan(result) : floor_plan(result)
        else ""
        end]
     end
@@ -1231,7 +1459,10 @@ module Bench
     end
 
     def skip_word(kase, impl)
-      kase[:results].find { |r| r[:impl] == impl }&.dig(:status) || "-"
+      result = kase[:results].find { |r| r[:impl] == impl }
+      return "-" unless result
+
+      result[:status] == "skipped" ? Report.skip_word(result[:reason]) : result[:status]
     end
 
     def table(rows, right: [])
@@ -1441,7 +1672,8 @@ module Bench
       end
       return [] if by_reason.empty?
 
-      ["== Skipped: pending in benchmark/cases.rb, or a `threads:` case whose threads cannot be counted here ==",
+      ["== Skipped: pending in the case matrix (this build does not implement them yet), or a `threads:` case " \
+       "whose threads cannot be counted here ==",
        *by_reason.map { |reason, ids| "  #{reason}\n    #{ids.join(', ')}" }]
     end
 
@@ -1463,11 +1695,13 @@ module Bench
 
   def self.main(argv)
     options = Run::Options.new(suite: :quick, rounds: 3, reps: 5, warmup: 1, only: nil,
-                               impls: [*RUBY_IMPLS, "floor"], data_dir: DATA_DIR, results_dir: RESULTS_DIR)
+                               impls: [*RUBY_IMPLS, "floor"], data_dir: DATA_DIR, results_dir: RESULTS_DIR,
+                               out_dir: OUT_DIR)
     action = :run
     OptionParser.new do |parser|
       parser.banner = "usage: ruby benchmark/run.rb [options]"
-      parser.on("--suite NAME", %w[quick full], "quick (the base shape and its variants) or full") do |v|
+      parser.on("--suite NAME", SUITES.map(&:to_s), "quick (the base shape and its variants), full, write (the " \
+                                                   "headline write cases) or write-full") do |v|
         options.suite = v.to_sym
       end
       parser.on("--rounds N", Integer, "processes per implementation and case (3)") { |v| options.rounds = v }
@@ -1477,8 +1711,16 @@ module Bench
       parser.on("--impls LIST", Array, "of #{options.impls.join(',')}") { |v| options.impls = v }
       parser.on("--data DIR", "benchmark data directory") { |v| options.data_dir = File.expand_path(v) }
       parser.on("--results DIR", "where the JSON goes") { |v| options.results_dir = File.expand_path(v) }
+      parser.on("--out DIR", "where the write cases put their files (benchmark/data/out)") do |v|
+        options.out_dir = File.expand_path(v)
+      end
+      parser.on("--own-layout", "write cases: the floor cuts row groups and picks encodings by its own reading of " \
+                                "parket's rules, and does not copy them from the file parket wrote") do
+        options.own_layout = true
+      end
       parser.on("--list", "print the case matrix and exit") { action = :list }
-      parser.on("--setup", "install the parquet-ruby bundle into benchmark/vendor/bundle and exit") { action = :setup }
+      parser.on("--setup", "install the workers' bundles (parquet-ruby, and the same with bigdecimal 3) into " \
+                           "benchmark/vendor/bundle and exit") { action = :setup }
     end.parse!(argv)
     abort "run: unexpected argument #{argv.first}" unless argv.empty?
     unknown = options.impls - [*RUBY_IMPLS, "floor"]
@@ -1495,7 +1737,11 @@ module Bench
   def self.list(suite)
     rows = [%w[case file parket parquet-ruby floor]]
     cases_for(suite).each do |kase|
-      floors = kase.floors.map { |name, batch| batch == 8192 ? name : "#{name}, batch #{batch}" }.join(" / ")
+      floors = kase.floors.map do |name, second|
+        if kase.writes then "#{name}, threads #{second}"
+        else second == 8192 ? name : "#{name}, batch #{second}"
+        end
+      end.join(" / ")
       rows << [kase.id, kase.shape || "-", (kase.scans["parket"] || kase.scans["ruby"])&.call || "-",
                kase.scans["parquet-ruby"]&.call || (kase.pq_from ? "(#{kase.pq_from})" : "-"),
                floors.empty? ? "-" : floors]

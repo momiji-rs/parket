@@ -2,11 +2,12 @@
 
 use crate::{h, open_canonical, Res, CATS, GENERATOR};
 use arrow_array::builder::{
-    Int32Builder, Int64Builder, ListBuilder, MapBuilder, MapFieldNames, StringBuilder,
+    BinaryBuilder, Int32Builder, Int64Builder, ListBuilder, MapBuilder, MapFieldNames,
+    StringBuilder,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Decimal64Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
     Time64MicrosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt64Array,
     UInt8Array,
 };
@@ -18,7 +19,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Rows generated and handed to the writer at a time. It bounds memory
 /// only; row-group and page boundaries come from the writer properties.
@@ -55,10 +56,23 @@ pub enum Kind {
     TemporalDecimal,
     Nested,
     Wide,
+    // The kinds below are inputs of the write benchmark (`write_catalog`):
+    // `wfloor` builds them as arrays and no file of them is generated.
+    Pay,
+    Numeric3,
+    StrHigh,
+    StrMid,
+    StrLow,
+    Drift,
+    FatRow,
+    Str1k,
+    Blob,
+    Wide64,
+    Temporal,
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Base => "base",
             Kind::Numeric => "numeric",
@@ -66,8 +80,102 @@ impl Kind {
             Kind::TemporalDecimal => "temporal_decimal",
             Kind::Nested => "nested",
             Kind::Wide => "wide",
+            Kind::Pay => "pay",
+            Kind::Numeric3 => "numeric3",
+            Kind::StrHigh => "strhigh",
+            Kind::StrMid => "strmid",
+            Kind::StrLow => "strlow",
+            Kind::Drift => "drift",
+            Kind::FatRow => "fatrow",
+            Kind::Str1k => "str1k",
+            Kind::Blob => "blob",
+            Kind::Wide64 => "wide64",
+            Kind::Temporal => "temporal",
         }
     }
+}
+
+// The closed forms of the write shapes. `benchmark/write_cases.rb` holds
+// each of them again in Ruby, where the rows handed to the two gems are
+// built, and `benchmark/test/write_cases_test.rb` reads files of both
+// origins against one another.
+
+/// The `state` of a payment: seven in ten are paid.
+pub const STATES: [&str; 10] = [
+    "paid", "paid", "paid", "paid", "paid", "paid", "paid", "pending", "refunded", "failed",
+];
+/// The `currency` of a payment.
+pub const CURRENCIES: [&str; 3] = ["USD", "EUR", "TWD"];
+/// 2026-11-01T00:00:00Z in microseconds. Payments follow it five seconds
+/// apart and in order, so that a month of them is sorted on `paid_at`, as
+/// the export this shape stands for writes them.
+pub const PAID_BASE_US: i64 = 1_793_491_200_000_000;
+/// Rows of the drift shape that hold one of five values before every later
+/// row is unique: one hand-off of a writer that cuts at 16,384 rows.
+pub const DRIFT_ROWS: u64 = 16_384;
+/// How many distinct strings the mid-cardinality shape draws from.
+pub const MID_VALUES: u64 = 20_000;
+/// How many distinct cities a fat row draws from.
+pub const CITIES: u64 = 800;
+/// The bytes of a fat row's payload, of a 1 KiB string and of a blob.
+pub const PAYLOAD_BYTES: usize = 4096;
+pub const STR1K_BYTES: usize = 1024;
+pub const BLOB_BYTES: usize = 102_400;
+/// The text every long value is a piece of.
+pub const TEXT_BLOCK_BYTES: usize = 1 << 22;
+
+/// A cheap hash of (column, row) for the columns of a payment that must not
+/// be a sequence: 32 bits, well mixed, and computed without ever leaving 62
+/// bits, so that the Ruby loop that builds the same rows inside the clock
+/// (`WriteData.scatter` in benchmark/write_cases.rb) stays in Fixnums. `h`
+/// costs Ruby a handful of Bignums per call, which in a loop of half a
+/// million rows would be most of what is measured. A sequence in its place
+/// would be worse: DELTA_BINARY_PACKED stores an arithmetic progression in
+/// a few bytes, and no real amount or user id is one.
+///
+/// For rows below 2^29 and columns below 64.
+pub fn scatter(col: u64, i: u64) -> u64 {
+    const MASK: u64 = 0xFFFF_FFFF;
+    let mut x = ((i + (col + 1) * 0x9E_3779) * 0x9E37_79B1) & MASK;
+    x ^= x >> 15;
+    x = (x * 0x85EB) & MASK;
+    x ^= x >> 13;
+    x = (x * 0xC2B3) & MASK;
+    x ^ (x >> 16)
+}
+
+/// `k0=v0;k31=v7919;...`: key and value pairs as an application's payload
+/// column holds them, cut at `TEXT_BLOCK_BYTES`. Long values are slices of
+/// it, which costs Ruby one copy per value where a closed form per byte
+/// would cost more than the write that is being measured. A compressor
+/// meets ordinary text and not one value over and over: two values overlap
+/// only where their offsets happen to be near each other.
+pub fn text_block() -> &'static [u8] {
+    static BLOCK: OnceLock<Vec<u8>> = OnceLock::new();
+    BLOCK.get_or_init(|| {
+        let mut block = Vec::with_capacity(TEXT_BLOCK_BYTES + 32);
+        let mut k = 0u64;
+        while block.len() < TEXT_BLOCK_BYTES {
+            block.extend_from_slice(
+                format!("k{}=v{};", (k * 31) % 9973, (k * 7919) % 100_003).as_bytes(),
+            );
+            k += 1;
+        }
+        block.truncate(TEXT_BLOCK_BYTES);
+        block
+    })
+}
+
+/// The long value of (column, row): `<row>:` and then as much of the text
+/// block, from an offset the hash picks, as makes `len` bytes in all. The
+/// row number in front makes every value distinct.
+pub fn long_text(col: u64, i: u64, len: usize) -> Vec<u8> {
+    let block = text_block();
+    let mut value = format!("{i}:").into_bytes();
+    let rest = len - value.len();
+    let offset = (h(col, i) % (TEXT_BLOCK_BYTES - len) as u64) as usize;
+    value.extend_from_slice(&block[offset..offset + rest]);
+    value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,12 +240,58 @@ pub struct Written {
         ]
     }
 
+/// The inputs of the write benchmark, by the name `wfloor --shape` takes.
+/// No file is generated from them, so `suite`, `row_group_rows` and `codec`
+/// say nothing here: a write case names its own codec and row groups.
+    #[rustfmt::skip] // one shape per line reads as a table
+    pub fn write_catalog() -> Vec<Shape> {
+        let shape = |name, kind, rows, null_pct| Shape {
+            name,
+            suite: Suite::Full,
+            kind,
+            rows,
+            row_group_rows: None,
+            codec: Codec::Snappy,
+            null_pct,
+        };
+        vec![
+            shape("pay20k", Kind::Pay, 20_000, 0),
+            shape("pay100k", Kind::Pay, 100_000, 0),
+            shape("pay500k", Kind::Pay, 500_000, 0),
+            shape("base", Kind::Base, 2_000_000, 0),
+            shape("basenull20", Kind::Base, 2_000_000, 20),
+            shape("tiny", Kind::Base, 100, 0),
+            shape("numeric", Kind::Numeric3, 2_000_000, 0),
+            shape("numeric20m", Kind::Numeric3, 20_000_000, 0),
+            shape("strhigh", Kind::StrHigh, 2_000_000, 0),
+            shape("strmid", Kind::StrMid, 2_000_000, 0),
+            shape("strlow", Kind::StrLow, 2_000_000, 0),
+            shape("drift", Kind::Drift, 2_000_000, 0),
+            shape("fatrow", Kind::FatRow, 50_000, 0),
+            shape("str1k", Kind::Str1k, 100_000, 0),
+            shape("blob", Kind::Blob, 1_000, 0),
+            shape("wide", Kind::Wide64, 50_000, 0),
+            shape("temporal", Kind::Temporal, 2_000_000, 0),
+        ]
+    }
+
 /// The shapes a suite needs.
 pub fn for_suite(suite: Suite) -> Vec<Shape> {
     catalog()
         .into_iter()
         .filter(|s| suite == Suite::Full || s.suite == Suite::Quick)
         .collect()
+}
+
+/// Rows `start..end` of a column of long strings of `len` bytes each.
+fn long_strings(col: u64, start: u64, end: u64, len: usize) -> StringArray {
+    let rows = (end - start) as usize;
+    let mut values = StringBuilder::with_capacity(rows, rows * len);
+    for i in start..end {
+        let value = long_text(col, i, len);
+        values.append_value(std::str::from_utf8(&value).expect("the text block is ASCII"));
+    }
+    values.finish()
 }
 
 /// One column of a chunk: name, nullability, values.
@@ -204,39 +358,212 @@ impl Shape {
             Kind::TemporalDecimal => self.temporal_decimal(start, end),
             Kind::Nested => self.nested(start, end),
             Kind::Wide => self.wide(start, end),
+            Kind::Pay => self.pay(start, end),
+            Kind::Numeric3 => (0..3)
+                .map(|col| self.base_column(col, start, end))
+                .collect(),
+            Kind::StrHigh => vec![self.base_column(3, start, end)],
+            Kind::StrLow => vec![self.base_column(4, start, end)],
+            Kind::StrMid => vec![column(
+                "mid",
+                true,
+                (start..end)
+                    .map(|i| Some(format!("user-{:05}", h(7, i) % MID_VALUES)))
+                    .collect::<StringArray>(),
+            )],
+            Kind::Drift => vec![column(
+                "s",
+                true,
+                (start..end)
+                    .map(|i| {
+                        Some(if i < DRIFT_ROWS {
+                            CATS[(i % 5) as usize].to_string()
+                        } else {
+                            format!("user-{i}")
+                        })
+                    })
+                    .collect::<StringArray>(),
+            )],
+            Kind::FatRow => self.fat_row(start, end),
+            Kind::Str1k => vec![column(
+                "text",
+                true,
+                long_strings(0, start, end, STR1K_BYTES),
+            )],
+            Kind::Blob => {
+                let rows = (end - start) as usize;
+                let mut blob = BinaryBuilder::with_capacity(rows, rows * BLOB_BYTES);
+                for i in start..end {
+                    blob.append_value(long_text(0, i, BLOB_BYTES));
+                }
+                vec![column("blob", true, blob.finish())]
+            }
+            Kind::Wide64 => (0..200u64)
+                .map(|k| {
+                    column(
+                        &format!("c{k:03}"),
+                        true,
+                        Int64Array::from_iter_values((start..end).map(|i| (i + k) as i64)),
+                    )
+                })
+                .collect(),
+            Kind::Temporal => self.temporal(start, end),
         }
+    }
+
+    /// A payments export: `id, user_id, state, amount, currency, paid_at`,
+    /// in the types of the scenario the writer is built for. `id` and
+    /// `user_id` are REQUIRED. One of 60,000 users pays between 1.00 and
+    /// 50,000.99, five seconds after the payment before it and up to a
+    /// second late, so the rows are sorted on `paid_at`. The amount is a Decimal64, which is what a
+    /// writer holds a decimal of up to 18 digits in and arrow-rs writes as
+    /// INT64 without converting a value.
+    fn pay(&self, start: u64, end: u64) -> Vec<Column> {
+        let rows = start..end;
+        let amount = Decimal64Array::from_iter_values(
+            rows.clone()
+                .map(|i| 100 + (scatter(3, i) % 5_000_000) as i64),
+        )
+        .with_precision_and_scale(12, 2)
+        .expect("a valid precision and scale");
+        let paid_at = TimestampMicrosecondArray::from_iter_values(
+            rows.clone()
+                .map(|i| PAID_BASE_US + i as i64 * 5_000_000 + (scatter(5, i) % 1_000_000) as i64),
+        )
+        .with_timezone("UTC");
+        vec![
+            column(
+                "id",
+                false,
+                Int64Array::from_iter_values(rows.clone().map(|i| i as i64)),
+            ),
+            column(
+                "user_id",
+                false,
+                Int32Array::from_iter_values(rows.clone().map(|i| (scatter(1, i) % 60_000) as i32)),
+            ),
+            column(
+                "state",
+                true,
+                rows.clone()
+                    .map(|i| Some(STATES[(i % 10) as usize]))
+                    .collect::<StringArray>(),
+            ),
+            column("amount", true, amount),
+            column(
+                "currency",
+                true,
+                rows.map(|i| Some(CURRENCIES[(i % 3) as usize]))
+                    .collect::<StringArray>(),
+            ),
+            column("paid_at", true, paid_at),
+        ]
+    }
+
+    /// `id, city, cat, payload`: a 4 KiB payload beside columns of few
+    /// values. Rows this fat reach a writer's byte limit long before its
+    /// row limit, so the narrow columns are handed over a thousand rows at
+    /// a time.
+    fn fat_row(&self, start: u64, end: u64) -> Vec<Column> {
+        let rows = start..end;
+        vec![
+            column(
+                "id",
+                true,
+                Int64Array::from_iter_values(rows.clone().map(|i| i as i64)),
+            ),
+            column(
+                "city",
+                true,
+                rows.clone()
+                    .map(|i| Some(format!("city-{:04}", h(1, i) % CITIES)))
+                    .collect::<StringArray>(),
+            ),
+            column(
+                "cat",
+                true,
+                rows.map(|i| Some(CATS[(i % 5) as usize]))
+                    .collect::<StringArray>(),
+            ),
+            column("payload", true, long_strings(3, start, end, PAYLOAD_BYTES)),
+        ]
+    }
+
+    /// `ts_utc, ts_naive, date`: the columns of the temporal shape that a
+    /// packed buffer can hold, without nulls.
+    fn temporal(&self, start: u64, end: u64) -> Vec<Column> {
+        let rows = start..end;
+        vec![
+            column(
+                "ts_utc",
+                true,
+                TimestampMicrosecondArray::from_iter_values(
+                    rows.clone()
+                        .map(|i| 1_600_000_000_000_000 + i as i64 * 1_000_003),
+                )
+                .with_timezone("UTC"),
+            ),
+            column(
+                "ts_naive",
+                true,
+                TimestampNanosecondArray::from_iter_values(
+                    rows.clone()
+                        .map(|i| 1_600_000_000_000_000_000 + i as i64 * 1_000_000_007),
+                ),
+            ),
+            column(
+                "date",
+                true,
+                Date32Array::from_iter_values(rows.map(|i| 10_000 + (i % 15_000) as i32)),
+            ),
+        ]
     }
 
     /// `id, age, score, name, cat` = `i, i % 100, i * 0.5, "user-#{i}", CATS[i % 5]`.
     /// All five are OPTIONAL even without nulls, mirroring parquet-ruby's file.
     fn base(&self, start: u64, end: u64) -> Vec<Column> {
+        (0..5)
+            .map(|col| self.base_column(col, start, end))
+            .collect()
+    }
+
+    /// Column `col` of the base shape. The write shapes that are a part of
+    /// it (`numeric`, `strhigh`, `strlow`) take their columns from here, and
+    /// a null falls where it falls in the base shape.
+    fn base_column(&self, col: u64, start: u64, end: u64) -> Column {
         let rows = start..end;
-        let id: Int64Array = rows
-            .clone()
-            .map(|i| self.keep(0, i).then_some(i as i64))
-            .collect();
-        let age: Int32Array = rows
-            .clone()
-            .map(|i| self.keep(1, i).then_some((i % 100) as i32))
-            .collect();
-        let score: Float64Array = rows
-            .clone()
-            .map(|i| self.keep(2, i).then_some(i as f64 * 0.5))
-            .collect();
-        let name: StringArray = rows
-            .clone()
-            .map(|i| self.keep(3, i).then(|| format!("user-{i}")))
-            .collect();
-        let cat: StringArray = rows
-            .map(|i| self.keep(4, i).then_some(CATS[(i % 5) as usize]))
-            .collect();
-        vec![
-            column("id", true, id),
-            column("age", true, age),
-            column("score", true, score),
-            column("name", true, name),
-            column("cat", true, cat),
-        ]
+        match col {
+            0 => column(
+                "id",
+                true,
+                rows.map(|i| self.keep(0, i).then_some(i as i64))
+                    .collect::<Int64Array>(),
+            ),
+            1 => column(
+                "age",
+                true,
+                rows.map(|i| self.keep(1, i).then_some((i % 100) as i32))
+                    .collect::<Int32Array>(),
+            ),
+            2 => column(
+                "score",
+                true,
+                rows.map(|i| self.keep(2, i).then_some(i as f64 * 0.5))
+                    .collect::<Float64Array>(),
+            ),
+            3 => column(
+                "name",
+                true,
+                rows.map(|i| self.keep(3, i).then(|| format!("user-{i}")))
+                    .collect::<StringArray>(),
+            ),
+            _ => column(
+                "cat",
+                true,
+                rows.map(|i| self.keep(4, i).then_some(CATS[(i % 5) as usize]))
+                    .collect::<StringArray>(),
+            ),
+        }
     }
 
     /// Eight REQUIRED fixed-width columns. `u64` sits above 2^62, so every

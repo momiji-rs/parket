@@ -41,6 +41,20 @@ fn h_matches_its_ruby_port() {
     );
 }
 
+/// Reference values from the Ruby port, `Bench::WriteData.scatter`.
+#[test]
+fn scatter_matches_its_ruby_port() {
+    assert_eq!(shapes::scatter(0, 0), 3_105_442_829);
+    assert_eq!(shapes::scatter(1, 0), 470_346_627);
+    assert_eq!(shapes::scatter(3, 12_345), 3_809_107_102);
+    assert_eq!(shapes::scatter(5, 499_999), 2_232_315_812);
+    // Spread enough that a month of payments has no two amounts in a row.
+    let amounts: Vec<u64> = (0..1000)
+        .map(|i| shapes::scatter(3, i) % 5_000_000)
+        .collect();
+    assert!(amounts.windows(2).all(|pair| pair[0] != pair[1]));
+}
+
 #[test]
 fn sha256_matches_the_published_vectors() {
     assert_eq!(
