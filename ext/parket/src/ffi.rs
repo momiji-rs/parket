@@ -940,6 +940,15 @@ pub(crate) unsafe fn is_utf8_text(string: VALUE, utf8: c_int) -> bool {
     range == ASCII_ONLY || (range == VALID && ENCODING_GET(string) == utf8)
 }
 
+/// Whether `string` is nothing but ASCII characters: bytes below 128 in
+/// an encoding that ASCII is part of. See `is_utf8_text`.
+///
+/// SAFETY: GVL held; `string` is a String that is alive.
+#[inline(always)]
+pub(crate) unsafe fn is_ascii_text(string: VALUE) -> bool {
+    rb_enc_str_coderange(string) == ASCII_ONLY
+}
+
 /// The name of the encoding of `string`, for a message.
 pub(crate) fn encoding_name(_ruby: &Ruby, string: VALUE) -> String {
     // SAFETY: `_ruby` proves the GVL is held, and the caller keeps the

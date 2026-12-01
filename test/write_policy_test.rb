@@ -60,8 +60,8 @@ class WritePolicyTest < Minitest::Test
 
   # Asserts that the call raises +error_class+ with +message+ before a
   # file, or the beginning of one, exists.
-  def assert_refused(error_class, message, **options)
-    error = assert_raises(error_class) { Parket.write(@out, schema: SCHEMA, **options) { flunk "the block ran" } }
+  def assert_refused(error_class, message, schema: SCHEMA, **options)
+    error = assert_raises(error_class) { Parket.write(@out, schema:, **options) { flunk "the block ran" } }
 
     assert_equal message, error.message
     assert_empty Dir.children(@dir)
@@ -511,6 +511,55 @@ class WritePolicyTest < Minitest::Test
     assert_equal rows, read_rows
   end
 
+  # Times of day, UUIDs and fixed_binary values choose like numbers, by
+  # how many of the values looked at are distinct, however few rows
+  # there are: a time of day is an integer, whose direct encoding is the
+  # differences, and the other two are plain. 5000 rows of:
+  SIZED = {
+    "rising_ms" => ["time(ms) not null", ->(index) { index * 1_000_000 }, [:delta_binary_packed]],
+    "rising_ns" => ["time(ns)", ->(index) { (index % 10).zero? ? nil : index * 7 }, %i[rle delta_binary_packed]],
+    "few_times" => ["time(us) not null", ->(index) { (index % 24) * 3_600_000_000_000 }, DICTIONARY],
+    "unique_uuids" => ["uuid not null", ->(index) { format("%08x-0000-4000-8000-%012x", index, index) }, [:plain]],
+    "few_uuids" => ["uuid", ->(index) { format("%08x-0000-4000-8000-000000000000", index % 9) }, %i[plain rle rle_dictionary]],
+    "unique_codes" => ["fixed_binary(4) not null", ->(index) { [index].pack("N") }, [:plain]],
+    "few_codes" => ["fixed_binary(2) not null", ->(index) { %w[TW US JP][index % 3] }, DICTIONARY]
+  }.freeze
+
+  def sized_file(count = 5000, **options)
+    rows = Array.new(count) { |index| SIZED.values.map { |_type, value, _encodings| value.call(index) } }
+    Parket.write(@out, schema: SIZED.transform_values(&:first), **options) { |w| w.append_rows(rows) }
+    rows.map { |row| row.each_with_index.map { |cell, column| column >= 5 ? cell.b : cell } }
+  end
+
+  def test_times_uuids_and_fixed_binary_choose_their_encoding_by_their_values
+    rows = sized_file
+
+    assert_equal [SIZED.transform_values(&:last)], encodings
+    assert_equal rows, read_rows
+    # A hundred rows are as telling as five thousand: these are not the
+    # columns of text that get a dictionary while they are short.
+    sized_file(100)
+
+    assert_equal [SIZED.transform_values(&:last)], encodings
+    sized_file(delta: false)
+
+    assert_equal [SIZED.transform_values(&:last).merge("rising_ms" => [:plain], "rising_ns" => %i[plain rle])], encodings
+    sized_file(dictionary: true)
+
+    assert_equal [SIZED.keys.to_h { |name| [name, SIZED[name].first.end_with?("not null") ? DICTIONARY : %i[plain rle rle_dictionary]] }],
+                 encodings
+    rows = sized_file(dictionary: false)
+
+    assert_equal [{ "rising_ms" => [:delta_binary_packed], "rising_ns" => %i[rle delta_binary_packed],
+                    "few_times" => [:delta_binary_packed], "unique_uuids" => [:plain], "few_uuids" => %i[plain rle],
+                    "unique_codes" => [:plain], "few_codes" => [:plain] }], encodings
+    assert_equal rows, read_rows
+    sized_file(dictionary: { few_uuids: false, "unique_codes" => true, rising_ms: true })
+
+    assert_equal [SIZED.transform_values(&:last).merge("few_uuids" => %i[plain rle], "unique_codes" => DICTIONARY,
+                                                       "rising_ms" => DICTIONARY)], encodings
+  end
+
   # A column is found by its whole name, dots and all.
   def test_the_encoding_of_columns_with_dots_in_their_names
     names = ["a.b", "a", "b", "a.b.c", "."]
@@ -520,15 +569,104 @@ class WritePolicyTest < Minitest::Test
     assert_equal [names.to_h { |name| [name, [:delta_binary_packed]] }], encodings
   end
 
+  # A dictionary for the columns that are named, by a String or a
+  # Symbol, and the choice of each chunk for the others.
+  def test_a_dictionary_for_the_columns_that_are_named
+    rows = columns_file(dictionary: { "rising" => true, few_ints: false, "unique_strings" => true, few_strings: false,
+                                      unique_floats: :auto, "few_floats" => :auto, flags: true })
+
+    assert_equal [{
+      "rising" => DICTIONARY, "rising_or_null" => %i[rle delta_binary_packed], "few_ints" => [:delta_binary_packed],
+      "unique_strings" => DICTIONARY, "few_strings" => [:plain], "unique_floats" => [:plain],
+      "few_floats" => DICTIONARY, "flags" => [:plain], "unique_bytes" => [:plain]
+    }], encodings
+    assert_equal rows, read_rows
+    # No column named is every column left to choose.
+    columns_file(dictionary: {})
+    chosen = encodings
+    columns_file
+
+    assert_equal encodings, chosen
+  end
+
+  # What is said of a column holds in every row group, where the choice
+  # of a chunk is made anew in each; and without delta, a column that is
+  # denied its dictionary is plain.
+  def test_a_named_column_is_written_the_same_way_in_every_row_group
+    names = %w[alpha beta gamma delta epsilon]
+    rows = Array.new(10_000) { |index| index < 5000 ? [index % 5, names[index % 5], index % 5] : [index, "u-#{index}", index] }
+    schema = { n: "int64 not null", s: "string not null", auto: "int64 not null" }
+    SHAPES.each do |shape, append|
+      Parket.write(@out, schema:, row_group_rows: 5000, dictionary: { n: false, s: true }) { |w| append.call(w, rows) }
+
+      assert_equal [{ "n" => [:delta_binary_packed], "s" => DICTIONARY, "auto" => DICTIONARY },
+                    { "n" => [:delta_binary_packed], "s" => DICTIONARY, "auto" => [:delta_binary_packed] }], encodings, shape
+    end
+    assert_equal rows, read_rows
+    Parket.write(@out, schema:, row_group_rows: 5000, dictionary: { n: false, s: true }, delta: false) do |w|
+      w.append_rows(rows)
+    end
+
+    assert_equal [{ "n" => [:plain], "s" => DICTIONARY, "auto" => DICTIONARY },
+                  { "n" => [:plain], "s" => DICTIONARY, "auto" => [:plain] }], encodings
+  end
+
+  # The Hash is read when the writer is opened: what is done to it
+  # afterwards changes nothing, and it is left as it was.
+  def test_the_dictionary_hash_is_read_once
+    dictionary = { "id" => true }
+    Parket.write(@out, schema: SCHEMA, dictionary:) do |w|
+      dictionary["id"] = false
+      dictionary[:nothing] = 1
+      w.append_rows(ROWS)
+    end
+
+    # The column of names may hold nulls, whose levels are RLE.
+    assert_equal [{ "id" => DICTIONARY, "name" => %i[plain rle rle_dictionary] }], encodings
+    assert_equal({ "id" => false, nothing: 1 }, dictionary)
+    Parket.write(@out, schema: SCHEMA, dictionary: { "id" => true, name: false }.freeze) { |w| w.append_rows(ROWS) }
+
+    assert_equal [{ "id" => DICTIONARY, "name" => %i[plain rle] }], encodings
+  end
+
   def test_bad_dictionary_and_delta
-    message = "dictionary must be :auto, true or false, got "
+    message = "dictionary must be :auto, true, false or a Hash of column name to one of them, got "
     assert_refused ArgumentError, "#{message}nil", dictionary: nil
     assert_refused ArgumentError, "#{message}\"auto\"", dictionary: "auto"
     assert_refused ArgumentError, "#{message}:always", dictionary: :always
     assert_refused ArgumentError, "#{message}1", dictionary: 1
-    assert_refused ArgumentError, "#{message}{\"id\" => true}", dictionary: { "id" => true }
+    assert_refused ArgumentError, "#{message}[[\"id\", true]]", dictionary: [["id", true]]
     assert_refused TypeError, "delta must be true or false, got NilClass", delta: nil
     assert_refused TypeError, "delta must be true or false, got Symbol", delta: :auto
+    assert_refused TypeError, "delta must be true or false, got Hash", delta: { "id" => false }
+  end
+
+  def test_a_bad_dictionary_hash
+    schema = 'the schema has "id", "name"'
+    assert_refused ArgumentError, "dictionary: unknown column \"idd\"; #{schema}", dictionary: { "idd" => true }
+    assert_refused ArgumentError, "dictionary: unknown column \"ID\"; #{schema}", dictionary: { id: true, ID: true }
+    assert_refused ArgumentError, "dictionary: unknown column \"\"; #{schema}", dictionary: { "" => true }
+    # The characters of a name in another encoding are other bytes, and
+    # another name.
+    assert_refused ArgumentError, "dictionary: unknown column \"id\", a name in UTF-16LE; #{schema}",
+                   dictionary: { "id".encode("UTF-16LE") => true }
+    assert_refused TypeError, "dictionary key 0: expected a String or a Symbol, got Integer", dictionary: { 0 => true }
+    assert_refused TypeError, "dictionary key nil: expected a String or a Symbol, got NilClass", dictionary: { nil => true }
+    assert_refused TypeError, 'dictionary key ["id"]: expected a String or a Symbol, got Array', dictionary: { ["id"] => true }
+    value = 'dictionary "id": must be :auto, true or false, got '
+    assert_refused ArgumentError, "#{value}nil", dictionary: { id: nil }
+    assert_refused ArgumentError, "#{value}1", dictionary: { "id" => 1 }
+    assert_refused ArgumentError, "#{value}\"true\"", dictionary: { id: "true" }
+    assert_refused ArgumentError, "#{value}:plain", dictionary: { name: true, id: :plain }
+    assert_refused ArgumentError, "#{value}{id: true}", dictionary: { id: { id: true } }
+    assert_refused ArgumentError, 'dictionary "id": this column is there twice', dictionary: { "id" => true, id: true }
+    assert_refused ArgumentError, 'dictionary "name": this column is there twice',
+                   dictionary: { id: false, name: true, "name" => true }
+    # A schema of more columns than a message lists.
+    wide = (1..25).to_h { |index| ["c#{index}", :int64] }
+    listed = (1..20).map { |index| "\"c#{index}\"" }.join(", ")
+    assert_refused ArgumentError, "dictionary: unknown column \"c0\"; the schema has #{listed}, ... (5 more)",
+                   schema: wide, dictionary: { c0: true }
   end
 
   # --- the other options -----------------------------------------------
@@ -611,7 +749,7 @@ class WritePolicyTest < Minitest::Test
   TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
              queue_bytes: 8 << 20, long_queue_bytes: 0, open_groups: 0, open_bytes: 0, small_bytes: 64 << 10,
              gather_bytes: 32 << 20, unheld_bytes: 32 << 20, encode: true, sink_delay: 0, inline_close: true, spawn: true,
-             buffers_only: false, decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent,
+             decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent,
              spill_bytes: 8 << 20, drain_bytes: 4 << 20, encode_delay: 0, fault: 0 }.freeze
 
   def test_write_tuning_returns_what_it_replaced

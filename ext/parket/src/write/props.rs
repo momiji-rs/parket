@@ -10,21 +10,44 @@ use std::{
 
 use parquet::{
     basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel},
-    file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder},
+    file::properties::{
+        EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
+        DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH, DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+    },
     schema::types::ColumnPath,
 };
 
 use super::{
     column::{Parts, Values},
-    schema::{ColumnSpec, Storage},
+    schema::{ColumnSpec, Kind, Storage},
 };
+
+/// What the `dictionary:` option says of the columns: whether a column
+/// is written with a dictionary, or without one, or `None` to let every
+/// chunk of it choose by its first values.
+pub(crate) enum Dictionary {
+    /// The same for every column.
+    All(Option<bool>),
+    /// One for each column, in the order of the schema: the option was a
+    /// Hash, and a column it does not name chooses by its values.
+    Each(Vec<Option<bool>>),
+}
+
+impl Dictionary {
+    /// What was said of column `column`.
+    pub(crate) fn of(&self, column: usize) -> Option<bool> {
+        match self {
+            Self::All(all) => *all,
+            Self::Each(each) => each.get(column).copied().flatten(),
+        }
+    }
+}
 
 /// What `Parket.write` was told about how to encode the file.
 pub(crate) struct Options {
     compression: Compression,
     statistics: bool,
-    /// `None` to let every column chunk choose by its first values.
-    pub(crate) dictionary: Option<bool>,
+    pub(crate) dictionary: Dictionary,
     delta: bool,
 }
 
@@ -39,7 +62,7 @@ impl Options {
         codec: &str,
         level: Option<Level<'_>>,
         statistics: bool,
-        dictionary: Option<bool>,
+        dictionary: Dictionary,
         delta: bool,
     ) -> Result<Self, String> {
         Ok(Self {
@@ -71,11 +94,15 @@ impl Options {
                 .set_compression(self.compression)
                 .set_statistics_enabled(statistics);
             for column in columns {
+                let path = || ColumnPath::new(vec![column.name.clone()]);
                 if let Some(encoding) = self.direct(column) {
                     // With a dictionary this is what the column falls
                     // back to; without, what it is written in.
-                    builder = builder
-                        .set_column_encoding(ColumnPath::new(vec![column.name.clone()]), encoding);
+                    builder = builder.set_column_encoding(path(), encoding);
+                }
+                if !bounded(column) {
+                    builder =
+                        builder.set_column_statistics_enabled(path(), EnabledStatistics::None);
                 }
             }
             builder
@@ -92,6 +119,36 @@ impl Options {
         let integers = matches!(column.kind.storage(), Storage::I32 | Storage::I64);
         (integers && self.delta).then_some(Encoding::DELTA_BINARY_PACKED)
     }
+}
+
+/// The most bytes of a smallest or a largest value that arrow-rs writes
+/// as they are: it cuts a longer one to this many
+/// (`DEFAULT_STATISTICS_TRUNCATE_LENGTH`, and the same again for the
+/// index of the pages), for every column of bytes, of a fixed length or
+/// not, and takes no other length for one column than for the rest.
+const MOST_BOUND_BYTES: i32 = 64;
+
+// An arrow-rs that cuts at another length, or at none, is one to look at
+// `bounded` again for: the build stops here rather than write bounds that
+// were cut for a column this lets through.
+const _: () = assert!(
+    matches!(DEFAULT_STATISTICS_TRUNCATE_LENGTH, Some(64))
+        && matches!(DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH, Some(64))
+);
+
+/// Whether the smallest and the largest value of `column` can be written
+/// as what they are: whether statistics can be written for it at all.
+///
+/// A long string that is cut short is still a bound of its column. A
+/// value of a fixed_binary column that is cut short is no value of the
+/// column: a reader that takes the bounds of such a column for values of
+/// its length reads past their end, and pyarrow 26 ends the process over
+/// a file that has them, before it has read a row. So a fixed_binary
+/// column of more bytes than arrow-rs leaves whole gets no statistics,
+/// whatever was asked for: neither bounds nor a count of its nulls,
+/// which arrow-rs writes together or not at all.
+fn bounded(column: &ColumnSpec) -> bool {
+    !matches!(column.kind, Kind::FixedBinary(width) if width > MOST_BOUND_BYTES)
 }
 
 /// What the footer of a file names as its writer.

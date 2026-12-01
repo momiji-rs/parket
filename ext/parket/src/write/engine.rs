@@ -286,13 +286,6 @@ impl Rigged {
     }
 }
 
-/// Whether a writer opens for a column that it reads no values for, if
-/// the column has a packed form: its values can then be appended as a
-/// `Parket::Buffer` and in no other way. Off unless a test or a benchmark
-/// turns it on: a column the writer cannot take a row for is not one it
-/// offers. The columns this is about are those of a time of day.
-static BUFFERS_ONLY: AtomicBool = AtomicBool::new(false);
-
 /// How a `BigDecimal` is read: 0 for `Route::Scientific` and 1 for
 /// `Route::Plain`. Set when the extension is loaded, by the version of
 /// bigdecimal it finds; a test or a benchmark sets it to have both ways
@@ -332,7 +325,7 @@ enum Setting {
     Route(&'static AtomicU8),
 }
 
-const SETTINGS_LEN: usize = 22;
+const SETTINGS_LEN: usize = 21;
 
 static SETTINGS: [(&str, Setting); SETTINGS_LEN] = [
     ("handoff_rows", Setting::Count(&HANDOFF_ROWS)),
@@ -351,7 +344,6 @@ static SETTINGS: [(&str, Setting); SETTINGS_LEN] = [
     ("sink_delay", Setting::Millis(&SINK_DELAY_MS)),
     ("inline_close", Setting::Flag(&INLINE_CLOSE)),
     ("spawn", Setting::Flag(&SPAWN)),
-    ("buffers_only", Setting::Flag(&BUFFERS_ONLY)),
     ("decimal_route", Setting::Route(&DECIMAL_ROUTE)),
     ("spill_bytes", Setting::Count(&SPILL_BYTES)),
     ("drain_bytes", Setting::Count(&DRAIN_BYTES)),
@@ -362,7 +354,7 @@ static SETTINGS: [(&str, Setting); SETTINGS_LEN] = [
 /// `Parket._write_tuning(handoff_rows:, grid_rows:, handoff_bytes:,
 /// column_bytes:, protect:, queue_bytes:, long_queue_bytes:, open_groups:,
 /// open_bytes:, small_bytes:, gather_bytes:, unheld_bytes:, encode:, sink_delay:, inline_close:,
-/// spawn:, buffers_only:, decimal_route:, spill_bytes:, drain_bytes:,
+/// spawn:, decimal_route:, spill_bytes:, drain_bytes:,
 /// encode_delay:, fault:)`: sets the given
 /// settings for the writers opened from now on, and returns all of them as
 /// they were before the call, as a Hash that can be passed back to restore
@@ -493,8 +485,6 @@ pub(crate) struct Limits {
     pub(crate) protect: bool,
     /// See `UNHELD_BYTES`.
     pub(crate) unheld_bytes: usize,
-    /// See `BUFFERS_ONLY`.
-    pub(crate) buffers_only: bool,
     /// See `DECIMAL_ROUTE`.
     pub(crate) decimal_route: Route,
 }
@@ -512,7 +502,6 @@ impl Limits {
             row_group_bytes: row_group_bytes.max(1),
             protect: PROTECT.load(Ordering::Relaxed),
             unheld_bytes: UNHELD_BYTES.load(Ordering::Relaxed),
-            buffers_only: BUFFERS_ONLY.load(Ordering::Relaxed),
             decimal_route: route_of(DECIMAL_ROUTE.load(Ordering::Relaxed)),
         }
     }
@@ -1532,10 +1521,11 @@ impl Engine {
                 .fields()
                 .iter()
                 .zip(columns)
-                .map(|(field, column)| Lane {
+                .enumerate()
+                .map(|(index, (field, column))| Lane {
                     field: Arc::clone(field),
                     kind: column.kind,
-                    choice: match (options.dictionary, column.kind) {
+                    choice: match (options.dictionary.of(index), column.kind) {
                         // A boolean is written without one whatever is
                         // asked: its sample would say the same.
                         (_, Kind::Boolean) | (Some(false), _) => Choice::Direct,

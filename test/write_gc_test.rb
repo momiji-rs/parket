@@ -302,6 +302,147 @@ class WriteGcTest < Minitest::Test
     ], refused
   end
 
+  # --- every shape, times of day, UUIDs and fixed_binary ----------------
+
+  # The cells of a row of FIXED as a reader gives them: the values of a
+  # fixed_binary column as bytes.
+  def binary_cells(row)
+    row.each_with_index.map { |cell, column| [6, 7].include?(column) && cell ? cell.b : cell }
+  end
+
+  def test_times_uuids_and_fixed_binary_under_gc_stress
+    rows = Array.new(60) { |index| fixed_row(index) }
+    expected = rows.map { |row| binary_cells(row) }
+    [{ handoff_rows: 9, grid_rows: 4 }, { handoff_rows: 9, grid_rows: 4, protect: true }].each do |tuning|
+      with_tuning(**tuning) do
+        SHAPES.each_key do |shape|
+          file = stressed { write(FIXED, rows, shape:, row_group_rows: 25, dictionary: { "uuid" => true, code: false }) }
+          groups = stressed { file.row_groups }
+
+          assert_equal [25, 25, 10], groups.map(&:num_rows), shape
+          assert_equal tagged(expected), tagged(read_rows), shape
+        end
+      end
+    end
+  end
+
+  # The rows, their Strings and the names of the columns are moved
+  # between the appends: a UUID and a fixed_binary value are read from
+  # the bytes of a String where they are at that moment, and most of
+  # these are short enough to be in the object that moves.
+  def test_times_uuids_and_fixed_binary_with_the_heap_compacted_between_appends
+    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
+
+    rows = Array.new(90) { |index| fixed_row(index) }
+    SHAPES.each do |shape, append|
+      error = nil
+      Parket.write(@out, schema: FIXED) do |w|
+        rows.each_slice(30) do |slice|
+          GC.verify_compaction_references(expand_heap: true, toward: :empty)
+          append.call(w, slice)
+        end
+        GC.verify_compaction_references(expand_heap: true, toward: :empty)
+        bad = FIXED.keys.zip(fixed_row(90)).to_h { |name, cell| [name, [name == "key" ? "not a uuid" : cell]] }
+        error = assert_raises(RangeError) { w.append_batch(bad) }
+      end
+
+      assert_match(/\Arow 90, column "key" \(uuid not null\): a String of 10 bytes that is not the 36 characters of a UUID, /,
+                   error.message, shape)
+      assert_equal "key", error.column
+      assert_equal tagged(rows.map { |row| binary_cells(row) }), tagged(read_rows), shape
+    end
+  end
+
+  def test_times_uuids_and_fixed_binary_with_auto_compact
+    skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)
+
+    rows = Array.new(200) { |index| fixed_row(index) }
+    previous = GC.auto_compact
+    GC.auto_compact = true
+    with_tuning(handoff_rows: 16, grid_rows: 8) do
+      SHAPES.each do |shape, append|
+        Parket.write(@out, schema: FIXED, row_group_rows: 70) do |w|
+          rows.each_slice(20) do |slice|
+            append.call(w, slice)
+            GC.start
+          end
+        end
+
+        assert_equal tagged(rows.map { |row| binary_cells(row) }), tagged(read_rows), shape
+      end
+    end
+  ensure
+    GC.auto_compact = previous unless previous.nil?
+  end
+
+  # Value errors of these columns with a collection at every allocation.
+  def test_value_errors_of_times_uuids_and_fixed_binary_under_gc_stress
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    refused = []
+    stressed do
+      Parket.write(@out, schema: { t: "time(ms) not null", u: :uuid, f: "fixed_binary(2)" }) do |w|
+        [[0, uuid, "ab"], [1, uuid, "ab"], [86_400_000_000_000, nil, nil], [Time.at(0), nil, nil], [nil, nil, nil],
+         [1_000_000, uuid.delete("-"), "ab"], [1_000_000, uuid.encode("UTF-16LE"), "ab"], [1_000_000, :uuid, "ab"],
+         [1_000_000, uuid, "abc"], [1_000_000, uuid, 7], { t: 2_000_000, "u" => uuid.upcase, f: "\xFF\x00".b },
+         { "t" => 3_000_000, u: "x", "f" => nil }].each do |row|
+          w.append_rows([row])
+        rescue Parket::RowError => error
+          refused << [error.row, error.column, error.class, error.message[/: (.*)/, 1]]
+        end
+      end
+    end
+
+    assert_equal [[0, uuid, "ab".b], [2_000_000, uuid, "\xFF\x00".b]], read_rows
+    form = 'the 36 characters of a UUID, 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12, as in ' \
+           '"550e8400-e29b-41d4-a716-446655440000"'
+    assert_equal [
+      [1, "t", RangeError, "1 ns is not a whole number of milliseconds: time(ms) keeps multiples of 1000000 nanoseconds"],
+      [1, "t", RangeError, "86400000000000 is out of range for time(ms), which holds the nanoseconds since midnight, " \
+                           "0 to 86399999999999"],
+      [1, "t", TypeError, "expected an Integer, the nanoseconds since midnight, got Time; a Time is an instant, and a " \
+                          "time of day is what its clock reads: the nanoseconds since its midnight"],
+      [1, "t", TypeError, "nil in a column that is not nullable"],
+      [1, "u", RangeError, "a String of 32 bytes that is not #{form}"],
+      [1, "u", RangeError, "a String in UTF-16LE that is not ASCII text; a uuid column takes #{form}"],
+      [1, "u", TypeError, "expected a String, the 36 characters of a UUID, got Symbol"],
+      [1, "f", RangeError, "a String of 3 bytes, and every value of fixed_binary(2) has 2"],
+      [1, "f", TypeError, "expected a String, got Integer 7"],
+      [2, "u", RangeError, "a String of 1 bytes that is not #{form}"]
+    ], refused
+  end
+
+  # Parket::Buffer.for and the append of what it made, with a collection
+  # at every allocation and the heap compacted in between: buffers of a
+  # few bytes, which are in the object of their String and move with it,
+  # and of thousands, which are shared with the String they were given
+  # in, which is dropped and collected before the append.
+  def test_buffer_for_under_gc_stress_with_the_heap_compacted
+    values = { few: [1, nil, -3, 4], many: Array.new(3000) { |index| (index % 9).zero? ? nil : index - 1500 } }
+    values.each do |size, numbers|
+      flags = numbers.map { |number| number&.odd? }
+      Parket.write(@out, schema: { n: :int64, d: :date, flag: :boolean, t: "time(us)" }, row_group_rows: 1000) do |w|
+        3.times do
+          made = stressed do
+            validity = [numbers.map { |number| number.nil? ? "0" : "1" }.join].pack("b*")
+            [Parket::Buffer.for(:int64, numbers.map(&:to_i).pack("q<*"), validity:),
+             Parket::Buffer.for("int32", numbers.map(&:to_i).pack("l<*"), validity: validity.dup),
+             Parket::Buffer.for(:uint8, flags.map { |flag| flag ? 1 : 0 }.pack("C*"), validity:),
+             Parket::Buffer.for(:int64, numbers.map { |number| number.to_i.abs }.pack("q<*"), validity:)]
+          end
+          GC.start
+          GC.verify_compaction_references(expand_heap: true, toward: :empty) if GC.respond_to?(:compact)
+          stressed { w.append_batch(made) }
+          stressed { assert_equal numbers, made[0].to_a }
+        end
+      end
+
+      expected = [numbers, numbers.map { |number| number && (Date.new(1970, 1, 1) + number) }, flags,
+                  numbers.map { |number| number && (number.abs * 1000) }].map { |column| column * 3 }
+
+      assert_equal expected, Parket.open(@out) { |f| f.schema.names.map { |name| f.column(name).to_a } }, size
+    end
+  end
+
   # --- every kind of destination ---------------------------------------
 
   # Every shape into every kind of destination, with a collection that
@@ -501,6 +642,59 @@ class WriteGcTest < Minitest::Test
               # The buffers are let go of in the middle of the next: the
               # append is all that keeps their Strings.
               table = packed.dup
+              dropper = Thread.new do
+                Thread.pass until w.num_rows > 44_000
+                table.clear
+              end
+              stressed { w.append_batch(table) }
+              dropper.join
+            end
+          end
+        ensure
+          stop = true
+          collector.join
+        end
+      end
+
+      written = Parket.open(@out) { |f| f.schema.names.map { |name| f.column(name).to_a } }
+
+      assert_equal(columns.map { |values| values + values }, written)
+    end
+  end
+
+  # The same for the buffers Parket::Buffer.for makes: their bytes are
+  # those of Strings the test gave it, which it drops, and which the
+  # collector has every chance to take or to move while the append
+  # copies.
+  def test_the_buffers_of_buffer_for_are_copied_while_another_thread_collects_and_compacts
+    columns = [Array.new(40_000) { |index| index }, Array.new(40_000) { |index| (index % 7).zero? ? nil : index % 1000 },
+               Array.new(40_000) { |index| index * 0.25 }, Array.new(40_000) { |index| (index % 11).zero? ? nil : index.odd? }]
+    make = lambda do
+      formats = %w[q<* l<* E* C*]
+      columns.zip(%i[int64 int32 float64 uint8], formats).map do |values, type, format|
+        numbers = values.map { |value| { nil => 0, true => 1, false => 0 }.fetch(value, value) }
+        validity = [values.map { |value| value.nil? ? "0" : "1" }.join].pack("b*")
+        # Strings of this call alone: the buffer is all that keeps their
+        # bytes once it returns.
+        Parket::Buffer.for(type, numbers.pack(format), validity: values.include?(nil) ? validity : nil)
+      end
+    end
+    [0, 2].each do |threads|
+      with_tuning(unheld_bytes: 0, handoff_rows: 2048, small_bytes: 0, sink_delay: 2) do
+        stop = false
+        collector = Thread.new do
+          until stop
+            Array.new(500) { |index| "filler-#{index}" * 20 }
+            GC.start
+            GC.compact if GC.respond_to?(:compact)
+          end
+        end
+        begin
+          compacting do
+            Parket.write(@out, schema: NUMBERS, threads:, row_group_rows: 4096) do |w|
+              packed = make.call
+              stressed { w.append_batch(packed) }
+              table = make.call
               dropper = Thread.new do
                 Thread.pass until w.num_rows > 44_000
                 table.clear

@@ -70,7 +70,27 @@ class WriteRoundtripTest < Minitest::Test
     "decimal(19, 0)" => [BigDecimal("0"), BigDecimal("-#{"9" * 19}"), BigDecimal("9" * 19), BigDecimal("1"),
                          BigDecimal("-9223372036854775809")],
     "decimal(38, 10)" => [BigDecimal("0"), BigDecimal("-#{"9" * 28}.#{"9" * 10}"), BigDecimal("#{"9" * 28}.#{"9" * 10}"),
-                          BigDecimal("1e-10"), BigDecimal("12345678901234567890.0123456789")]
+                          BigDecimal("1e-10"), BigDecimal("12345678901234567890.0123456789")],
+    # Times of day as a reader gives them out, nanoseconds since midnight
+    # whatever the unit: midnight, the first and the last count of the
+    # unit, and noon.
+    "time(ms)" => [0, 1_000_000, 86_399_999_000_000, 43_200_000_000_000, 45_296_789_000_000],
+    "time(us)" => [0, 1_000, 86_399_999_999_000, 43_200_000_000_000, 45_296_789_012_000],
+    "time(ns)" => [0, 1, 86_399_999_999_999, 43_200_000_000_000, 45_296_789_012_345],
+    # UUIDs as a reader gives them out, and bytes of a fixed number: the
+    # first and the last of each, and the two either side of the middle,
+    # which are in this order as numbers without a sign and in the other
+    # as numbers with one.
+    "uuid" => %w[00000000-0000-0000-0000-000000000000 80000000-0000-0000-0000-000000000000
+                 7fffffff-ffff-ffff-ffff-ffffffffffff ffffffff-ffff-ffff-ffff-ffffffffffff
+                 550e8400-e29b-41d4-a716-446655440000],
+    "fixed_binary(1)" => ["\x00".b, "\x80".b, "\x7F".b, "\xFF".b, "a".b],
+    "fixed_binary(4)" => ["\x00\x00\x00\x00".b, "\x80\x00\x00\x00".b, "\x7F\xFF\xFF\xFF".b, "\xFF\xFF\xFF\xFF".b, "text".b],
+    "fixed_binary(16)" => [("\x00" * 16).b, "\x80#{"\x00" * 15}".b, "\x7F#{"\xFF" * 15}".b, ("\xFF" * 16).b,
+                           "0123456789abcdef".b],
+    # The most bytes of which the smallest and the largest are written.
+    "fixed_binary(64)" => [("\x00" * 64).b, "\x80#{"\x00" * 63}".b, "\x7F#{"\xFF" * 63}".b, ("\xFF" * 64).b,
+                           ("ab" * 32).b]
   }.each_value(&:freeze).freeze
 
   def with_tuning(**settings)
@@ -491,6 +511,78 @@ class WriteRoundtripTest < Minitest::Test
     assert_equal files[0], files[1]
   end
 
+  # --- times of day, UUIDs and fixed_binary ------------------------------
+
+  def test_times_uuids_and_fixed_binary_in_one_file_through_every_shape
+    rows = Array.new(1000) { |index| fixed_row(index) }
+    SHAPES.each_key do |shape|
+      file = write(FIXED, rows, shape:)
+
+      assert_equal 1000, file.num_rows, shape
+      assert_equal tagged(rows.map { |row| binary_cells(row) }), tagged(read_rows), shape
+      Parket.open(@out) { |f| assert_equal file.schema, f.schema }
+    end
+  end
+
+  def test_times_uuids_and_fixed_binary_cross_chunks_hand_offs_and_row_groups
+    rows = Array.new(1000) { |index| fixed_row(index) }
+    [{ handoff_rows: 7, grid_rows: 3 }, { handoff_rows: 7, grid_rows: 3, protect: true }].each do |tuning|
+      with_tuning(**tuning) do
+        SHAPES.each_key do |shape|
+          file = write(FIXED, rows, shape:, row_group_rows: 64)
+
+          assert_equal ([64] * 15) + [40], file.row_groups.map(&:num_rows), shape
+          assert_equal tagged(rows.map { |row| binary_cells(row) }), tagged(read_rows), shape
+        end
+      end
+    end
+  end
+
+  # The cells of a row of FIXED as a reader gives them: the values of a
+  # fixed_binary column as bytes.
+  def binary_cells(row)
+    row.each_with_index.map { |cell, column| [6, 7].include?(column) && cell ? cell.b : cell }
+  end
+
+  # The row groups the writer reports, and their statistics, against a
+  # reader's and against the same computed here.
+  def test_the_row_groups_of_times_uuids_and_fixed_binary
+    rows = Array.new(500) { |index| fixed_row(index) }
+    file = write(FIXED, rows, row_group_rows: 128)
+
+    Parket.open(@out) { |f| assert_equal f.row_groups, file.row_groups }
+    rows.each_slice(128).zip(file.row_groups) do |slice, group|
+      FIXED.each_key.with_index do |name, column|
+        cells = slice.map { |row| binary_cells(row)[column] }
+        statistics = group[name].statistics
+
+        assert_equal tagged([*cells.compact.minmax, cells.count(nil)]),
+                     tagged([statistics.min, statistics.max, statistics.null_count]), [group.index, name]
+      end
+    end
+  end
+
+  # Values of megabytes each, of which a hand-off holds a few: as long
+  # values of a string column are handed off as they come.
+  def test_fixed_binary_values_of_megabytes
+    width = 3 << 20
+    rows = Array.new(11) { |index| [index, index == 4 ? nil : (97 + index).chr * width] }
+    SHAPES.slice("<<", "append_rows", "append_batch of Arrays", "append_rows of Hashes with Symbol keys").each do |shape, append|
+      file = Parket.write(@out, schema: { id: "int64 not null", blob: "fixed_binary(#{width})" }, row_group_bytes: 20 << 20) do |w|
+        append.call(w, rows)
+      end
+
+      # A hand-off after the third value, which brings the column to
+      # 8 MiB, and a row group after the third hand-off.
+      assert_equal [9, 2], file.row_groups.map(&:num_rows), shape
+      Parket.open(@out) do |f|
+        assert_equal rows.map(&:first), f.column("id").to_a
+        # One at a time: a difference is megabytes to print.
+        f.column("blob").to_a.each_with_index { |value, index| assert(rows[index][1]&.b == value, "#{shape}, row #{index}") }
+      end
+    end
+  end
+
   # --- statistics ------------------------------------------------------
 
   # The smallest and the largest value and the null count of every chunk,
@@ -534,6 +626,35 @@ class WriteRoundtripTest < Minitest::Test
     assert_equal [[0, 39], [40, 79], [80, 99]], file.row_groups.map { |g| g["id"].statistics.then { [_1.min, _1.max] } }
     assert_equal [%w[s000 s039], %w[s040 s079], %w[s080 s099]],
                  file.row_groups.map { |g| g["s"].statistics.then { [_1.min, _1.max] } }
+  end
+
+  # The bounds of a fixed_binary column are values of the column, whole:
+  # up to 64 bytes each. Of a column of more bytes than that there are
+  # none, and no count of its nulls either: arrow-rs cuts every bound to
+  # 64 bytes, and one that is cut is no value of such a column any more,
+  # which is more than some readers survive.
+  def test_statistics_of_fixed_binary_columns_by_their_width
+    widths = [1, 16, 63, 64, 65, 100, 1000]
+    schema = widths.to_h { |width| ["w#{width}", "fixed_binary(#{width})"] }
+    rows = Array.new(40) { |index| widths.map { |width| index == 7 ? nil : ((index * 37) % 256).chr * width } }
+    file = write(schema, rows)
+
+    Parket.open(@out) { |f| assert_equal f.row_groups, file.row_groups }
+    widths.zip(file.row_groups[0].columns.map(&:statistics)) do |width, statistics|
+      if width > 64
+        assert_nil statistics, width
+      else
+        smallest, largest = rows.filter_map { |row| row[widths.index(width)]&.b }.minmax
+
+        assert_equal [smallest, largest, 1, true, true],
+                     [statistics.min, statistics.max, statistics.null_count, statistics.min_exact?, statistics.max_exact?], width
+      end
+    end
+    assert_equal rows.map { |row| row.map { |cell| cell&.b } }, read_rows
+    # With statistics off there are none for any.
+    file = write(schema, rows, statistics: false)
+
+    assert_equal [nil] * widths.size, file.row_groups[0].columns.map(&:statistics)
   end
 
   # A long string is cut to 64 bytes in the statistics, and what is left

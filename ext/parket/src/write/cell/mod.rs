@@ -274,7 +274,13 @@ pub(crate) enum What {
     Nil,
     /// A value of a class the column does not take.
     Class,
-    /// A number the column's type cannot hold.
+    /// A number the column's type cannot hold. Also what a time of day,
+    /// a UUID and a fixed_binary column refuse a value of the right class
+    /// with: an Integer that is no time of day of the column, a String
+    /// that is no UUID or of another length than the column has. Which
+    /// of these it was is told from the value where the message is made;
+    /// see `Bad::message`, and `Reader::Unread` for why there is no
+    /// variant of this enum for each.
     Range,
     /// An Integer for a float column that no float of the column is.
     Inexact,
@@ -447,40 +453,52 @@ pub(crate) enum Reader {
         scale: i8,
         route: Route,
     },
-    /// No value is read for the column: its values come packed, in a
-    /// `Parket::Buffer`, or not at all. Only a test or a benchmark opens
-    /// such a column, which is one of a time of day; see
-    /// `engine::Limits::buffers_only`.
+    /// No value is read for the column by `fill`: it is a time of day,
+    /// a UUID or a fixed_binary column, whose values `sized` reads, by
+    /// the kind of the column.
+    ///
+    /// These three have no variants of their own, and `What` none for
+    /// what they refuse, and `fill` still has the arm for this variant
+    /// that it had when the writer took no value for such a column. That
+    /// is on purpose. `fill` is made part of the function that converts a
+    /// chunk, and how the loops of that function come out depends on all
+    /// that is in it and on the types it handles: a variant more here, or
+    /// that arm gone, and the loops of the other columns were compiled
+    /// another way, 2 to 12% slower for one kind of file or another; see
+    /// `rows::convert_columns`, which has the measurements. As it is, the
+    /// function that converts a file without such a column is the one
+    /// that converted it before there were any: the same code, by its
+    /// size and by the instructions it runs.
     Unread,
 }
 
 impl Reader {
-    /// The reader of a column of `kind`; `None` for a kind this writer
-    /// takes no values for. `route` is how a `BigDecimal` is read.
-    pub(crate) fn of(kind: Kind, route: Route) -> Option<Self> {
-        let within = |low: i64, high: i64| Some(Self::Int32 { low, high });
+    /// The reader of a column of `kind`. `route` is how a `BigDecimal`
+    /// is read.
+    pub(crate) fn of(kind: Kind, route: Route) -> Self {
+        let within = |low: i64, high: i64| Self::Int32 { low, high };
         match kind {
-            Kind::Boolean => Some(Self::Boolean),
+            Kind::Boolean => Self::Boolean,
             Kind::Int8 => within(i64::from(i8::MIN), i64::from(i8::MAX)),
             Kind::Int16 => within(i64::from(i16::MIN), i64::from(i16::MAX)),
             Kind::Int32 => within(i64::from(i32::MIN), i64::from(i32::MAX)),
             Kind::UInt8 => within(0, i64::from(u8::MAX)),
             Kind::UInt16 => within(0, i64::from(u16::MAX)),
             Kind::UInt32 => within(0, i64::from(u32::MAX)),
-            Kind::Int64 => Some(Self::Int64),
-            Kind::UInt64 => Some(Self::UInt64),
-            Kind::Float32 => Some(Self::Float32),
-            Kind::Float64 => Some(Self::Float64),
-            Kind::String => Some(Self::String),
-            Kind::Binary => Some(Self::Binary),
-            Kind::Date => Some(Self::Date),
-            Kind::Timestamp { unit, utc } => Some(Self::Timestamp { unit, utc }),
-            Kind::Decimal { precision, scale } => Some(Self::Decimal {
+            Kind::Int64 => Self::Int64,
+            Kind::UInt64 => Self::UInt64,
+            Kind::Float32 => Self::Float32,
+            Kind::Float64 => Self::Float64,
+            Kind::String => Self::String,
+            Kind::Binary => Self::Binary,
+            Kind::Date => Self::Date,
+            Kind::Timestamp { unit, utc } => Self::Timestamp { unit, utc },
+            Kind::Decimal { precision, scale } => Self::Decimal {
                 precision,
                 scale,
                 route,
-            }),
-            Kind::Time(_) | Kind::Uuid | Kind::FixedBinary(_) => None,
+            },
+            Kind::Time(_) | Kind::Uuid | Kind::FixedBinary(_) => Self::Unread,
         }
     }
 
@@ -495,8 +513,9 @@ impl Reader {
     }
 
     /// What the column takes, for the message about a value of another
-    /// class.
-    fn expected(self) -> &'static str {
+    /// class. `kind` is the kind of the column, which says it for a
+    /// column that `sized` reads.
+    fn expected(self, kind: Kind) -> &'static str {
         match self {
             Self::Boolean => "true or false",
             Self::Int32 { .. } | Self::Int64 | Self::UInt64 => "an Integer",
@@ -506,7 +525,11 @@ impl Reader {
             Self::Date => "a Date",
             Self::Timestamp { .. } => "a Time",
             Self::Decimal { .. } => "a BigDecimal or an Integer",
-            Self::Unread => "the column as a Parket::Buffer",
+            Self::Unread => match kind {
+                Kind::Time(_) => "an Integer, the nanoseconds since midnight",
+                Kind::Uuid => "a String, the 36 characters of a UUID",
+                _ => "a String",
+            },
         }
     }
 
@@ -515,7 +538,7 @@ impl Reader {
     /// `class` is the name of the class of `value`.
     ///
     /// SAFETY: `value` is an immediate or an object that is alive.
-    unsafe fn advice(self, value: VALUE, class: &str) -> &'static str {
+    unsafe fn advice(self, kind: Kind, value: VALUE, class: &str) -> &'static str {
         // An ActiveSupport::TimeWithZone is no Time to the extension,
         // and is one to whoever reads the message.
         let time = ffi::is_time(value) || class == "ActiveSupport::TimeWithZone";
@@ -543,6 +566,10 @@ impl Reader {
             }
             Self::Decimal { .. } if ffi::is_string(value) => {
                 "; make a number of it first, as in BigDecimal(text)"
+            }
+            Self::Unread if time && matches!(kind, Kind::Time(_)) => {
+                "; a Time is an instant, and a time of day is what its clock reads: the \
+                 nanoseconds since its midnight"
             }
             _ => "",
         }
@@ -591,9 +618,14 @@ pub(crate) struct Filled {
 /// raise, and what it calls is told to `trace`. For the other readers
 /// `trace` may be null.
 ///
+/// `SIZED` says which of the two functions that convert a chunk this one
+/// is made part of, and nothing else: it is not looked at here. Each of
+/// the two has a copy of its own, and so each copy has the one caller
+/// that the compiler makes it part of; see `rows::convert_columns`.
+///
 /// SAFETY: GVL held; `ColumnBuilder::reserve` was called for `rows` rows
 /// since anything was appended.
-pub(crate) unsafe fn fill<S: Source>(
+pub(crate) unsafe fn fill<S: Source, const SIZED: bool>(
     reader: Reader,
     builder: &mut ColumnBuilder,
     source: &S,
@@ -836,8 +868,10 @@ pub(crate) unsafe fn fill<S: Source>(
                 |value, _| decimal::read(&calling, value, precision, scale, route),
             )
         }
-        // The first cell is refused, as a value of a class the column
-        // does not take: there is none it does.
+        // Not reached: a column that `sized` reads is given to `sized`.
+        // The arm is what it was when no value was taken for such a
+        // column, and refused the first cell as one of a class the column
+        // does not take. It stays as it is: see `Reader::Unread`.
         (Reader::Unread, _) => Err(match source.cell(0, column, trace) {
             Ok(cell) => Bad {
                 row: 0,
@@ -853,6 +887,109 @@ pub(crate) unsafe fn fill<S: Source>(
             },
         }),
         _ => Err(mismatch),
+    }
+}
+
+impl Reader {
+    /// Whether the values of the column are read by `sized`, and not by
+    /// `fill`.
+    #[inline(always)]
+    pub(crate) fn is_sized(self) -> bool {
+        matches!(self, Self::Unread)
+    }
+}
+
+/// `fill` for a column of times of day, of UUIDs or of fixed_binary
+/// values, by the `kind` of the column: the columns whose reader
+/// `is_sized`.
+///
+/// Not a part of `fill`, and not called from it: only the function that
+/// converts a chunk of a file with such a column calls it; see
+/// `rows::convert_columns`. What it refuses is `What::Range` for every
+/// value of the right class, whatever is wrong with it; see there.
+///
+/// SAFETY: as for `fill`.
+#[inline(never)]
+pub(crate) unsafe fn sized<S: Source>(
+    kind: Kind,
+    builder: &mut ColumnBuilder,
+    source: &S,
+    column: usize,
+    rows: usize,
+    column_bytes: usize,
+    trace: *mut Trace,
+) -> Result<Filled, Bad> {
+    let validity = &mut builder.validity;
+    let nulls = &mut builder.nulls;
+    match (kind, &mut builder.values) {
+        // One loop per unit, as for a timestamp. A time of day in
+        // milliseconds is below 2^31, and is looked at all the same.
+        (Kind::Time(Unit::Milli), Values::I32(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            trace,
+            0,
+            |value, _| {
+                temporal::time(value, temporal::NANOS_PER_MILLI)
+                    .and_then(|count| i32::try_from(count).map_err(|_| What::Range))
+            },
+        ),
+        (Kind::Time(Unit::Micro), Values::I64(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            trace,
+            0,
+            |value, _| temporal::time(value, temporal::NANOS_PER_MICRO),
+        ),
+        (Kind::Time(Unit::Nano), Values::I64(values)) => fixed(
+            values,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            trace,
+            0,
+            |value, _| temporal::time(value, 1),
+        ),
+        (Kind::Uuid, Values::Fixed { width, data }) => bytes::fill_fixed(
+            data,
+            *width,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            trace,
+            column_bytes,
+            true,
+        ),
+        (Kind::FixedBinary(_), Values::Fixed { width, data }) => bytes::fill_fixed(
+            data,
+            *width,
+            validity,
+            nulls,
+            source,
+            column,
+            rows,
+            trace,
+            column_bytes,
+            false,
+        ),
+        _ => Err(Bad {
+            row: 0,
+            column,
+            what: What::Mismatch,
+            value: ffi::NIL,
+        }),
     }
 }
 
@@ -1079,19 +1216,25 @@ impl Bad {
                 ruby.exception_type_error(),
                 format!(
                     "expected {}, got {got}{}",
-                    reader.expected(),
+                    reader.expected(kind),
                     // SAFETY: the value is on the caller's stack, and alive.
-                    unsafe { reader.advice(self.value, &described.class) }
+                    unsafe { reader.advice(kind, self.value, &described.class) }
                 ),
             ),
             What::Range => (
                 ruby.exception_range_error(),
-                match reader.holds() {
-                    Some(holds) => format!(
+                match (reader.holds(), kind) {
+                    (Some(holds), _) => format!(
                         "this {} is out of range for {kind}, which holds {holds}",
                         described.class
                     ),
-                    None => format!("{number} is out of range for {kind}"),
+                    (None, Kind::Time(unit)) => temporal::not_a_time(self.value, unit, kind, &number),
+                    (None, Kind::Uuid) => bytes::not_uuid(ruby, self.value),
+                    (None, Kind::FixedBinary(width)) => format!(
+                        "a String of {} bytes, and every value of {kind} has {width}",
+                        bytes::length(self.value)
+                    ),
+                    (None, _) => format!("{number} is out of range for {kind}"),
                 },
             ),
             What::Scale => {

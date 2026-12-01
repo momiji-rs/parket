@@ -1,10 +1,11 @@
-//! Dates and timestamps.
+//! Dates, timestamps and times of day.
 //!
-//! The reader makes a `Date` of a count of days by `Date.jd`, and a UTC
-//! `Time` of a count since the epoch; what is here is the other way
-//! round, and takes back what the reader gives out. A value is never
-//! taken for something it is not: a Time is no day, a `Date` no instant,
-//! and a number neither.
+//! The reader makes a `Date` of a count of days by `Date.jd`, a UTC
+//! `Time` of a count since the epoch, and an Integer of nanoseconds of a
+//! time of day; what is here is the other way round, and takes back what
+//! the reader gives out. A value is never taken for something it is not:
+//! a Time is no day and no time of day, a `Date` no instant, and a number
+//! neither of the two.
 
 use crate::ffi::{self, VALUE};
 
@@ -14,6 +15,46 @@ use super::{super::schema::Unit, Calling, What};
 const EPOCH_JD: i64 = 2_440_588;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
+pub(super) const NANOS_PER_MICRO: i64 = 1_000;
+pub(super) const NANOS_PER_MILLI: i64 = 1_000_000;
+
+/// The nanoseconds of a day: a time of day is less.
+pub(super) const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SECOND;
+
+/// The count of units of `nanos_per_unit` nanoseconds that `value` is in
+/// a column of times of day: `value` is an Integer of nanoseconds since
+/// midnight, which is what the reader gives for such a column whatever
+/// its unit, from 0 to the last nanosecond of a day.
+///
+/// Nothing is rounded: nanoseconds that the unit has no place for are
+/// refused, where a timestamp drops them. A timestamp is made of a Time,
+/// which has them whether they were meant or not; this is a number that
+/// someone wrote.
+///
+/// A Time is refused: what its clock reads depends on the zone it is
+/// looked at in.
+///
+/// Both refusals of an Integer are `What::Range`; `not_a_time` tells them
+/// apart again, for the message.
+///
+/// SAFETY: `value` is an immediate or an object that is alive.
+#[inline(always)]
+pub(super) unsafe fn time(value: VALUE, nanos_per_unit: i64) -> Result<i64, What> {
+    match ffi::fixnum_value(value) {
+        Some(nanos) if (0..NANOS_PER_DAY).contains(&nanos) => {
+            if nanos % nanos_per_unit == 0 {
+                Ok(nanos / nanos_per_unit)
+            } else {
+                Err(What::Range)
+            }
+        }
+        Some(_) => Err(What::Range),
+        // No Integer that is not a fixnum is within a day.
+        None if ffi::is_bignum(value) => Err(What::Range),
+        None => Err(What::Class),
+    }
+}
 
 /// The days from 1970-01-01 to the `Date` or `DateTime` `value`, by its
 /// Julian day number: the day of its own calendar, whatever the zone of
@@ -132,4 +173,34 @@ pub(super) unsafe fn timestamp(
     let count = (i128::from(seconds) + i128::from(offset)) * i128::from(per_second)
         + i128::from(nanos.div_euclid(nanos_per_unit));
     i64::try_from(count).map_err(|_| What::Range)
+}
+
+/// What is wrong with the Integer `value`, which a column of times of day
+/// in `unit`s refused, for the message of a RangeError: it is within a
+/// day and no whole number of the unit, or it is no time of day at all.
+/// `kind` is the type of the column as it is printed, and `number` the
+/// Integer as a message quotes it.
+pub(super) fn not_a_time(
+    value: VALUE,
+    unit: Unit,
+    kind: impl std::fmt::Display,
+    number: &str,
+) -> String {
+    let (name, nanos) = match unit {
+        Unit::Milli => ("milliseconds", NANOS_PER_MILLI),
+        Unit::Micro => ("microseconds", NANOS_PER_MICRO),
+        Unit::Nano => ("nanoseconds", 1),
+    };
+    match ffi::fixnum_value(value) {
+        // What `time` took for a time of day, and could not keep.
+        Some(within) if (0..NANOS_PER_DAY).contains(&within) => format!(
+            "{number} ns is not a whole number of {name}: {kind} keeps multiples of {nanos} \
+             nanoseconds"
+        ),
+        _ => format!(
+            "{number} is out of range for {kind}, which holds the nanoseconds since midnight, 0 \
+             to {}",
+            NANOS_PER_DAY - 1
+        ),
+    }
 }

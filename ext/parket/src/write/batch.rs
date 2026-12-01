@@ -7,9 +7,10 @@ use std::{
 };
 
 use magnus::{
+    function,
     prelude::*,
     rb_sys::{protect, AsRawValue},
-    Error, RClass, RHash, RModule, Ruby, TryConvert, Value,
+    Error, RClass, RHash, RModule, RString, Ruby, TryConvert, Value,
 };
 
 use crate::ffi::{self, Bytes, Slots, VALUE};
@@ -624,9 +625,13 @@ impl Span {
 /// that row is what the `Err` names: a null for a column that is not
 /// nullable, or a byte that is no boolean.
 ///
+/// `SIZED` is that of the function this one is called by, and is not
+/// looked at: each of the two has a copy, as of `cell::fill`; see
+/// `rows::convert_columns`.
+///
 /// SAFETY: GVL held; `ColumnBuilder::reserve` was called for `rows` rows
 /// since anything was appended.
-pub(super) unsafe fn fill(
+pub(super) unsafe fn fill<const SIZED: bool>(
     element: Option<Element>,
     builder: &mut ColumnBuilder,
     packed: &Packed,
@@ -855,7 +860,54 @@ const HEAP_PAGE_BYTES: usize = 64 << 10;
 /// The least `PINNED_BYTES` is set to.
 const LEAST_PINNED_BYTES: usize = 4096;
 
-pub(crate) fn init(ruby: &Ruby) {
+/// `Parket._valid_count(validity, size)`: how many of the first `size`
+/// bits of `validity` are set, the first of them the lowest bit of its
+/// first byte: how many of the elements of a buffer have a value. For
+/// `Parket::Buffer.for`, which has checked that `validity` is a String of
+/// enough bytes, and that `size` is a count of elements.
+///
+/// It reads the bytes where they are and calls nothing of Ruby.
+fn valid_count(ruby: &Ruby, validity: RString, size: usize) -> Result<usize, Error> {
+    // SAFETY: the String is an argument of the method that is running,
+    // and nothing of Ruby is called while its bytes are read.
+    let bytes = unsafe { validity.as_slice() };
+    let whole = size / 8;
+    let (Some(full), rest) = (bytes.get(..whole), bytes.get(whole).copied()) else {
+        return Err(short_validity(ruby));
+    };
+    let (words, tail) = full.as_chunks::<8>();
+    let mut count = words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word).count_ones() as usize)
+        .sum::<usize>()
+        + tail
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum::<usize>();
+    let bits = size % 8;
+    if bits > 0 {
+        let Some(last) = rest else {
+            return Err(short_validity(ruby));
+        };
+        count += (last & ((1u8 << bits) - 1)).count_ones() as usize;
+    }
+    Ok(count)
+}
+
+/// Not reached from `Parket::Buffer.for`. The message is a constant: the
+/// error owns nothing by the time its exception is made.
+fn short_validity(ruby: &Ruby) -> Error {
+    Error::new(
+        ruby.exception_arg_error(),
+        "a validity of fewer bytes than its elements take",
+    )
+}
+
+pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
+    // Private: `lib/parket/buffer.rb` is what calls it.
+    module
+        .singleton_class()?
+        .define_private_method("_valid_count", function!(valid_count, 2))?;
     // `GC::INTERNAL_CONSTANTS[:RVARGC_MAX_ALLOCATE_SIZE]`: the slot of
     // the largest object, in bytes. A Ruby that has no such constant, or
     // another thing under it, leaves the page.
@@ -869,6 +921,7 @@ pub(crate) fn init(ruby: &Ruby) {
         let pinned = slot.saturating_mul(4).max(LEAST_PINNED_BYTES);
         PINNED_BYTES.store(pinned, Ordering::Relaxed);
     }
+    Ok(())
 }
 
 /// Whether the columns of a batch can be copied with the GVL released:

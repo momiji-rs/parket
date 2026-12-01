@@ -379,6 +379,28 @@ module WriteShapes
      (BigDecimal("#{index}e18") + BigDecimal("0.#{format("%010d", index)}") unless (index % 6).zero?)]
   end
 
+  # The types that are read where they are as well, and are no number
+  # and no text: times of day in every unit, UUIDs, and values of a fixed
+  # number of bytes, of a few and of more than a hand-off of them often
+  # has rows.
+  FIXED = {
+    "id" => "int64 not null", "at_ms" => "time(ms)", "at_us" => "time(us) not null", "at_ns" => "time(ns)",
+    "uuid" => "uuid", "key" => "uuid not null", "code" => "fixed_binary(3) not null", "digest" => "fixed_binary(20)",
+    "name" => "string"
+  }.freeze
+
+  def fixed_row(index)
+    [index, ((index * 7_919) % 86_400_000 * 1_000_000 unless (index % 6).zero?), (index * 104_729) % 86_400_000_000 * 1000,
+     ((index * 1_299_709) % 86_400_000_000_000 unless (index % 4).zero?),
+     (format("%08x-%04x-4%03x-8%03x-%012x", (index * 2_654_435_761) % (2**32), index % 65_536, index % 4096, index % 4096,
+             index * 11) unless (index % 5).zero?),
+     format("%08x-0000-4000-8000-%012x", 0xffffffff - index, index),
+     # Bytes of every kind: what is no text is a value all the same.
+     [index % 256, (index * 7) % 256, 255 - (index % 256)].pack("C*"),
+     ([index, index * 3, index * 5, index * 7, index * 11].pack("N*") unless (index % 7).zero?),
+     ("row-#{index}" unless (index % 3).zero?)]
+  end
+
   # Runs the block with a collection at every allocation.
   def stressed
     GC.stress = true

@@ -613,6 +613,11 @@ class WriteContinuationTest < Minitest::Test
   #
   #   "row"    a value that its column refuses: a TypeError that says
   #            which row and which column;
+  #   "uuid", "fixed", "time"
+  #            the same for a String that is no UUID, a String of other
+  #            bytes than a fixed_binary column has, and a time of day
+  #            that is no whole number of its unit: RangeErrors, whose
+  #            messages are made of more than the class of the value;
   #   "plain"  a batch of the wrong width: an ArgumentError;
   #   "closed" an append to a writer that is closed: a ClosedError;
   #   "system" a file that may not grow: an Errno::EFBIG, from a writer
@@ -627,10 +632,16 @@ class WriteContinuationTest < Minitest::Test
   RAISED = PRELUDE + <<~'RUBY'
     what = ARGV[1]
     $tries = 0
-    schema = { a: "int64 not null", b: :string }
+    sized = %w[uuid fixed time].include?(what)
+    schema = sized ? { a: "int64 not null", u: :uuid, f: "fixed_binary(3)", t: "time(ms)" } : { a: "int64 not null", b: :string }
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    one, two = sized ? [[1, uuid, "abc", 0], [2, nil, nil, 1_000_000]] : [[1, "one"], [2, "two"]]
     long = "a value that is no number, and long enough to be a String of its own on the heap"
     append = {
       "row" => ->(writer) { writer << [long, "x"] },
+      "uuid" => ->(writer) { writer << [3, uuid.encode("UTF-16LE"), "abc", 0] },
+      "fixed" => ->(writer) { writer << [3, uuid, long, 0] },
+      "time" => ->(writer) { writer << [3, uuid, "abc", 1_000_001] },
       "plain" => ->(writer) { writer.append_batch([[1, 2, 3]]) },
       "closed" => ->(writer) { writer << [3, "three"] },
       "system" => ->(writer) { 10.times { writer.append_rows(MANY) } }
@@ -650,7 +661,7 @@ class WriteContinuationTest < Minitest::Test
       $writer = Parket.write(OUT, schema:, **options)
       next if what == "system"
 
-      $writer << [1, "one"]
+      $writer << one
       $writer.close if what == "closed"
     end
     open.call
@@ -676,18 +687,25 @@ class WriteContinuationTest < Minitest::Test
       exit
     end
     unless $writer.closed?
-      $writer << [2, "two"]
+      $writer << two
       $writer.close
     end
     Parket.write(PLAIN, schema:) do |writer|
-      writer << [1, "one"]
-      writer << [2, "two"] unless what == "closed"
+      writer << one
+      writer << two unless what == "closed"
     end
     puts $raised.uniq, "rows: #{$rows.inspect}", "the file of an undisturbed write: #{same_file?}"
   RUBY
 
   RAISES = {
     "row" => 'TypeError: row 1, column "a" (int64 not null): expected an Integer, got String',
+    "uuid" => 'RangeError: row 1, column "u" (uuid): a String in UTF-16LE that is not ASCII text; a uuid column takes the ' \
+              "36 characters of a UUID, 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12, as in " \
+              '"550e8400-e29b-41d4-a716-446655440000"',
+    "fixed" => 'RangeError: row 1, column "f" (fixed_binary(3)): a String of 80 bytes, and every value of fixed_binary(3) ' \
+               "has 3",
+    "time" => 'RangeError: row 1, column "t" (time(ms)): 1000001 ns is not a whole number of milliseconds: time(ms) ' \
+              "keeps multiples of 1000000 nanoseconds",
     "plain" => "ArgumentError: 1 columns for a schema of 2",
     "closed" => "Parket::ClosedError: writer is closed"
   }.freeze
@@ -723,6 +741,102 @@ class WriteContinuationTest < Minitest::Test
 
       assert_equal ["Errno::EFBIG: File too large - #{File.join(@dir, "out.parquet")}", REENTERED, "no row since: true", "failed",
                     "beside it: []"], continued(RAISED, "system", guarded:), "guarded: #{guarded}"
+    end
+  end
+
+  # --- what is given to Parket.write and to Parket::Buffer.for ------------
+
+  # ARGV: a directory, and where a continuation is captured:
+  #
+  #   "dictionary"  in the `each` of the Hash that is the `dictionary`
+  #                 option, while Parket.write reads its options;
+  #   "metadata"    in the `map` of the Hash that is the `metadata`
+  #                 option;
+  #   "type"        in the `eql?` of the String that names the element
+  #                 type of Parket::Buffer.for, a String of a subclass,
+  #                 by which it is looked up among the types.
+  #
+  # An option is read by Ruby code, before the extension is called, and
+  # a buffer is made by Ruby code: no frame of the extension is among
+  # those a continuation captures there. Calling it after the file is
+  # written and closed reads the options once more, and opens another
+  # writer for the same path, or makes another buffer: the first file is
+  # there and whole until the second replaces it, and nothing of the
+  # first writer is touched.
+  GIVEN = PRELUDE + <<~'RUBY'
+    what = ARGV[1]
+    $returns = 0
+    $files = []
+
+    class Asked < Hash
+      # Once its pairs were read: a frame that comes back into the
+      # middle of them has read the first ones already, and is refused
+      # for a column that is there twice.
+      def each(&)
+        super
+        callcc { |continuation| $saved = continuation } if $saved.nil? && ARGV[1] == "dictionary"
+        self
+      end
+
+      def map(&)
+        callcc { |continuation| $saved = continuation } if $saved.nil? && ARGV[1] == "metadata"
+        super
+      end
+    end
+
+    class Named < String
+      def eql?(other)
+        callcc { |continuation| $saved = continuation } if $saved.nil?
+        super
+      end
+    end
+
+    schema = { id: "int64 not null", name: :string }
+    rows = Array.new(100) { |index| [index, "name-#{index % 5}"] }
+    numbers = rows.map(&:first).pack("q<*")
+    options = { dictionary: { "id" => true }, metadata: { "k" => "v" } }
+    Parket.write(PLAIN, schema:, **options) { |writer| writer.append_rows(rows) }
+
+    if what == "type"
+      made = Parket::Buffer.for(Named.new("int64"), numbers)
+      $returns += 1
+      ($made ||= []) << made
+      if $returns == 1
+        Parket.write(OUT, schema:, **options) { |writer| writer.append_batch([made, rows.map(&:last)]) }
+        $files << same_file?
+        call_saved
+      end
+      puts "returns: #{$returns}", "another buffer: #{!$made[0].equal?($made[1])}",
+           "the same numbers: #{$made.map(&:to_a).uniq.size == 1}", "frozen: #{$made.all?(&:frozen?)}",
+           "the file of an undisturbed write: #{$files.inspect} #{same_file?}"
+      exit
+    end
+
+    writer = Parket.write(OUT, schema:, **options.merge(what.to_sym => Asked[options.fetch(what.to_sym)]))
+    $returns += 1
+    ($writers ||= []) << writer
+    writer.append_rows(rows)
+    writer.close
+    $files << same_file?
+    call_saved
+    puts "returns: #{$returns}", "another writer: #{!$writers[0].equal?($writers[1])}",
+         "closed: #{$writers.map(&:closed?).inspect}", "rows: #{$writers.map(&:num_rows).inspect}",
+         "the file of an undisturbed write: #{$files.inspect}", "beside it: #{(Dir.children(DIR) - %w[out.parquet plain.parquet]).inspect}"
+  RUBY
+
+  def test_a_continuation_out_of_the_options_of_a_writer_opens_another_writer
+    %w[dictionary metadata].each do |option|
+      assert_equal ["returns: 2", "another writer: true", "closed: [true, true]", "rows: [100, 100]",
+                    "the file of an undisturbed write: [true, true]", "beside it: []"], continued(GIVEN, option), option
+    end
+  end
+
+  def test_a_continuation_out_of_buffer_for_makes_another_buffer
+    [false, true].each do |guarded|
+      next if guarded && !File.exist?(GUARD_MALLOC)
+
+      assert_equal ["returns: 2", "another buffer: true", "the same numbers: true", "frozen: true",
+                    "the file of an undisturbed write: [true] true"], continued(GIVEN, "type", guarded:), "guarded: #{guarded}"
     end
   end
 end

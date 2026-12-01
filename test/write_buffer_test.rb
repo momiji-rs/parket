@@ -7,7 +7,10 @@ require "tmpdir"
 # Writer#append_batch with columns as Parket::Buffer, what Column#to_buffer
 # returns: the values of a column packed, and which of them are null. A
 # buffer goes into a column of the type it was read from, is copied as it
-# is, and comes back out of the file as the values it held.
+# is, and comes back out of the file as the values it held. And
+# Parket::Buffer.for, which makes a buffer of packed values that no file
+# held: what it takes, what it refuses, and that what it makes is written
+# like a buffer of a reader.
 class WriteBufferTest < Minitest::Test
   def setup
     @dir = Dir.mktmpdir("parket-write")
@@ -242,47 +245,376 @@ class WriteBufferTest < Minitest::Test
     end
   end
 
-  # A time of day is packed the same way. The writer takes no other value
-  # for a time column yet, and so does not open for one: a test asks it
-  # to, to write such a column the one way it can.
+  # A time of day is packed the same way, in the unit of its column: the
+  # whole fixture, times of day and all.
   def test_times_of_day_are_written_from_their_buffers
-    with_write_tuning(buffers_only: true) do
-      Parket.open(fixture("gen", "temporal.parquet")) do |f|
-        buffers = f.schema.names.to_h { |name| [name, f.column(name).to_buffer] }
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      buffers = f.schema.names.to_h { |name| [name, f.column(name).to_buffer] }
 
-        assert_equal %i[int32 int32 int64 int64 int64 int64 int64 int64 int64 int64], buffers.values.map(&:type)
-        file = Parket.write(@out, schema: f.schema) { |w| w.append_batch(buffers) }
+      assert_equal %i[int32 int32 int64 int64 int64 int64 int64 int64 int64 int64], buffers.values.map(&:type)
+      file = Parket.write(@out, schema: f.schema) { |w| w.append_batch(buffers) }
 
-        assert_equal f.schema, file.schema
-        assert_equal f.each_row(as: :array).to_a, read_rows
-        Parket.open(@out) do |copy|
-          assert_equal f.schema, copy.schema
-          assert_equal f.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] },
-                       copy.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] }
-        end
+      assert_equal f.schema, file.schema
+      assert_equal f.each_row(as: :array).to_a, read_rows
+      Parket.open(@out) do |copy|
+        assert_equal f.schema, copy.schema
+        assert_equal f.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] },
+                     copy.row_groups[0].columns.map { |chunk| [chunk.statistics.min, chunk.statistics.max] }
       end
     end
   end
 
-  def test_a_column_that_is_only_written_from_buffers_takes_no_other_value
-    with_write_tuning(buffers_only: true) do
-      Parket.write(@out, schema: { t: "time(ms)", n: :int32 }) do |w|
-        [-> { w << [Time.at(0), 1] }, -> { w.append_rows([[19_000, 1]]) }, -> { w.append_batch([[nil], [1]]) }]
-          .each do |call|
-          error = assert_raises(TypeError) { call.call }
+  # A buffer of times of day beside the same times as the Integers a
+  # reader gives for them, which are nanoseconds whatever the unit, and
+  # as the rows of the file.
+  def test_times_of_day_as_buffers_and_as_values_in_one_file
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      names = %w[time_ms time_us time_ns]
+      columns = names.to_h { |name| [name, f.column(name).to_a] }
 
-          assert_match(/\Arow 0, column "t" \(time\(ms\)\): expected the column as a Parket::Buffer, got (Time|Integer 19000|nil)\z/,
-                       error.message)
-          assert_kind_of Parket::RowError, error
-        end
+      assert_equal %w[time(ms) time(us) time(ns)], names.map { |name| f.schema[name].to_s }
+      Parket.write(@out, schema: f.schema.to_h.slice(*names)) do |w|
+        w.append_batch(names.to_h { |name| [name, f.column(name).to_buffer] })
+        w.append_batch(columns)
+        w.append_batch([columns["time_ms"], f.column("time_us").to_buffer, columns["time_ns"]])
+        w.append_rows(columns.values.transpose)
+      end
 
+      assert_equal columns.transform_values { |values| values * 4 }, read_columns
+    end
+  end
+
+  # The numbers of a buffer of times of day are counts of the unit of the
+  # column, where a value of the column is nanoseconds: 1,500 ms is the
+  # Integer 1,500,000,000. They are not looked at either: a day has no
+  # 90,000,000th millisecond, and a buffer may say so.
+  def test_a_time_buffer_counts_in_the_unit_of_its_column
+    schema = { ms: "time(ms)", us: "time(us) not null", ns: "time(ns)" }
+    Parket.write(@out, schema:) do |w|
+      w.append_batch([Parket::Buffer.for(:int32, [1500, 0, 86_399_999].pack("l<*"), validity: "\x05"),
+                      Parket::Buffer.for(:int64, [1500, 0, 86_399_999_999].pack("q<*")),
+                      Parket::Buffer.for(:int64, [1500, 0, 86_399_999_999_999].pack("q<*"))])
+      w.append_rows([[1_500_000_000, 1_500_000, 1500]])
+    end
+
+    assert_equal [[1_500_000_000, 1_500_000, 1500], [nil, 0, 0], [86_399_999_000_000, 86_399_999_999_000, 86_399_999_999_999],
+                  [1_500_000_000, 1_500_000, 1500]], read_rows
+    Parket.write(@out, schema: { ms: "time(ms)" }) { |w| w.append_batch([Parket::Buffer.for(:int32, [90_000_000, -1].pack("l<*"))]) }
+
+    Parket.open(@out) { |f| assert_equal [90_000_000, -1], f.column("ms").to_buffer.to_a }
+  end
+
+  # --- Buffer.for --------------------------------------------------------
+
+  # What Array#pack takes for the elements of each type.
+  PACK = { int8: "c", int16: "s<", int32: "l<", int64: "q<", uint8: "C", uint16: "S<", uint32: "L<", uint64: "Q<",
+           float32: "e", float64: "E" }.freeze
+
+  # The element type each column type is packed as.
+  ELEMENTS = { boolean: :uint8, date: :int32 }.freeze
+
+  # +values+ packed as +element+s, with a zero for every nil, and the
+  # bits that say which of them are not nil: one per value, the first in
+  # the lowest bit of the first byte, and no byte more than they take.
+  def packed(element, values)
+    numbers = values.map do |value|
+      case value
+      when nil then 0
+      when true then 1
+      when false then 0
+      else value
+      end
+    end
+    [numbers.pack("#{PACK.fetch(element)}*"), [values.map { |value| value.nil? ? "0" : "1" }.join].pack("b*")]
+  end
+
+  def test_buffer_for_makes_the_buffer_of_packed_values
+    NUMBERS.each do |name, (type, values)|
+      element = ELEMENTS.fetch(type, type)
+      bytes, validity = packed(element, values)
+      [element, element.to_s].each do |given|
+        made = Parket::Buffer.for(given, bytes, validity:)
+
+        assert_equal [element, 9, 2, nil], [made.type, made.size, made.null_count, made.field], name
+        assert_equal bytes, made.to_s
+        assert_equal 9 * made.item_size, made.bytesize
+        assert_equal PACK.fetch(element), made.pack_format
+        assert_equal "#<Parket::Buffer #{element} size=9 nulls=2>", made.inspect
+        assert_equal values.map { |value| { true => 1, false => 0 }.fetch(value, value) }, made.to_a
+        assert_equal made.to_a, made.each.to_a
+        assert_equal made.to_a, Array.new(9) { |index| made[index] }
+        assert_predicate made, :frozen?
+      end
+    end
+  end
+
+  # A buffer that Buffer.for made is written like the one a reader makes
+  # of the column: every packed type, with nulls, into nullable columns;
+  # without, into both kinds; and the file is the same bytes.
+  def test_the_buffers_of_buffer_for_are_written_as_the_columns
+    schema = NUMBERS.transform_values(&:first)
+    columns = NUMBERS.transform_values(&:last)
+    made = NUMBERS.transform_values do |type, values|
+      bytes, validity = packed(ELEMENTS.fetch(type, type), values)
+      Parket::Buffer.for(ELEMENTS.fetch(type, type), bytes, validity:)
+    end
+    file = Parket.write(@out, schema:) { |w| assert_same w, w.append_batch(made) }
+
+    assert_equal 9, file.num_rows
+    assert_equal columns, read_columns
+    assert_equal [2] * 11, file.row_groups[0].columns.map { |chunk| chunk.statistics.null_count }
+    seeded(schema, columns) do |f|
+      assert_equal File.binread(@seed), File.binread(@out)
+      assert_equal(f.schema.names.to_h { |name| [name, f.column(name).to_buffer.to_s] }, made.transform_values(&:to_s))
+      assert_equal(f.schema.names.to_h { |name| [name, f.column(name).to_buffer.validity] },
+                   made.transform_values(&:validity))
+    end
+    whole = NUMBERS.transform_values { |_type, values| values.compact }
+    [schema, NUMBERS.transform_values { |type, _values| "#{type} not null" }].each do |declared|
+      buffers = NUMBERS.transform_values { |type, values| Parket::Buffer.for(ELEMENTS.fetch(type, type), packed(ELEMENTS.fetch(type, type), values.compact)[0]) }
+
+      assert(buffers.each_value.none?(&:validity))
+      Parket.write(@out, schema: declared) { |w| w.append_batch(buffers.values) }
+
+      assert_equal whole, read_columns
+    end
+  end
+
+  # The numbers of the temporal types: days, and counts of the unit of
+  # the column. A buffer of no column goes into any that is packed as it
+  # is.
+  def test_buffer_for_of_the_numbers_of_dates_and_timestamps
+    days = [0, 19_782, -1, -141_427]
+    counts = [0, 1_764_506_096_789, -1, 253_402_300_799_999]
+    Parket.write(@out, schema: { d: :date, ms: "timestamp(ms, UTC)", us: "timestamp(us)", ns: "timestamp(ns, UTC)", n: :int64 }) do |w|
+      stamps = Parket::Buffer.for(:int64, counts.pack("q<*"))
+      w.append_batch([Parket::Buffer.for(:int32, days.pack("l<*")), stamps, stamps, stamps, stamps])
+    end
+
+    assert_equal [days.map { |day| Date.new(1970, 1, 1) + day },
+                  counts.map { |count| Time.at(count.to_r / 1000).utc },
+                  counts.map { |count| Time.at(count.to_r / 1_000_000).utc },
+                  counts.map { |count| Time.at(count.to_r / 1_000_000_000).utc }, counts], read_columns.values
+  end
+
+  # The bytes are not copied, and they are the buffer's all the same:
+  # what is done to the String they were given in afterwards is done to
+  # that String. The buffer and its bytes are frozen, whatever the String
+  # was, which is left as it was.
+  def test_buffer_for_holds_bytes_that_cannot_change
+    values = Array.new(5000) { |index| index * 3 }
+    bytes = values.pack("q<*")
+    given = bytes.dup
+    made = Parket::Buffer.for(:int64, given)
+
+    assert_predicate made, :frozen?
+    assert_predicate made.to_s, :frozen?
+    assert_same made.to_s, made.to_s
+    assert_equal Encoding::BINARY, made.to_s.encoding
+    refute_predicate given, :frozen?
+    given.setbyte(0, 99)
+    given << "more"
+    given.replace("x")
+
+    assert_equal bytes, made.to_s
+    assert_equal values, made.to_a
+    Parket.write(@out, schema: { n: "int64 not null" }) { |w| w.append_batch([made]) }
+
+    assert_equal values, read_columns["n"]
+    # A frozen String, one in another encoding, and one of a subclass
+    # whose methods say other things than a String's.
+    odd = Class.new(String) do
+      def b = raise("b was called")
+      def bytesize = 3
+      def frozen? = raise("frozen? was called")
+      def dup = raise("dup was called")
+      def encoding = raise("encoding was called")
+    end
+    [bytes.dup.freeze, bytes.dup.force_encoding("UTF-8"), bytes.dup.force_encoding("UTF-16LE").freeze, odd.new(bytes)].each do |string|
+      encoding = String.instance_method(:encoding).bind_call(string)
+      made = Parket::Buffer.for(:int64, string)
+
+      assert_equal [5000, bytes, Encoding::BINARY, true], [made.size, made.to_s, made.to_s.encoding, made.to_s.frozen?]
+      assert_instance_of String, made.to_s
+      assert_equal encoding, String.instance_method(:encoding).bind_call(string)
+      Parket.write(@out, schema: { n: "int64 not null" }) { |w| w.append_batch([made]) }
+
+      assert_equal values, read_columns["n"]
+    end
+  end
+
+  # The validity is kept as a buffer of a reader has it: none if every
+  # element has a value, and otherwise a String of the buffer's own, with
+  # zeros after the last element, to a multiple of eight bytes.
+  def test_the_validity_of_buffer_for
+    bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].pack("l<*")
+    { "\xFF\x03" => [nil, 0], "\xFF\xFF" => [nil, 0], "\xFF\xFF\x00\x00\x00garbage" => [nil, 0],
+      "\xFE\x03" => ["\xFE\x03\0\0\0\0\0\0", 1], "\xFE\xFF" => ["\xFE\x03\0\0\0\0\0\0", 1],
+      "\x00\xFC" => ["\0" * 8, 10], "\x55\x01more than it takes" => ["\x55\x01\0\0\0\0\0\0", 5],
+      "\x00\x00" => ["\0" * 8, 10] }.each do |given, (kept, nulls)|
+      given = given.b
+      made = Parket::Buffer.for(:int32, bytes, validity: given)
+
+      assert_equal [kept&.b, nulls], [made.validity, made.null_count], given.inspect
+      assert_equal (0...10).map { |index| given.getbyte(index >> 3)[index & 7] == 1 ? index + 1 : nil }, made.to_a
+      next unless kept
+
+      assert_predicate made.validity, :frozen?
+      assert_equal Encoding::BINARY, made.validity.encoding
+      Parket.write(@out, schema: { n: :int32 }) { |w| w.append_batch([made]) }
+
+      assert_equal made.to_a, read_columns["n"]
+    end
+    # A copy: what is done to the String afterwards is not done to it.
+    given = +"\x0F\x00"
+    made = Parket::Buffer.for(:int32, bytes, validity: given)
+    given.setbyte(0, 0xFF)
+    given.replace("")
+
+    assert_equal [1, 2, 3, 4, nil, nil, nil, nil, nil, nil], made.to_a
+    # Of exactly eight, sixteen and sixty-four elements, and of one.
+    [1, 8, 16, 63, 64, 65, 1000].each do |size|
+      values = Array.new(size) { |index| (index % 3).zero? ? nil : index }
+      data, validity = packed(:int64, values)
+      made = Parket::Buffer.for(:int64, data, validity:)
+
+      assert_equal [values, values.count(nil), ((size + 63) / 64) * 8], [made.to_a, made.null_count, made.validity.bytesize], size
+      Parket.write(@out, schema: { n: :int64 }) { |w| w.append_batch([made]) }
+
+      assert_equal values, read_columns["n"], size
+    end
+  end
+
+  # No elements, and bytes that are in the object of their String, which
+  # a collection may move: copied where they are at the time.
+  def test_buffer_for_of_few_bytes_and_of_none
+    none = Parket::Buffer.for(:float64, "")
+
+    assert_equal [0, 0, [], nil], [none.size, none.bytesize, none.to_a, none.validity]
+    assert_equal [0, nil], Parket::Buffer.for(:int8, "", validity: "").then { |made| [made.size, made.validity] }
+    Parket.write(@out, schema: { x: :float64, n: :int16 }) do |w|
+      w.append_batch([none, Parket::Buffer.for(:int16, "")])
+      w.append_batch([Parket::Buffer.for(:float64, [1.5].pack("E")), Parket::Buffer.for(:int16, [-2].pack("s<"), validity: "\x01")])
+      w.append_batch([Parket::Buffer.for(:float64, [2.5].pack("E"), validity: "\x00"), Parket::Buffer.for(:int16, [7].pack("s<"))])
+    end
+
+    assert_equal [[1.5, -2], [nil, 7]], read_rows
+  end
+
+  # A String that starts in the middle of another: its bytes are at an
+  # address that no number could be read from in place.
+  def test_buffer_for_of_bytes_at_an_odd_address
+    values = Array.new(2000) { |index| index - 1000 }
+    [1, 3, 5, 7].each do |shift|
+      padded = ("\x7F" * shift) + values.pack("q<*")
+      odd = padded.byteslice(shift, values.size * 8)
+      made = Parket::Buffer.for(:int64, odd)
+      Parket.write(@out, schema: { n: "int64 not null" }) { |w| w.append_batch([made]) }
+
+      assert_equal values, read_columns["n"], shift
+    end
+  end
+
+  def test_what_buffer_for_refuses
+    bytes = [1, 2, 3].pack("q<*")
+    types = ":int8, :int16, :int32, :int64, :uint8, :uint16, :uint32, :uint64, :float32, :float64"
+    {
+      -> { Parket::Buffer.for(:int7, bytes) } => [ArgumentError, "unknown element type :int7; the types are #{types}"],
+      -> { Parket::Buffer.for("INT64", bytes) } => [ArgumentError, "unknown element type \"INT64\"; the types are #{types}"],
+      -> { Parket::Buffer.for(:boolean, bytes) } => [ArgumentError, "unknown element type :boolean; the types are #{types}"],
+      -> { Parket::Buffer.for(:timestamp, bytes) } => [ArgumentError, "unknown element type :timestamp; the types are #{types}"],
+      -> { Parket::Buffer.for("", bytes) } => [ArgumentError, "unknown element type \"\"; the types are #{types}"],
+      -> { Parket::Buffer.for(nil, bytes) } => [TypeError, "type must be a Symbol or a String, got NilClass"],
+      -> { Parket::Buffer.for(64, bytes) } => [TypeError, "type must be a Symbol or a String, got Integer"],
+      -> { Parket::Buffer.for(:int64, nil) } => [TypeError, "bytes must be a String, got NilClass"],
+      -> { Parket::Buffer.for(:int64, [1, 2, 3]) } => [TypeError, "bytes must be a String, got Array"],
+      -> { Parket::Buffer.for(:int64, :bytes) } => [TypeError, "bytes must be a String, got Symbol"],
+      -> { Parket::Buffer.for(:int64, IO::Buffer.for(bytes)) } => [TypeError, "bytes must be a String, got IO::Buffer"],
+      -> { Parket::Buffer.for(:int64, bytes[0, 23]) } =>
+        [ArgumentError, "23 bytes are not a whole number of int64 elements, which take 8 each"],
+      -> { Parket::Buffer.for(:int16, "abc") } => [ArgumentError, "3 bytes are not a whole number of int16 elements, which take 2 each"],
+      -> { Parket::Buffer.for(:float32, "abcdefg") } =>
+        [ArgumentError, "7 bytes are not a whole number of float32 elements, which take 4 each"],
+      -> { Parket::Buffer.for(:int64, bytes, validity: 7) } => [TypeError, "validity must be a String or nil, got Integer"],
+      -> { Parket::Buffer.for(:int64, bytes, validity: [true, true, false]) } =>
+        [TypeError, "validity must be a String or nil, got Array"],
+      -> { Parket::Buffer.for(:int64, bytes, validity: "") } => [ArgumentError, "a validity of 0 bytes for 3 elements, which take 1"],
+      -> { Parket::Buffer.for(:int8, "x" * 17, validity: "\xFF\xFF") } =>
+        [ArgumentError, "a validity of 2 bytes for 17 elements, which take 3"]
+    }.each do |call, (error_class, message)|
+      error = assert_raises(error_class) { call.call }
+
+      assert_instance_of error_class, error
+      assert_equal message, error.message
+    end
+    assert_raises(ArgumentError) { Parket::Buffer.for(:int64) }
+    assert_raises(ArgumentError) { Parket::Buffer.for(:int64, bytes, "\xFF") }
+    assert_raises(ArgumentError) { Parket::Buffer.for(:int64, bytes, field: nil) }
+  end
+
+  # A buffer of no column is of a layout, and goes into a column that is
+  # packed that way and into no other.
+  def test_a_buffer_of_buffer_for_goes_into_a_column_that_is_packed_as_it_is
+    four = Parket::Buffer.for(:int32, [1, 2].pack("l<*"))
+    eight = Parket::Buffer.for(:int64, [1, 2].pack("q<*"))
+    one = Parket::Buffer.for(:uint8, "\x01\x00")
+    { ["int64", four] => "a Parket::Buffer of int32 elements, and the column is packed as int64",
+      ["timestamp(us, UTC)", four] => "a Parket::Buffer of int32 elements, and the column is packed as int64",
+      ["time(ns)", four] => "a Parket::Buffer of int32 elements, and the column is packed as int64",
+      ["int32", eight] => "a Parket::Buffer of int64 elements, and the column is packed as int32",
+      ["date", eight] => "a Parket::Buffer of int64 elements, and the column is packed as int32",
+      ["time(ms)", eight] => "a Parket::Buffer of int64 elements, and the column is packed as int32",
+      ["uint64", eight] => "a Parket::Buffer of int64 elements, and the column is packed as uint64",
+      ["float64", eight] => "a Parket::Buffer of int64 elements, and the column is packed as float64",
+      ["uint32", four] => "a Parket::Buffer of int32 elements, and the column is packed as uint32",
+      ["float32", four] => "a Parket::Buffer of int32 elements, and the column is packed as float32",
+      ["int8", one] => "a Parket::Buffer of uint8 elements, and the column is packed as int8",
+      ["boolean", four] => "a Parket::Buffer of int32 elements, and the column is packed as uint8" }.each do |(type, given), what|
+      Parket.write(@out, schema: { c: type }) do |w|
+        error = assert_raises(ArgumentError) { w.append_batch([given]) }
+
+        assert_equal %(column "c" (#{type}): #{what}), error.message
+        refute_kind_of Parket::RowError, error
         assert_equal 0, w.num_rows
       end
-      # Only what has a packed form is opened this way.
-      assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { u: :uuid }) }
-      assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { b: "fixed_binary(4)" }) }
     end
-    assert_raises(Parket::UnsupportedError) { Parket.write(@out, schema: { t: "time(ms)" }) }
+    Parket.write(@out, schema: { a: :uint8, b: :boolean, c: :int32, d: :date, e: "time(ms)", f: :int64, g: "time(us)" }) do |w|
+      w.append_batch([one, one, four, four, four, eight, eight])
+    end
+
+    assert_equal [[1, true, 1, Date.new(1970, 1, 2), 1_000_000, 1, 1000], [0, false, 2, Date.new(1970, 1, 3), 2_000_000, 2, 2000]],
+                 read_rows
+  end
+
+  # What a buffer holds is looked at where it is copied, as for every
+  # buffer: a byte that is no boolean, and a null for a column that
+  # takes none, with the row they are in.
+  def test_what_a_buffer_of_buffer_for_holds_is_refused_with_its_row
+    Parket.write(@out, schema: { flag: :boolean, n: "int64 not null" }) do |w|
+      flags = Parket::Buffer.for(:uint8, "\x01\x00\x01\x02\x01")
+      numbers = Parket::Buffer.for(:int64, [1, 2, 3, 4, 5].pack("q<*"))
+      error = assert_raises(RangeError) { w.append_batch([flags, numbers]) }
+
+      assert_kind_of Parket::RowError, error
+      assert_equal 'row 3, column "flag" (boolean): a byte of 2 in a buffer of booleans, which holds 0 for false and 1 for true',
+                   error.message
+      assert_equal [3, "flag", 3], [error.row, error.column, w.num_rows]
+      # The byte of a null is a boolean like any other, a zero or a one.
+      odd = Parket::Buffer.for(:uint8, "\x01\x00\x07", validity: "\x03")
+      error = assert_raises(RangeError) { w.append_batch([odd, Parket::Buffer.for(:int64, [1, 2, 3].pack("q<*"))]) }
+
+      assert_equal [5, "flag", 5], [error.row, error.column, w.num_rows]
+      flags = Parket::Buffer.for(:uint8, "\x01\x00\x01", validity: "\x03")
+      sparse = Parket::Buffer.for(:int64, [1, 2, 3].pack("q<*"), validity: "\x05")
+      error = assert_raises(TypeError) { w.append_batch([flags, sparse]) }
+
+      assert_equal 'row 6, column "n" (int64 not null): nil in a column that is not nullable', error.message
+      assert_equal [6, "n", 6], [error.row, error.column, w.num_rows]
+      w.append_batch([flags, Parket::Buffer.for(:int64, [7, 8, 9].pack("q<*"))])
+    end
+
+    assert_equal [[true, 1], [false, 2], [true, 3], [true, 1], [false, 2], [true, 1], [true, 7], [false, 8], [nil, 9]],
+                 read_rows
   end
 
   # --- buffers that do not go with their column --------------------------
@@ -339,18 +671,24 @@ class WriteBufferTest < Minitest::Test
     end
   end
 
-  # The same for a column of times of day, which is opened for the test.
+  # The same for a column of times of day.
   def test_a_time_buffer_of_another_unit_is_refused
-    with_write_tuning(buffers_only: true) do
-      Parket.open(fixture("gen", "temporal.parquet")) do |f|
-        { ["time(us)", "time_ns"] => "time(ns)", ["time(ns)", "ts_ns"] => "timestamp(ns)" }.each do |(type, given), printed|
-          Parket.write(@out, schema: { c: type }) do |w|
-            error = assert_raises(ArgumentError) { w.append_batch([f.column(given).to_buffer]) }
+    Parket.open(fixture("gen", "temporal.parquet")) do |f|
+      { ["time(us)", "time_ns"] => "time(ns)", ["time(ns)", "ts_ns"] => "timestamp(ns)",
+        ["time(ns)", "time_us"] => "time(us)" }.each do |(type, given), printed|
+        Parket.write(@out, schema: { c: type }) do |w|
+          error = assert_raises(ArgumentError) { w.append_batch([f.column(given).to_buffer]) }
 
-            assert_equal %(column "c" (#{type}): a Parket::Buffer of a #{printed} column; a buffer goes into a column ) +
-                         "of the type it was read from", error.message
-          end
+          assert_equal %(column "c" (#{type}): a Parket::Buffer of a #{printed} column; a buffer goes into a column ) +
+                       "of the type it was read from", error.message
         end
+      end
+      # Milliseconds are packed in four bytes and the other units in eight.
+      Parket.write(@out, schema: { c: "time(ms)" }) do |w|
+        error = assert_raises(ArgumentError) { w.append_batch([f.column("time_us").to_buffer]) }
+
+        assert_equal 'column "c" (time(ms)): a Parket::Buffer of int64 elements, and the column is packed as int32',
+                     error.message
       end
     end
   end
@@ -359,13 +697,18 @@ class WriteBufferTest < Minitest::Test
     seeded({ n: :int64 }, { "n" => [1] }) do |f|
       made = f.column("n").to_buffer
       { "string" => "string", "binary" => "binary", "decimal(9, 2)" => "decimal", "decimal(18, 0)" => "decimal",
-        "decimal(38, 10)" => "decimal" }.each do |type, plain|
+        "decimal(38, 10)" => "decimal", "uuid" => "uuid", "fixed_binary(8)" => "fixed_binary",
+        "fixed_binary(16) not null" => "fixed_binary" }.each do |type, plain|
         Parket.write(@out, schema: { c: type }) do |w|
-          error = assert_raises(TypeError) { w.append_batch([made]) }
+          kind = type.delete_suffix(" not null")
+          [made, Parket::Buffer.for(:uint8, "x" * 16), Parket::Buffer.for(:int64, [1, 2].pack("q<*"))].each do |given|
+            error = assert_raises(TypeError) { w.append_batch([given]) }
 
-          assert_equal %(column "c" (#{type}): a #{plain} column takes no Parket::Buffer; give its values as an Array),
-                       error.message
-          refute_kind_of Parket::RowError, error
+            assert_equal %(column "c" (#{kind}): a #{plain} column takes no Parket::Buffer; give its values as an Array),
+                         error.message
+            refute_kind_of Parket::RowError, error
+          end
+          assert_equal 0, w.num_rows
         end
       end
     end

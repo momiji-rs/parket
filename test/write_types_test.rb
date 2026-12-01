@@ -13,7 +13,9 @@ require "tmpdir"
 # writer, take the rows away.
 #
 # The columns that are read without a call (booleans, integers, floats,
-# strings, binary) have their refusals in write_rows_test.rb.
+# strings, binary) have their refusals in write_rows_test.rb. Three more
+# that are read without one are here, with all that each takes and
+# refuses: a time of day, a UUID and a fixed_binary column.
 class WriteTypesTest < Minitest::Test
   def setup
     @dir = Dir.mktmpdir("parket-write")
@@ -1083,5 +1085,292 @@ class WriteTypesTest < Minitest::Test
     end
 
     assert_equal expected.join("\n") + "\n", output
+  end
+
+  # --- time of day -------------------------------------------------------
+
+  DAY = 86_400 * (10**9)
+
+  # A time of day is what a reader gives for one: an Integer, the
+  # nanoseconds since midnight, whatever the unit of the column. The file
+  # stores the count of that unit.
+  def test_a_time_of_day_is_stored_as_a_count_of_its_unit
+    { "time(ms)" => 10**6, "time(us)" => 10**3, "time(ns)" => 1 }.each do |type, nanos|
+      # Midnight, the first and the last count of the unit, and noon.
+      counts = [0, 1, (DAY / nanos) - 1, 12 * 3600 * (10**9) / nanos, 45_296_789 * (10**6) / nanos]
+      values = counts.map { |count| count * nanos }
+
+      assert_equal counts, stored(type, values), type
+      assert_equal values, read_back(type, values), type
+      assert_equal values + [nil], read_back(type, values + [nil]), type
+    end
+  end
+
+  # The storage of a time of day goes by its unit: an INT32 of
+  # milliseconds, an INT64 of the other two.
+  def test_the_storage_of_a_time_of_day_goes_by_its_unit
+    file = Parket.write(@out, schema: { ms: "time(ms)", us: "time(us)", ns: "time(ns) not null" }) { |w| w << [0, 0, 0] }
+
+    assert_equal %i[int32 int64 int64], file.schema.map(&:physical_type)
+    assert_equal %i[ms us ns], file.schema.map(&:unit)
+    Parket.open(@out) do |f|
+      assert_equal file.schema, f.schema
+      assert_equal %i[int32 int64 int64], f.row_groups[0].columns.map(&:physical_type)
+      assert_equal %i[int32 int64 int64], f.schema.names.map { |name| f.column(name).to_buffer.type }
+    end
+  end
+
+  # Nothing is rounded: nanoseconds that the unit of the column has no
+  # place for are refused, where a timestamp column drops them.
+  def test_a_time_of_day_is_a_whole_number_of_its_unit
+    { ["time(ms)", 1] => "1 ns is not a whole number of milliseconds: time(ms) keeps multiples of 1000000 nanoseconds",
+      ["time(ms)", 999_999] => "999999 ns is not a whole number of milliseconds: time(ms) keeps multiples of 1000000 " \
+                               "nanoseconds",
+      ["time(ms)", 1_000_001] => "1000001 ns is not a whole number of milliseconds: time(ms) keeps multiples of " \
+                                 "1000000 nanoseconds",
+      ["time(ms)", DAY - 1] => "86399999999999 ns is not a whole number of milliseconds: time(ms) keeps multiples of " \
+                               "1000000 nanoseconds",
+      ["time(ms)", 1_500_000_000_500] => "1500000000500 ns is not a whole number of milliseconds: time(ms) keeps " \
+                                         "multiples of 1000000 nanoseconds",
+      ["time(us)", 1] => "1 ns is not a whole number of microseconds: time(us) keeps multiples of 1000 nanoseconds",
+      ["time(us)", 1_000_999] => "1000999 ns is not a whole number of microseconds: time(us) keeps multiples of 1000 " \
+                                 "nanoseconds",
+      ["time(us)", DAY - 1] => "86399999999999 ns is not a whole number of microseconds: time(us) keeps multiples of " \
+                               "1000 nanoseconds" }.each do |(type, value), what|
+      assert_equal %(row 0, column "c" (#{type}): #{what}), refused(type, value, RangeError)
+    end
+  end
+
+  def test_times_of_day_out_of_range
+    %w[time(ms) time(us) time(ns)].each do |type|
+      { DAY => "86400000000000", -1 => "-1", -(10**6) => "-1000000", (DAY * 2) - (10**6) => "172799999000000",
+        2**62 => "4611686018427387904", -(2**63) => "-9223372036854775808", 2**64 => "18446744073709551616",
+        10**50 => "1000000000000000000000000000000000000000… (51 digits)" }.each do |value, number|
+        assert_equal %(row 0, column "c" (#{type}): #{number} is out of range for #{type}, which holds the ) +
+                     "nanoseconds since midnight, 0 to 86399999999999", refused(type, value, RangeError)
+      end
+    end
+  end
+
+  # A time of day is a number that says what it counts: nothing that has a
+  # clock of its own is taken for one, and no number that is not exact.
+  def test_what_a_time_column_refuses
+    expected = "expected an Integer, the nanoseconds since midnight, got"
+    clock = "; a Time is an instant, and a time of day is what its clock reads: the nanoseconds since its midnight"
+    { Time.at(0) => "Time#{clock}", Time.now.utc => "Time#{clock}", Date.new(2026, 1, 1) => "Date",
+      DateTime.new(2026, 1, 1, 12) => "DateTime", 0.0 => "Float 0.0", 1.5e9 => "Float 1500000000.0",
+      "12:34:56" => "String", :noon => "Symbol", BigDecimal("1000000") => "BigDecimal", 1000r => "Rational",
+      true => "true", [0] => "Array", (0..1) => "Range" }.each do |value, got|
+      %w[time(ms) time(us) time(ns)].each do |type|
+        assert_equal %(row 0, column "c" (#{type}): #{expected} #{got}), refused(type, value, TypeError)
+      end
+    end
+    assert_equal 'row 0, column "c" (time(us) not null): nil in a column that is not nullable',
+                 refused("time(us) not null", nil, TypeError)
+  end
+
+  # --- uuid --------------------------------------------------------------
+
+  UUIDS = %w[00000000-0000-0000-0000-000000000000 550e8400-e29b-41d4-a716-446655440000
+             ffffffff-ffff-ffff-ffff-ffffffffffff 01234567-89ab-cdef-0123-456789abcdef].freeze
+
+  # A UUID is what a reader gives for one: its 36 characters. The file
+  # stores the 16 bytes they stand for, most significant first.
+  def test_a_uuid_is_stored_as_its_sixteen_bytes
+    assert_equal UUIDS + [nil], read_back("uuid", UUIDS + [nil])
+    Parket.write(@out, schema: { u: "uuid not null" }, compression: :uncompressed, dictionary: false) do |w|
+      w.append_rows(UUIDS.map { |uuid| [uuid] })
+    end
+    Parket.open(@out) do |f|
+      assert_equal [:uuid, :fixed_len_byte_array, 16], f.schema["u"].then { |field| [field.type, field.physical_type, field.length] }
+      assert_equal UUIDS, f.column("u").to_a
+    end
+    # The bytes themselves, one value after the other in the one page of
+    # the file, which is neither compressed nor encoded.
+    assert_includes File.binread(@out), UUIDS.map { |uuid| [uuid.delete("-")].pack("H*") }.join
+  end
+
+  # The digits in either case, and the String in any encoding that ASCII
+  # is part of, frozen or not, of a subclass or not; what is read back is
+  # in lower case.
+  def test_a_uuid_in_either_case_and_in_any_ascii_compatible_encoding
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    mixed = "550E8400-e29B-41d4-A716-44665544aBcD"
+    given = [uuid.upcase, mixed, uuid.b, uuid.encode("US-ASCII"), uuid.encode("ISO-8859-1"), uuid.encode("Shift_JIS"),
+             uuid.encode("Windows-1252"), +uuid, Class.new(String).new(uuid), uuid.upcase.b]
+    expected = [uuid, mixed.downcase] + ([uuid] * 8)
+
+    assert_equal expected, read_back("uuid", given)
+    assert_equal expected.map { |text| [text, Encoding::UTF_8] }, read_back("uuid", given).map { |text| [text, text.encoding] }
+  end
+
+  FORM = "the 36 characters of a UUID, 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12, as in " \
+         '"550e8400-e29b-41d4-a716-446655440000"'
+
+  # A String that is not a UUID as a reader writes one: of another
+  # length, with another character, with its hyphens elsewhere, in
+  # braces, as a URN, without hyphens, or as its 16 bytes.
+  def test_strings_that_are_no_uuid
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    { "" => 0, "550e8400" => 8, uuid[0, 35] => 35, "#{uuid}0" => 37, " #{uuid}" => 37, "#{uuid}\n" => 37,
+      "{#{uuid}}" => 38, "urn:uuid:#{uuid}" => 45, uuid.delete("-") => 32, "#{uuid.delete("-")}----" => 36,
+      "550e8400e-29b-41d4-a716-446655440000" => 36, "550e8400-e29b-41d4-a716_446655440000" => 36,
+      "550e8400-e29b-41d4-a716-44665544000g" => 36, "550e8400-e29b-41d4-a716-44665544000 " => 36,
+      "g50e8400-e29b-41d4-a716-446655440000" => 36, "550e8400-e29b-41d4-a716-4466554400\x00\x00" => 36,
+      "550e8400-e29b-41d4-a716-44665544000/" => 36, "550e8400-e29b-41d4-a716-44665544000:" => 36,
+      "550e8400-e29b-41d4-a716-44665544000@" => 36, "550e8400-e29b-41d4-a716-44665544000`" => 36,
+      "+50e8400-e29b-41d4-a716-446655440000" => 36, "0x0e8400-e29b-41d4-a716-446655440000" => 36,
+      ("\x00" * 36) => 36, ("-" * 36) => 36, "UUIDUUID-UUID-UUID-UUID-UUIDUUIDUUID" => 36 }.each do |value, bytes|
+      assert_equal %(row 0, column "c" (uuid): a String of #{bytes} bytes that is not #{FORM}), refused("uuid", value, RangeError),
+                   value.inspect
+    end
+    # The 16 bytes of a UUID are not its text, whatever they are.
+    assert_equal %(row 0, column "c" (uuid): a String of 16 bytes that is not #{FORM}),
+                 refused("uuid", "0123456789abcdef".b, RangeError)
+  end
+
+  # The characters of a UUID are ASCII. A String with any other, or in an
+  # encoding that ASCII is no part of, is none: nothing is transcoded,
+  # and the bytes of such a String are not taken for ASCII because they
+  # happen to look like it.
+  def test_a_uuid_is_ascii_text
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    { uuid.encode("UTF-16LE") => "UTF-16LE", uuid.encode("UTF-16BE") => "UTF-16BE", uuid.encode("UTF-32LE") => "UTF-32LE",
+      uuid.encode("UTF-16") => "UTF-16",
+      # Thirty-six bytes that are a UUID in ASCII, and eighteen other
+      # characters in UTF-16.
+      uuid.dup.force_encoding("UTF-16LE") => "UTF-16LE", uuid.dup.force_encoding("UTF-16BE") => "UTF-16BE",
+      # Nine characters in UTF-32.
+      uuid.dup.force_encoding("UTF-32LE") => "UTF-32LE",
+      # A digit of another script, and a hyphen of another kind.
+      "550e8400-e29b-41d4-a716-44665544000０" => "UTF-8", "550e8400–e29b-41d4-a716-446655440000" => "UTF-8",
+      "550e8400-e29b-41d4-a716-44665544000\xFF" => "UTF-8",
+      "550e8400-e29b-41d4-a716-44665544000\xE9".b => "BINARY",
+      "550e8400-e29b-41d4-a716-44665544000\xE9".dup.force_encoding("ISO-8859-1") => "ISO-8859-1" }.each do |value, encoding|
+      message = refused("uuid", value, RangeError)
+
+      assert_equal %(row 0, column "c" (uuid): a String in #{encoding} that is not ASCII text; a uuid column takes #{FORM}),
+                   message.sub("ASCII-8BIT", "BINARY"), value.encoding.to_s
+    end
+  end
+
+  def test_what_a_uuid_column_refuses
+    expected = "expected a String, the 36 characters of a UUID, got"
+    { :"550e8400-e29b-41d4-a716-446655440000" => "Symbol", 0 => "Integer 0", (2**127) => "Integer #{2**127}",
+      113_059_749_145_936_325_402_354_257_176_981_405_696 => "Integer 113059749145936325402354257176981405696",
+      1.5 => "Float 1.5", true => "true", ["550e8400-e29b-41d4-a716-446655440000"] => "Array",
+      Time.at(0) => "Time" }.each do |value, got|
+      assert_equal %(row 0, column "c" (uuid): #{expected} #{got}), refused("uuid", value, TypeError)
+    end
+    assert_equal 'row 0, column "c" (uuid not null): nil in a column that is not nullable',
+                 refused("uuid not null", nil, TypeError)
+  end
+
+  # --- fixed_binary ------------------------------------------------------
+
+  # A fixed_binary column takes a String of exactly as many bytes as its
+  # values have, whatever the bytes are and whatever the String says its
+  # encoding is, and gives them back as bytes.
+  def test_a_fixed_binary_value_is_stored_as_its_bytes
+    values = ["abcd", "\x00\x00\x00\x00".b, "\xFF\xFE\xFD\xFC".b, "é12", "ab".encode("UTF-16LE"), "a".encode("UTF-32LE"),
+              "\xFF\xFFab", +"mute", Class.new(String).new("subc"), "日x"]
+    expected = values.map(&:b)
+
+    assert_equal expected, read_back("fixed_binary(4)", values)
+    assert_equal expected + [nil], read_back("fixed_binary(4)", values + [nil])
+    assert(read_back("fixed_binary(4)", values).all? { |value| value.encoding == Encoding::BINARY && value.frozen? })
+    file = Parket.write(@out, schema: { c: "fixed_binary(4) not null" }) { |w| w.append_rows(values.map { |value| [value] }) }
+
+    assert_equal [:fixed_binary, :fixed_len_byte_array, 4], file.schema["c"].then { |f| [f.type, f.physical_type, f.length] }
+    Parket.open(@out) { |f| assert_equal file.schema, f.schema }
+  end
+
+  # Of one byte, of sixteen that are no UUID to any reader, and of
+  # thousands.
+  def test_fixed_binary_columns_of_other_widths
+    { 1 => ["a", "\x00".b, "\xFF".b], 16 => ["0123456789abcdef", "\x00".b * 16, [("550e8400e29b41d4a716446655440000")].pack("H*")],
+      65 => ["x" * 65, "\x80".b * 65], 5000 => [Random.new(1).bytes(5000), "z" * 5000] }.each do |width, values|
+      type = "fixed_binary(#{width})"
+
+      assert_equal values.map(&:b) + [nil], read_back(type, values + [nil]), type
+      Parket.open(@out) { |f| assert_equal [:fixed_binary, width], [f.schema["c"].type, f.schema["c"].length] }
+    end
+  end
+
+  def test_a_fixed_binary_value_has_the_bytes_of_its_column
+    { "" => 0, "abc" => 3, "abcde" => 5, "é1" => 3, "abcde".dup.force_encoding("UTF-16LE") => 5, ("x" * 4000) => 4000,
+      "日本" => 6 }.each do |value, bytes|
+      assert_equal %(row 0, column "c" (fixed_binary(4)): a String of #{bytes} bytes, and every value of fixed_binary(4) has 4),
+                   refused("fixed_binary(4)", value, RangeError)
+    end
+    assert_equal 'row 0, column "c" (fixed_binary(16) not null): a String of 36 bytes, and every value of ' \
+                 "fixed_binary(16) has 16",
+                 refused("fixed_binary(16) not null", "550e8400-e29b-41d4-a716-446655440000", RangeError)
+  end
+
+  def test_what_a_fixed_binary_column_refuses
+    { :abcd => "Symbol", 1234 => "Integer 1234", 1.5 => "Float 1.5", %w[a b c d] => "Array", true => "true",
+      Time.at(0) => "Time" }.each do |value, got|
+      assert_equal %(row 0, column "c" (fixed_binary(4)): expected a String, got #{got}),
+                   refused("fixed_binary(4)", value, TypeError)
+    end
+    assert_equal 'row 0, column "c" (fixed_binary(4) not null): nil in a column that is not nullable',
+                 refused("fixed_binary(4) not null", nil, TypeError)
+  end
+
+  # Nothing is asked of a value to make it fit, as for every other type.
+  def test_no_conversion_method_of_a_value_is_called_for_the_new_types
+    calls = []
+    lenient = Class.new do
+      %i[to_i to_int to_f to_s to_str to_sym to_r to_time coerce inspect nil? ! == hash bytesize size length].each do |name|
+        define_method(name) { |*| calls << name and raise "#{name} was called" }
+      end
+    end
+    Parket.write(@out, schema: { a: "time(ms)", b: "time(ns)", c: :uuid, d: "fixed_binary(2)" }) do |w|
+      4.times do |column|
+        row = [0, 0, UUIDS[1], "ab"]
+        row[column] = lenient.new
+        error = assert_raises(TypeError) { w << row }
+
+        assert_match(/, got #<Class:0x\h+>\z/, error.message)
+        assert_raises(TypeError) { w.append_rows([row]) }
+        assert_raises(TypeError) { w.append_rows([w.schema.names.zip(row).to_h]) }
+        assert_raises(TypeError) { w.append_batch(row.map { |cell| [cell] }) }
+      end
+
+      assert_equal 0, w.num_rows
+    end
+
+    assert_empty calls
+  end
+
+  # A refused value among others: the rows before it are appended, the
+  # error names its row and its column, and the writer goes on.
+  def test_a_value_of_a_new_type_refused_among_other_rows
+    schema = { t: "time(us)", u: "uuid not null", f: "fixed_binary(3)" }
+    good = Array.new(3000) { |index| [index * 1000, format("%08x-0000-4000-8000-%012x", index, index), format("%03d", index % 1000)] }
+    { [1500, 0] => [RangeError, "t", /\Arow 1500, column "t" \(time\(us\)\): 1 ns is not a whole number of microseconds/, 1],
+      [2999, 1] => [RangeError, "u", /\Arow 2999, column "u" \(uuid not null\): a String of 4 bytes that is not the 36/, "nope"],
+      [0, 1] => [TypeError, "u", /\Arow 0, column "u" \(uuid not null\): nil in a column that is not nullable\z/, nil],
+      [1024, 2] => [RangeError, "f", /\Arow 1024, column "f" \(fixed_binary\(3\)\): a String of 2 bytes, and every/, "ab"] }
+      .each do |(row, column), (error_class, name, message, value)|
+      rows = good.map(&:dup)
+      rows[row][column] = value
+      WriteShapes::SHAPES.each do |shape, append|
+        Parket.write(@out, schema:) do |w|
+          error = assert_raises(error_class, shape) { append.call(w, rows) }
+
+          assert_kind_of Parket::RowError, error
+          assert_match message, error.message, shape
+          assert_equal [row, name], [error.row, error.column], shape
+          # One row at a time leaves what was appended before the row;
+          # so does every other way.
+          assert_equal row, w.num_rows, shape
+          w << good[row]
+        end
+
+        assert_equal good.first(row) + [good[row]], read_rows, shape
+      end
+    end
   end
 end

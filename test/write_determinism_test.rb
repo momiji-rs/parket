@@ -93,16 +93,74 @@ class WriteDeterminismTest < Minitest::Test
   # groups that the threads finish in an order of their own.
   def test_the_same_rows_give_the_same_bytes
     schema = { id: "int64 not null", small: :int8, n: :int32, big: :uint64, x: :float64, f: :float32, flag: :boolean,
-               name: :string, cat: "string not null", blob: :binary }
+               name: :string, cat: "string not null", blob: :binary, at: "time(us)", uuid: :uuid,
+               code: "fixed_binary(3) not null" }
     rows = Array.new(5000) do |index|
       [index, (index % 200) - 100, (index % 7).zero? ? nil : index * 3, (index % 11).zero? ? nil : (2**63) + index,
        index * 0.25, (index % 5).zero? ? nil : index / 8.0, (index % 3).zero? ? nil : index.even?,
-       (index % 13).zero? ? nil : "name-#{index}", %w[red green blue][index % 3], (index % 251).chr * (index % 17)]
+       (index % 13).zero? ? nil : "name-#{index}", %w[red green blue][index % 3], (index % 251).chr * (index % 17),
+       (index % 9).zero? ? nil : (index * 104_729) % 86_400_000_000 * 1000,
+       (index % 4).zero? ? nil : format("%08x-0000-4000-8000-%012x", index % 50, index % 50), [index % 256, 0, 255].pack("C*")]
     end
     one_file(schema, rows, row_group_rows: 700)
 
-    assert_equal rows.map { |row| row[0, 9] + [row[9].b] }, read_rows
+    assert_equal rows.map { |row| row[0, 9] + [row[9].b] + row[10, 2] + [row[12].b] }, read_rows
     Parket.open(@out) { |f| assert_equal [700] * 7 + [100], f.row_groups.map(&:num_rows) }
+    # What is said of single columns is an option like any other.
+    chosen = one_file(schema, rows, row_group_rows: 700, dictionary: { id: true, "uuid" => false, cat: :auto })
+
+    refute_equal chosen, one_file(schema, rows, row_group_rows: 700, shapes: SHAPES.slice("append_rows"))
+  end
+
+  # Packed numbers are the same numbers: a column as the Integers and
+  # Floats of an Array, as the buffer a reader makes of it, and as the
+  # buffer Parket::Buffer.for makes of the bytes, by turns and all three
+  # in one file. Times of day among them, which an Array holds in
+  # nanoseconds and a buffer in the unit of the column.
+  def test_values_and_buffers_of_either_kind_give_the_same_bytes
+    schema = { id: "int64 not null", n: :int32, x: :float64, flag: :boolean, day: :date, at: "time(ms)", exact: "time(ns)" }
+    rows = Array.new(5000) do |index|
+      [index, (index % 7).zero? ? nil : index - 2500, index * 0.5, (index % 5).zero? ? nil : index.odd?,
+       Date.new(2026, 1, 1) + (index % 300), (index % 11).zero? ? nil : (index * 7919) % 86_400_000 * 1_000_000,
+       (index * 1_299_709) % 86_400_000_000_000]
+    end
+    expected = one_file(schema, rows, row_group_rows: 700, shapes: SHAPES.slice("append_rows", "append_batch of Arrays"))
+    seed = File.join(@dir, "seed.parquet")
+    FileUtils.cp(@out, seed)
+    packs = { id: "q<", n: "l<", x: "E", flag: "C", day: "l<", at: "l<", exact: "q<" }
+    types = { id: :int64, n: :int32, x: :float64, flag: :uint8, day: :int32, at: :int32, exact: :int64 }
+    Parket.open(seed) do |f|
+      read = ->(_w, slice, from) { f.schema.names.map { |name| f.column(name, offset: from, limit: slice.size).to_buffer } }
+      made = lambda do |_w, slice, from|
+        f.schema.names.map do |name|
+          # The numbers of the file, as Column#to_buffer unpacks them.
+          numbers = f.column(name, offset: from, limit: slice.size).to_buffer.to_a
+          validity = [numbers.map { |number| number.nil? ? "0" : "1" }.join].pack("b*")
+          Parket::Buffer.for(types.fetch(name.to_sym), numbers.map { |number| number || 0 }.pack("#{packs.fetch(name.to_sym)}*"),
+                             validity: numbers.include?(nil) ? validity : nil)
+        end
+      end
+      given = ->(w, slice, _from) { COLUMNS.call(w, slice) }
+      shapes = {
+        "buffers of a reader" => ->(w, all) { w.append_batch(read.call(w, all, 0)) },
+        "buffers of Buffer.for" => ->(w, all) { w.append_batch(made.call(w, all, 0)) },
+        "buffers of Buffer.for in slices of 999" => lambda { |w, all|
+          all.each_slice(999).with_index { |slice, turn| w.append_batch(made.call(w, slice, turn * 999)) }
+        },
+        "all three by turns" => lambda { |w, all|
+          all.each_slice(333).with_index do |slice, turn|
+            w.append_batch([given, read, made][turn % 3].call(w, slice, turn * 333))
+          end
+        },
+        "all three in one batch" => lambda { |w, all|
+          columns = [given.call(w, all, 0), read.call(w, all, 0), made.call(w, all, 0)]
+          w.append_batch(Array.new(w.schema.size) { |column| columns[column % 3][column] })
+        }
+      }
+
+      assert_equal expected, one_file(schema, rows, shapes:, row_group_rows: 700)
+    end
+    assert_equal rows, read_rows
   end
 
   # Rows of many columns that are Hashes are converted fewer at a time

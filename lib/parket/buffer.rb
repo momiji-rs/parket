@@ -3,12 +3,15 @@
 module Parket
   # One column as packed numbers: a frozen binary String that holds every
   # value at a fixed width, little-endian, one after the other. Returned by
-  # Column#to_buffer.
+  # Column#to_buffer, and made of packed values of your own by Buffer.for.
   #
   #   buffer = reader.column("score").to_buffer
   #   buffer.inspect      # => "#<Parket::Buffer float64 size=2000000 nulls=0>"
   #   buffer.pack_format  # => "E"
   #   buffer.to_s         # => the 16,000,000 bytes, not a copy
+  #
+  # Writer#append_batch takes a buffer for a column, and copies its bytes
+  # without making a Ruby object per value either.
   #
   # A buffer is for a consumer that takes the column whole and never makes
   # a Ruby object per value: <tt>Numo::DFloat.from_binary(buffer.to_s)</tt>,
@@ -49,7 +52,7 @@ module Parket
   class Buffer
     include Enumerable
 
-    # Buffers come from Column#to_buffer.
+    # Buffers come from Column#to_buffer and from Buffer.for.
     private_class_method :new
 
     # Per element type: the bytes of one element, its String#unpack
@@ -77,7 +80,105 @@ module Parket
     WORD = 32
     ALL_VALID = (1 << WORD) - 1
 
-    private_constant :FORMATS, :SLICE, :WORD, :ALL_VALID
+    # The element types by their names, for a type given as a String.
+    TYPES = FORMATS.each_key.to_h { |type| [type.name, type] }.freeze
+
+    # String#b as String has it, whatever a subclass made of it: a binary
+    # String of the same bytes, which it shares with the one it is of
+    # until one of the two is changed.
+    BINARY = ::String.instance_method(:b)
+
+    private_constant :FORMATS, :SLICE, :WORD, :ALL_VALID, :TYPES, :BINARY
+
+    class << self
+      # A buffer of packed values that did not come from a file, for
+      # Writer#append_batch:
+      #
+      #   prices = Parket::Buffer.for(:float64, prices_as_doubles)
+      #   writer.append_batch("id" => ids, "price" => prices)
+      #
+      # +type+ is the element type, one of those Buffer#type lists, as a
+      # Symbol or a String. +bytes+ is a String that holds the elements one
+      # after the other at the width of the type, in little-endian order:
+      # what <tt>Array#pack</tt> makes with the directive that
+      # Buffer#pack_format names, or what Numo's +to_binary+ returns. Its
+      # length is a whole number of elements.
+      #
+      # +validity+ says which elements are null: +nil+ if none is, or a
+      # String with one bit per element, the first element in the lowest
+      # bit of its first byte, set where the element has a value, as
+      # Buffer#validity has it. It has a byte for every eight elements at
+      # least, and what follows the last element is ignored. What the bytes
+      # of an element that is null hold is not written, but the byte of a
+      # boolean is 0 or 1 there as well.
+      #
+      # The buffer is frozen, and the bytes are not copied: it holds a
+      # frozen String that shares them with +bytes+. Changing +bytes+
+      # afterwards does not change the buffer; Ruby copies them at that
+      # moment, for the String that is changed. The validity is copied.
+      #
+      # The #field of such a buffer is +nil+: it goes into any column that
+      # is packed as its type. What the numbers of a column are is in the
+      # table above: a date is the days since 1970-01-01, a time or a
+      # timestamp a count of the unit of its column, a boolean 0 or 1.
+      #
+      # Raises TypeError for a type that is neither a Symbol nor a String
+      # and for bytes or a validity that are no String, and ArgumentError
+      # for a type there is not, for bytes that are not a whole number of
+      # elements and for a validity that is too short.
+      def for(type, bytes, validity: nil)
+        type = element_type(type)
+        raise TypeError, "bytes must be a String, got #{bytes.class}" unless ::String === bytes
+
+        data = BINARY.bind_call(bytes).freeze
+        width = FORMATS.fetch(type).first
+        size, rest = data.bytesize.divmod(width)
+        unless rest.zero?
+          raise ArgumentError, "#{data.bytesize} bytes are not a whole number of #{type} elements, " \
+                               "which take #{width} each"
+        end
+
+        new(nil, type, data, *marks(validity, size), size)
+      end
+
+      private
+
+      def element_type(type)
+        found = case type
+                when ::Symbol then type if FORMATS.key?(type)
+                when ::String then TYPES[type]
+                else raise TypeError, "type must be a Symbol or a String, got #{type.class}"
+                end
+        return found if found
+
+        raise ArgumentError, "unknown element type #{type.inspect}; " \
+                             "the types are #{FORMATS.each_key.map(&:inspect).join(", ")}"
+      end
+
+      # The validity of +size+ elements as a buffer keeps it, and how many
+      # of them are null: nil and 0 if none is. Otherwise a frozen String
+      # of its own, with zeros after the last element, to a length that is
+      # a multiple of 8 bytes.
+      def marks(validity, size)
+        return [nil, 0] if validity.nil?
+        raise TypeError, "validity must be a String or nil, got #{validity.class}" unless ::String === validity
+
+        given = BINARY.bind_call(validity)
+        bytes = (size + 7) / 8
+        if given.bytesize < bytes
+          raise ArgumentError, "a validity of #{given.bytesize} bytes for #{size} elements, which take #{bytes}"
+        end
+
+        valid = Parket.__send__(:_valid_count, given, size)
+        return [nil, 0] if valid == size
+
+        kept = String.new(given.byteslice(0, bytes), capacity: bytes + 7)
+        last = size % 8
+        kept.setbyte(bytes - 1, kept.getbyte(bytes - 1) & ((1 << last) - 1)) unless last.zero?
+        kept << ("\0".b * (-bytes % 8))
+        [kept.freeze, size - valid]
+      end
+    end
 
     # The element type, a Symbol: +:int8+, +:int16+, +:int32+, +:int64+,
     # +:uint8+, +:uint16+, +:uint32+, +:uint64+, +:float32+ or +:float64+.
@@ -85,7 +186,8 @@ module Parket
     attr_reader :type
 
     # The column's Parket::Field: its logical type, and for a time or a
-    # timestamp the unit the numbers count in.
+    # timestamp the unit the numbers count in. +nil+ for a buffer that
+    # Buffer.for made, which is of no column.
     attr_reader :field
 
     # The number of elements: one per row, nulls included.

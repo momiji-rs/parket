@@ -409,8 +409,58 @@ pub(super) struct Converted {
 /// of it. That is also what converting the rows one at a time would
 /// find.
 ///
+/// `SIZED` says whether a column of the file is a time of day, a UUID or
+/// a fixed_binary column, whose values `cell::sized` reads and not
+/// `cell::fill`: the writer knows when it is opened. So there are two of
+/// this function for every source, as there are two of every loop for
+/// rows that are Arrays and rows that are Hashes, and what the two of
+/// them call (`cell::fill`, `batch::fill`) has the parameter as well, so
+/// that each copy of those has one caller and is made part of it.
+///
+/// The reason is how the loops of this function come out. The compiler
+/// makes `cell::fill` part of it, readers and all, and the loops of one
+/// kind of column are then compiled by what the whole function holds.
+/// With the three new kinds added in any other way that was tried, the
+/// loops of the columns that were there before came out slower for one
+/// kind of file or another. Measured on x86_64-linux, in instructions and
+/// cycles of the conversion alone (`_write_tuning(encode: false)`), for
+/// `append_rows` of two million rows of five columns (two integers, a
+/// float, two strings) and of half a million payments (with a decimal
+/// and a timestamp), against the writer without the three kinds:
+///
+/// - their loops as arms of `cell::fill`: the five columns 7 to 9%
+///   longer by the clock;
+/// - an arm of `cell::fill` that calls `cell::sized`: 10% more
+///   instructions and 6 to 8% more cycles for the five columns, with the
+///   same branches: values moved to the stack and back in loops that
+///   had kept them in registers;
+/// - the choice here, in one function for every file: 3% more
+///   instructions for the five columns, and the readers of a decimal and
+///   of a timestamp called for each cell where they had been part of
+///   their loops: the payments 6% longer by the clock, 10% by `<<`;
+/// - the same with the call marked `#[cold]`: the readers part of
+///   their loops again (2% more instructions for the payments, 4% by
+///   `<<`), and the five columns 12% more instructions, 10% more cycles;
+/// - two functions as here, with variants of their own for the three
+///   kinds in `cell::Reader` and `cell::What`: 2% more instructions for
+///   the five columns, 4% for `<<` of the payments; and with the arm of
+///   `Reader::Unread` put back as well, 10% for the five columns.
+///
+/// As it is, a file without such a column is converted by functions of
+/// the size they had, to the byte, which make the same calls and run the
+/// same instructions (1,010 million for the five columns, 1,568 million
+/// for the payments, both to four digits); `<<` runs three to seven more
+/// for a row, the test of which of the two it is. A file with such a
+/// column goes through the other function; what that costs the loops of
+/// its other columns was not measured apart.
+///
+/// Whoever changes this function, `cell::fill`, or the two enums they
+/// handle measures again: `perf stat -e instructions:u,cycles:u` of an
+/// append tells in a minute, and the clock, by turns with the build
+/// before, in ten.
+///
 /// SAFETY: as for `cell::fill`, for every column, `trace` included.
-unsafe fn convert_columns<S: Source>(
+unsafe fn convert_columns<S: Source, const SIZED: bool>(
     columns: &mut [Column],
     source: &S,
     rows: usize,
@@ -425,8 +475,19 @@ unsafe fn convert_columns<S: Source>(
     for (index, column) in columns.iter_mut().enumerate() {
         let outcome = match source.packed(index) {
             // A column that was given packed is copied, not read.
-            Some(packed) => batch::fill(column.packed, &mut column.builder, &packed, index, limit),
-            None => cell::fill(
+            Some(packed) => {
+                batch::fill::<SIZED>(column.packed, &mut column.builder, &packed, index, limit)
+            }
+            None if SIZED && column.reader.is_sized() => cell::sized(
+                column.spec.kind,
+                &mut column.builder,
+                source,
+                index,
+                limit,
+                column_bytes,
+                trace,
+            ),
+            None => cell::fill::<S, SIZED>(
                 column.reader,
                 &mut column.builder,
                 source,
@@ -558,20 +619,20 @@ impl Core {
     ) -> Result<Converted, Halted> {
         let held = self.pending;
         let column_bytes = self.limits.column_bytes;
+        let sized = self.sized;
         if !self.limits.protect && !self.keyed {
             // SAFETY: the caller holds the GVL and has reserved the room.
             // None of the readers of this file's columns calls Ruby, so
             // none looks at the trace, and a row that would have to be
             // asked for its values is not asked without one.
             let converted = unsafe {
-                convert_columns(
-                    &mut self.columns,
-                    source,
-                    rows,
-                    held,
-                    column_bytes,
-                    std::ptr::null_mut(),
-                )
+                let columns = &mut self.columns;
+                let none = std::ptr::null_mut();
+                if sized {
+                    convert_columns::<S, true>(columns, source, rows, held, column_bytes, none)
+                } else {
+                    convert_columns::<S, false>(columns, source, rows, held, column_bytes, none)
+                }
             };
             if !matches!(
                 converted.bad,
@@ -622,14 +683,12 @@ impl Core {
             // and what it calls owns nothing and does not panic: a jump
             // out of it skips no destructor.
             let jumped = protect(|| unsafe {
-                outcome.write(convert_columns(
-                    (*columns).as_mut_slice(),
-                    source,
-                    rows,
-                    held,
-                    column_bytes,
-                    traced,
-                ));
+                let columns = (*columns).as_mut_slice();
+                outcome.write(if sized {
+                    convert_columns::<S, true>(columns, source, rows, held, column_bytes, traced)
+                } else {
+                    convert_columns::<S, false>(columns, source, rows, held, column_bytes, traced)
+                });
                 ffi::NIL
             });
             // Asked before anything else: a frame that a continuation

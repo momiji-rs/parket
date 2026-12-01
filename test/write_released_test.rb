@@ -118,6 +118,49 @@ class WriteReleasedTest < Minitest::Test
     assert_equal COLUMNS, read_columns
   end
 
+  # The columns as the buffers Parket::Buffer.for makes of packed values:
+  # frozen, like those of a reader, whatever the Strings it is given are.
+  def made_buffers(freeze: false)
+    COLUMNS.zip(%i[int64 int32 float64 uint8], %w[q<* l<* E* C*]).map do |values, type, format|
+      bytes = values.map { |value| { nil => 0, true => 1, false => 0 }.fetch(value, value) }.pack(format)
+      validity = [values.map { |value| value.nil? ? "0" : "1" }.join].pack("b*") if values.include?(nil)
+      Parket::Buffer.for(type, freeze ? bytes.freeze : bytes, validity:)
+    end
+  end
+
+  # A buffer of Buffer.for is as good as one of a reader: its Strings
+  # are frozen, whether the Strings it was made of were or not, and
+  # their bytes stay where they are.
+  def test_the_buffers_of_buffer_for_are_copied_with_the_gvl_released
+    [false, true].each do |freeze|
+      made = made_buffers(freeze:)
+
+      assert(made.all? { |buffer| buffer.frozen? && buffer.to_s.frozen? && (buffer.validity.nil? || buffer.validity.frozen?) })
+      assert(released { lets_others_run? { |w| w.append_batch(made) } }, "frozen bytes: #{freeze}")
+      assert_equal COLUMNS, read_columns
+    end
+    # The same file as from the buffers of a reader and from Arrays.
+    Parket.write(@out, schema: SCHEMA, row_group_rows: 6000) { |w| w.append_batch(COLUMNS) }
+    expected = Digest::SHA256.file(@out).hexdigest
+    made = made_buffers
+    [0, 4].each do |threads|
+      released { Parket.write(@out, schema: SCHEMA, row_group_rows: 6000, threads:) { |w| w.append_batch(made) } }
+
+      assert_equal expected, Digest::SHA256.file(@out).hexdigest, threads
+    end
+    # Buffers of a few hundred bytes are not ones whose bytes stay
+    # where they are, and are copied with the GVL held.
+    few = COLUMNS.map { |values| values.first(500) }
+    short = few.zip(%i[int64 int32 float64 uint8], %w[q<* l<* E* C*]).map do |values, type, format|
+      validity = [values.map { |value| value.nil? ? "0" : "1" }.join].pack("b*") if values.include?(nil)
+      Parket::Buffer.for(type, values.map { |value| { nil => 0, true => 1, false => 0 }.fetch(value, value) }.pack(format), validity:)
+    end
+    released(handoff_rows: 50) do
+      refute(lets_others_run?(row_group_rows: 500) { |w| 10.times { w.append_batch(short) } })
+      assert_equal few.map { |values| values * 10 }, read_columns
+    end
+  end
+
   # The same bytes as with the GVL held, and as from the values in
   # Arrays: to a path, a File and an IO, with threads and without, in one
   # batch and in several, also where every hand-off waits for the one

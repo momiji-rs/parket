@@ -37,7 +37,7 @@ use crate::{
         self, check_stack, guard, to_rb, ScanError, CLOSED_ERROR, ERROR, STACK_HEADROOM,
         UNSUPPORTED_ERROR, WRITER_ABORTED, WRITER_CLOSED, WRITER_IN_USE,
     },
-    ffi::{self, ID, VALUE},
+    ffi::{self, Slots, ID, VALUE},
     gvl::{self, Blocking},
     meta,
     source::SourcePath,
@@ -48,8 +48,8 @@ use self::{
     cell::{Bad, Reader, What},
     column::ColumnBuilder,
     engine::{Engine, Halt, Limits, Switch, Waited},
-    props::{Level, Options},
-    schema::ColumnSpec,
+    props::{Dictionary, Level, Options},
+    schema::{ColumnSpec, Kind},
     sink::{Refused, Sink, Stage},
 };
 
@@ -62,7 +62,7 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     // How a BigDecimal is read goes by the bigdecimal that is loaded,
     // until a test or a benchmark says otherwise.
     engine::set_decimal_route(cell::init(ruby)?);
-    batch::init(ruby);
+    batch::init(ruby, module)?;
     // Set once: the extension is loaded once.
     let _ = WRITE.set(ffi::intern(ruby, "write"));
     let class = module.define_class("Writer", ruby.class_object())?;
@@ -208,6 +208,10 @@ struct Core {
     /// One count for every row of a chunk, for the rows that are Hashes:
     /// see `cell::Hashes`. As many as the largest chunk so far had rows.
     found: Vec<u32>,
+    /// Whether a column is a time of day, a UUID or a fixed_binary
+    /// column: the rows of such a file are converted by a function of
+    /// their own; see `rows::convert_columns`.
+    sized: bool,
     /// Whether a row of the append under way was a Hash: its rows are
     /// then converted inside a protect, whatever the columns are.
     keyed: bool,
@@ -1234,6 +1238,52 @@ fn refused(ruby: &Ruby, refused: Refused) -> Unopened {
     })
 }
 
+/// What the `dictionary:` option says of the `width` columns, as
+/// `lib/parket/writer.rb` hands it over: `nil` for `:auto`, `true` or
+/// `false` for all of them, or an Array with one of the three for each
+/// column, in the order of the schema. It is read as what it is: no
+/// method of anything is called, and nothing is converted.
+fn dictionary_of(ruby: &Ruby, given: VALUE, width: usize) -> Result<Dictionary, Error> {
+    let one = |value: VALUE| match value {
+        ffi::NIL => Some(None),
+        ffi::TRUE => Some(Some(true)),
+        ffi::FALSE => Some(Some(false)),
+        _ => None,
+    };
+    let each = || -> Option<Dictionary> {
+        // SAFETY: an argument of the method that is running, and what is
+        // read from it are immediates.
+        let slots = unsafe {
+            if !ffi::is_array(given) {
+                return None;
+            }
+            Slots::of(given)
+        };
+        if slots.len() != width {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(width);
+        for index in 0..width {
+            // SAFETY: as above; nothing is called between two slots.
+            columns.push(one(unsafe { slots.get(index) }?)?);
+        }
+        Some(Dictionary::Each(columns))
+    };
+    one(given)
+        .map(Dictionary::All)
+        .or_else(each)
+        // Not reached from `Parket.write`, which has checked the option.
+        .ok_or_else(|| {
+            Error::new(
+                ruby.exception_type_error(),
+                format!(
+                    "dictionary is nil, true, false or an Array of one of them for each of the \
+                     {width} columns"
+                ),
+            )
+        })
+}
+
 impl Writer {
     /// `Parket::Writer._open_path`: starts a file at `path`. Everything
     /// that can be wrong with the arguments is found before anything is
@@ -1249,7 +1299,7 @@ impl Writer {
         row_group_rows: usize,
         row_group_bytes: usize,
         statistics: bool,
-        dictionary: Option<bool>,
+        dictionary: Value,
         delta: bool,
         threads: usize,
     ) -> Result<Obj<Self>, Error> {
@@ -1294,7 +1344,7 @@ impl Writer {
         row_group_rows: usize,
         row_group_bytes: usize,
         statistics: bool,
-        dictionary: Option<bool>,
+        dictionary: Value,
         delta: bool,
         threads: usize,
     ) -> Result<Obj<Self>, Error> {
@@ -1326,7 +1376,7 @@ impl Writer {
         row_group_rows: usize,
         row_group_bytes: usize,
         statistics: bool,
-        dictionary: Option<bool>,
+        dictionary: Value,
         delta: bool,
         threads: usize,
     ) -> Result<Obj<Self>, Error> {
@@ -1349,8 +1399,9 @@ impl Writer {
 
     /// Starts a file at `destination`: what the three above have in
     /// common. `rows` are the rows and the raw bytes of a row group, and
-    /// `encoding` whether statistics are written, whether a dictionary
-    /// is, and whether integers are written as their differences.
+    /// `encoding` whether statistics are written, which columns are
+    /// written with a dictionary (see `dictionary_of`), and whether
+    /// integers are written as their differences.
     #[allow(clippy::too_many_arguments)]
     fn open(
         ruby: &Ruby,
@@ -1360,11 +1411,12 @@ impl Writer {
         compression: String,
         level: Option<Value>,
         (row_group_rows, row_group_bytes): (usize, usize),
-        (statistics, dictionary, delta): (bool, Option<bool>, bool),
+        (statistics, dictionary, delta): (bool, Value, bool),
         threads: usize,
     ) -> Result<Obj<Self>, Unopened> {
         check_stack(ruby, STACK_HEADROOM)?;
         let specs = schema::columns(ruby, schema)?;
+        let dictionary = dictionary_of(ruby, dictionary.as_raw(), specs.len())?;
         // An Integer, as `lib/parket/writer.rb` has checked: read as one,
         // however large, and never converted.
         let level = level.map(|level| ffi::describe(ruby, level.as_raw()));
@@ -1379,38 +1431,35 @@ impl Writer {
             .map_err(|message| Error::new(ruby.exception_arg_error(), message))?;
         let plan = guard(|| schema::plan(&specs)).map_err(Unopened::Failed)?;
         let mut limits = Limits::current(row_group_rows, row_group_bytes);
-        // Every column gets its builder, and then its reader. A column
-        // without one is of a type that has a place in a file, and that
-        // this writer has no way to take values for.
+        // Every column gets its builder and its reader. The one kind of
+        // column that has a place in a schema and that no value could
+        // be appended to is refused here: a null of it would still take
+        // the bytes of a value.
         let mut columns = Vec::with_capacity(specs.len());
         for spec in &specs {
-            let builder = ColumnBuilder::new(spec.kind.storage(), spec.nullable);
-            let packed = Element::of(spec.kind);
-            let reader = match Reader::of(spec.kind, limits.decimal_route) {
-                Some(reader) => reader,
-                None if limits.buffers_only && packed.is_some() => Reader::Unread,
-                None => {
-                    return Err(Unopened::Raised(Error::new(
-                        ruby.get_inner(&UNSUPPORTED_ERROR),
-                        format!(
-                            "column {:?}: {:?}: parket cannot write {} columns",
-                            spec.name,
-                            spec.type_text(),
-                            spec.kind.to_string().split('(').next().unwrap_or_default(),
-                        ),
-                    )));
-                }
-            };
+            if matches!(spec.kind, Kind::FixedBinary(width) if width as usize > cell::MOST_VALUE_BYTES)
+            {
+                return Err(Unopened::Raised(Error::new(
+                    ruby.get_inner(&UNSUPPORTED_ERROR),
+                    format!(
+                        "column {:?}: {:?}: parket cannot write values of more than {} bytes",
+                        spec.name,
+                        spec.type_text(),
+                        cell::MOST_VALUE_BYTES
+                    ),
+                )));
+            }
             columns.push(Column {
                 spec: spec.clone(),
-                reader,
-                packed,
-                builder,
+                reader: Reader::of(spec.kind, limits.decimal_route),
+                packed: Element::of(spec.kind),
+                builder: ColumnBuilder::new(spec.kind.storage(), spec.nullable),
             });
         }
         // A value that is read by calling Ruby may raise, or run code
         // that does: the rows of such a file are converted in a protect.
         limits.protect |= columns.iter().any(|column| column.reader.calls_ruby());
+        let sized = columns.iter().any(|column| column.reader.is_sized());
         // Only now is anything created or looked at.
         let (sink, stage, path, io, consumes) = match destination {
             Destination::Path(path) => {
@@ -1464,6 +1513,7 @@ impl Writer {
                 conversions: 0,
                 returns: 0,
                 found: Vec::new(),
+                sized,
                 keyed: false,
                 symbols: false,
                 engine: Some(engine),

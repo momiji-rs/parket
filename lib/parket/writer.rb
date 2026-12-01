@@ -102,7 +102,10 @@ module Parket
     # keeps any Integer, however big, one the extension can take.
     MOST = (1 << 62) - 1
 
-    private_constant :ROW_GROUP_ROWS, :ROW_GROUP_BYTES, :CODECS, :ARROW_SCHEMA, :MOST
+    # How many column names a message lists.
+    NAMES_IN_ERROR = 20
+
+    private_constant :ROW_GROUP_ROWS, :ROW_GROUP_BYTES, :CODECS, :ARROW_SCHEMA, :MOST, :NAMES_IN_ERROR
 
     class << self
       private
@@ -120,7 +123,7 @@ module Parket
         rows = [positive(row_group_rows, "row_group_rows"), MOST].min
         bytes = [positive(row_group_bytes, "row_group_bytes"), MOST].min
         statistics = flag(statistics, "statistics")
-        dictionary = dictionary_setting(dictionary)
+        dictionary = dictionary_setting(dictionary, schema)
         delta = flag(delta, "delta")
         pairs = metadata_seed(metadata)
         threads = threads.nil? ? Parket.default_threads : Parket.__send__(:check_threads, threads, "threads")
@@ -278,13 +281,58 @@ module Parket
         raise TypeError, "#{name} must be true or false, got #{value.class}"
       end
 
-      # nil for :auto, where every column chunk goes by its first values.
-      def dictionary_setting(dictionary)
+      # nil for :auto, where every column chunk goes by its first values;
+      # for a Hash, an Array with one of the three for every column of
+      # +schema+, in its order.
+      def dictionary_setting(dictionary, schema)
         case dictionary
         when :auto then nil
         when true, false then dictionary
-        else raise ArgumentError, "dictionary must be :auto, true or false, got #{dictionary.inspect}"
+        when ::Hash then dictionary_by_column(dictionary, schema)
+        else
+          raise ArgumentError, "dictionary must be :auto, true, false or a Hash of column name to one of them, " \
+                               "got #{dictionary.inspect}"
         end
+      end
+
+      # The +dictionary+ option as a Hash: what it says of each column it
+      # names, by the name as a String or a Symbol, and :auto for the
+      # columns it does not name. A name that is no column is refused, as
+      # a key of a row that is a Hash is: it is a column whose name was
+      # mistyped more often than one that was meant to be ignored.
+      def dictionary_by_column(dictionary, schema)
+        chosen = {}
+        dictionary.each do |key, value|
+          name = case key
+                 when ::String then key
+                 when ::Symbol then key.name
+                 else raise TypeError, "dictionary key #{key.inspect}: expected a String or a Symbol, got #{key.class}"
+                 end
+          raise ArgumentError, unknown_column(name, schema) unless schema.key?(name)
+
+          name = schema[name].name
+          raise ArgumentError, "dictionary #{name.inspect}: this column is there twice" if chosen.key?(name)
+
+          chosen[name] = case value
+                         when :auto then nil
+                         when true, false then value
+                         else
+                           raise ArgumentError,
+                                 "dictionary #{name.inspect}: must be :auto, true or false, got #{value.inspect}"
+                         end
+        end
+        schema.names.map { |name| chosen[name] }
+      end
+
+      def unknown_column(name, schema)
+        listed = schema.names.first(NAMES_IN_ERROR).map(&:inspect).join(", ")
+        more = schema.size - NAMES_IN_ERROR
+        listed += ", ... (#{more} more)" if more.positive?
+        # A name of other bytes than a column's may print as the column's
+        # does: the name of a column is UTF-8.
+        utf8 = name.ascii_only? || (name.encoding == Encoding::UTF_8 && name.valid_encoding?)
+        "dictionary: unknown column #{name.inspect}#{", a name in #{name.encoding}" unless utf8}; " \
+          "the schema has #{listed}"
       end
 
       # The Hash that Writer#metadata starts as: a copy, checked as it will
@@ -466,10 +514,17 @@ module Parket
     #                     compressed, after which a row group ends early:
     #                     64 MiB. The row group in the file is smaller.
     # statistics::        +false+ writes no smallest and largest value and
-    #                     no null count per column chunk and page.
+    #                     no null count per column chunk and page. A
+    #                     fixed_binary column of more than 64 bytes has
+    #                     none either way: a bound is cut to 64 bytes, and
+    #                     one that is cut is no value of such a column.
     # dictionary::        +:auto+ lets every column chunk choose by its
     #                     first values; +true+ and +false+ decide for all
-    #                     of them.
+    #                     of them. A Hash of column name (String or
+    #                     Symbol) to one of the three decides for the
+    #                     columns it names, and the others choose:
+    #                     <tt>{ id: false, state: true }</tt>. A boolean
+    #                     column is written without one whatever is said.
     # delta::             +false+ writes integers plain where the default
     #                     writes the differences between them.
     # metadata::          a Hash of String or Symbol to String, which

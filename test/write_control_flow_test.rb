@@ -467,20 +467,26 @@ class WriteControlFlowTest < Minitest::Test
     assert_empty files
   end
 
-  # The types that have a place in a schema and that this writer has no
-  # way to take values for yet: said when the writer is opened.
-  def test_the_types_the_writer_takes_no_values_for
-    {
-      "uuid" => "uuid", "uuid not null" => "uuid", "time(ns)" => "time", "time(us)" => "time",
-      "time(ms) not null" => "time", "fixed_binary(4)" => "fixed_binary", "fixed_binary(16) not null" => "fixed_binary"
-    }.each do |type, kind|
+  # The one type that has a place in a schema and that this writer has
+  # no way to take a value for: said when the writer is opened. A value
+  # has a gibibyte at most.
+  def test_a_fixed_binary_column_of_more_than_a_gibibyte_is_refused
+    { "fixed_binary(1073741825)" => "fixed_binary(1073741825)", "fixed_binary(2147483647) not null" => "fixed_binary(2147483647)" }
+      .each_key do |type|
       error = assert_raises(Parket::UnsupportedError) do
         Parket.write(@out, schema: { id: :int64, value: type }) { flunk "the block ran" }
       end
 
-      assert_equal %(column "value": #{type.inspect}: parket cannot write #{kind} columns), error.message
+      assert_equal %(column "value": #{type.inspect}: parket cannot write values of more than 1073741824 bytes), error.message
       assert_empty files
     end
+    # The schema itself is one: it is the writer that has no use for it.
+    assert_equal "fixed_binary(2147483647)", Parket::Schema.new(value: "fixed_binary(2147483647)")["value"].to_s
+    # A gibibyte is taken. (No row of it here: a null of such a column
+    # is a gibibyte of zeros until it is encoded.)
+    file = Parket.write(@out, schema: { id: :int64, value: "fixed_binary(1073741824)" }) { |w| w.append_rows([]) }
+
+    assert_equal [0, 1_073_741_824], [file.num_rows, Parket.open(@out) { |f| f.schema["value"].length }]
   end
 
   # --- encoder threads -------------------------------------------------

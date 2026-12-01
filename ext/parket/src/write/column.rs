@@ -103,6 +103,11 @@ impl Values {
     }
 }
 
+/// The most bytes that room is made for at once in a column of values of
+/// a fixed number of bytes: that of 1,024 rows of up to four kilobytes
+/// each, and of a whole hand-off of UUIDs.
+const MOST_FIXED_ROOM: usize = 4 << 20;
+
 /// How many bytes could not be had: what a failed reservation reports.
 pub(crate) struct NoMemory(pub(crate) usize);
 
@@ -203,10 +208,13 @@ impl ColumnBuilder {
                     make_room(offsets, rows, 0)?;
                 }
             }
+            // Only so much at once: values of many bytes each are asked
+            // for one at a time, like those of a string, where they are
+            // copied.
             Values::Fixed { width, data } => make_room(
                 data,
-                rows.saturating_mul(*width),
-                hint.saturating_mul(*width),
+                rows.saturating_mul(*width).min(MOST_FIXED_ROOM),
+                hint.saturating_mul(*width).min(MOST_FIXED_ROOM),
             )?,
         }
         if let Some(validity) = &mut self.validity {
