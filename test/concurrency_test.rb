@@ -282,6 +282,20 @@ class ConcurrencyTest < Minitest::Test
     end
   end
 
+  # The same where a wait holds the GVL for 15 ms before it lets go,
+  # which is longer than the 10 ms after which Ruby's timer notes that
+  # another thread wants it. Ruby makes no wait without the GVL while it
+  # has such a note, and the scan, which then held the GVL for another
+  # 15 ms before it asked again, found the note there every time: it never
+  # let go, and the ticker got 3 turns in 500 ms. The time of the setting
+  # stands for a machine with a coarse clock, where 5 ms come out as that
+  # much: a runner of CI on macOS, which is where this was seen.
+  def test_a_scan_lets_go_of_the_gvl_although_ruby_noted_that_another_thread_wants_it
+    with_tuning(inline_bytes: 0, delay_ms: 25, hold_us: 15_000) do
+      assert_ticked_freely(*ticks_during_a_scan)
+    end
+  end
+
   # A wait that is over soon is not worth the GVL: beside a busy Ruby
   # thread, getting it back takes a whole time slice. Eight batches 5 ms
   # apart, and a scan that holds on for up to 50 ms, leave the ticker no

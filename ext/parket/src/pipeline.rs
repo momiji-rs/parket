@@ -878,6 +878,9 @@ struct Shared {
     /// Set, under the state lock, when the scan is over for whatever
     /// reason. Workers read it without the lock between batches.
     cancelled: AtomicBool,
+    /// Whether the consumer asked for a wait with the GVL released that
+    /// Ruby did not make; see `Threaded::wait`.
+    owed: AtomicBool,
     /// The bytes of decoded batches that may wait in the slots.
     budget: usize,
     /// How many tasks, counted from the head, may be claimed: one per
@@ -1188,6 +1191,7 @@ impl Threaded {
             space: Condvar::new(),
             tasks,
             cancelled: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
             budget: READAHEAD_BYTES
                 .load(Ordering::Relaxed)
                 .min(READAHEAD_PER_WORKER.saturating_mul(workers)),
@@ -1274,11 +1278,17 @@ impl Threaded {
             return Ok(());
         }
         // Most waits are over before it is worth letting go of the GVL;
-        // see `HOLD_MICROS`.
-        if self.shared.linger() {
+        // see `HOLD_MICROS`. Not one that comes after a wait Ruby did not
+        // make: that one is owed, and is made without holding the GVL for
+        // a while first; see `gvl::without_gvl_or_interrupts`.
+        if !self.shared.owed.load(Ordering::Relaxed) && self.shared.linger() {
             return Ok(());
         }
-        gvl::without_gvl(ruby, &*self.shared)
+        // Noted before Ruby looks at its interrupts: what it runs then may
+        // bring this frame back after the scan is over.
+        let made = gvl::without_gvl_or_interrupts(ruby, &*self.shared);
+        self.shared.owed.store(!made, Ordering::Relaxed);
+        ruby.thread_check_ints()
     }
 }
 

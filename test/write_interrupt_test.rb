@@ -347,6 +347,26 @@ class WriteInterruptTest < Minitest::Test
     end
   end
 
+  # The same where the waits hold the GVL for 15 ms together before one
+  # lets go, which is longer than the 10 ms after which Ruby's timer notes
+  # that another thread wants it. Ruby makes no wait without the GVL while
+  # it has such a note. A writer that started its 15 ms over after asking
+  # for one found the note there every time and never let go: a ticker
+  # got 1 to 38 turns in 330 ms. See the test of the same name for a scan.
+  def test_a_writer_lets_go_of_the_gvl_although_ruby_noted_that_another_thread_wants_it
+    previous = Parket.__send__(:_tuning, hold_us: 15_000)
+    waiting_in(:room, delay: 60) do |options, rows, _accepted|
+      ticks, elapsed, file = ticks_during do
+        Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
+      end
+
+      assert_equal rows.size, file.num_rows
+      assert_ticked_freely ticks, elapsed
+    end
+  ensure
+    Parket.__send__(:_tuning, **previous) if previous
+  end
+
   # The waits of a writer are short and many, and each starts with the
   # GVL held, which is cheaper than giving it up for a moment. But the
   # time they hold it for is added up, and a wait is made without it as

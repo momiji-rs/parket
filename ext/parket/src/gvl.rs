@@ -52,7 +52,9 @@ unsafe extern "C" fn block<B: Blocking>(data: *mut c_void) -> *mut c_void {
     // A panic must not unwind into Ruby's C frames. There is nothing
     // to report it to either: the caller looks again and waits again.
     let _ = panic::catch_unwind(AssertUnwindSafe(|| blocking.block()));
-    ptr::null_mut()
+    // Anything but null, which is what Ruby returns for a wait it did
+    // not make: see `without_gvl_or_interrupts`.
+    data
 }
 
 /// What Ruby calls to cut `block` short.
@@ -77,7 +79,10 @@ unsafe extern "C" fn unblock<B: Blocking>(data: *mut c_void) {
 ///
 /// With an interrupt already waiting, `block` is not called at all: Ruby
 /// looks at the interrupt, and the caller, as after a wait that was cut
-/// short, finds nothing changed and asks again.
+/// short, finds nothing changed and asks again. A caller that does
+/// something with the GVL held before it gets here, and would do it again
+/// before it asks again, uses `without_gvl_or_interrupts` and what that
+/// returns: see there.
 ///
 /// Ruby runs code of its own choosing when it looks: a handler of a
 /// signal, the other threads. That happens after `block` has returned
@@ -88,7 +93,7 @@ unsafe extern "C" fn unblock<B: Blocking>(data: *mut c_void) {
 /// return, to a caller that asks whether it is still the one under way
 /// before it looks at anything else.
 pub(crate) fn without_gvl<B: Blocking>(ruby: &Ruby, blocking: &B) -> Result<(), Error> {
-    without_gvl_or_interrupts(ruby, blocking);
+    let _ = without_gvl_or_interrupts(ruby, blocking);
     ruby.thread_check_ints()
 }
 
@@ -98,15 +103,28 @@ pub(crate) fn without_gvl<B: Blocking>(ruby: &Ruby, blocking: &B) -> Result<(), 
 /// opportunity, and with one already waiting, `block` is not called at
 /// all.
 ///
+/// Returns whether `block` was called: whether the GVL was let go of.
+/// What keeps Ruby from making the wait is anything it has noted down
+/// for the thread, and the note it has most often is its timer's, that
+/// another thread wants the GVL: the moment the wait is there for. Ruby
+/// takes the note off when it next looks at the interrupts, without
+/// necessarily letting the other thread run. So a caller that waits with
+/// the GVL held for a while before each wait without it has to come
+/// straight back after a `false`. One that held it for that while again
+/// found the note there again when the clock of the machine was coarse,
+/// and never let go at all: on a runner of CI another thread got 7 turns
+/// in 730 ms beside a writer that was waiting all the time.
+///
 /// For a wait that is made while an error or a `break` is on its way out
 /// of a scan. Ruby code that ran in between, a signal handler say, could
 /// replace what Ruby has noted down to resume that jump with, which an
 /// extension has no means to put back.
-pub(crate) fn without_gvl_or_interrupts<B: Blocking>(_ruby: &Ruby, blocking: &B) {
+pub(crate) fn without_gvl_or_interrupts<B: Blocking>(_ruby: &Ruby, blocking: &B) -> bool {
     let data = ptr::from_ref(blocking).cast_mut().cast::<c_void>();
     // SAFETY: `_ruby` proves the GVL is held, which this call requires on
     // entry. It checks for no interrupt and so raises nothing.
-    unsafe {
-        rb_thread_call_without_gvl2(Some(block::<B>), data, Some(unblock::<B>), data);
-    }
+    let returned =
+        unsafe { rb_thread_call_without_gvl2(Some(block::<B>), data, Some(unblock::<B>), data) };
+    // What `block` returns, or null for a wait that was not made.
+    !returned.is_null()
 }

@@ -1794,12 +1794,19 @@ impl Engine {
                 return Ok(Waited::Again);
             }
         }
-        self.held = Duration::ZERO;
         let waiting = Waiting {
             shared: &self.shared,
             want,
         };
-        match gvl::without_gvl(ruby, &waiting) {
+        // The sum starts over when a wait was made with the GVL released,
+        // and not when Ruby made none: then this is to be asked again at
+        // once, with nothing held in between. See
+        // `gvl::without_gvl_or_interrupts`. Noted before Ruby looks at
+        // its interrupts, after which nothing of the engine is touched.
+        if gvl::without_gvl_or_interrupts(ruby, &waiting) {
+            self.held = Duration::ZERO;
+        }
+        match ruby.thread_check_ints() {
             Ok(()) => Ok(Waited::Again),
             Err(error) => Err(Halt::Raised(error)),
         }
