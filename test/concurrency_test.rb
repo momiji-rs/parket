@@ -293,9 +293,26 @@ class ConcurrencyTest < Minitest::Test
   def test_a_scan_lets_go_of_the_gvl_although_ruby_noted_that_another_thread_wants_it
     # Batches of 100 ms: a scan holds the GVL for the first 15 ms of each
     # of its waits, and with batches of 25 ms that alone left the ticker
-    # barely the third of the turns that is asked for here.
+    # barely a third of the turns it gets beside a sleep.
+    #
+    # A fifth of the turns beside a sleep, in one of three scans, and not
+    # the third that the test above asks for. This scan holds the GVL for
+    # the 15 ms at the start of every wait, which a slow machine makes
+    # more of, and with every scan forced onto threads it waits more
+    # often: a hosted macOS runner left the ticker 132 turns of 402, two
+    # short of a third. A scan that never lets go leaves it the turn Ruby
+    # forces every 100 ms: a fourteenth of a sleep's turns on that runner,
+    # and 9 of 1,265 on a desktop.
     with_tuning(inline_bytes: 0, delay_ms: 100, hold_us: 15_000) do
-      assert_ticked_freely(*ticks_during_a_scan)
+      short = Array.new(3) do
+        seen, elapsed = ticks_during_a_scan
+        free = free_ticks(elapsed)
+        break [] if 5 * seen >= free
+
+        "#{seen} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
+      end
+
+      assert_empty short
     end
   end
 
