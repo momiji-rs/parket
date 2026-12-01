@@ -1,9 +1,9 @@
 [package]
 name = "parket"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Rust extension of the parket Ruby gem, a Parquet reader for Ruby built on arrow-rs"
+description = "Rust extension of the parket Ruby gem, a Parquet reader and writer for Ruby built on arrow-rs"
 license = "MIT"
 repository = "https://github.com/momiji-rs/parket"
 readme = "../../README.md"
