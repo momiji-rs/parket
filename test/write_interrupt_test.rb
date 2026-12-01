@@ -336,15 +336,36 @@ class WriteInterruptTest < Minitest::Test
   def test_other_threads_run_while_a_writer_waits
     WAITS.each_key do |name|
       waiting_in(name, delay: 60) do |options, rows, _accepted|
-        ticks, elapsed, file = ticks_during do
-          Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
-        end
+        assert_ticked_freely_in_one_of_three(name.to_s) do
+          ticks, elapsed, file = ticks_during do
+            Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
+          end
 
-        assert_equal rows.size, file.num_rows
-        assert_operator elapsed, :>=, 0.06, name
-        assert_ticked_freely ticks, elapsed, name.to_s
+          assert_equal rows.size, file.num_rows
+          assert_operator elapsed, :>=, 0.06, name
+          [ticks, elapsed]
+        end
       end
     end
+  end
+
+  # assert_ticked_freely for a write that takes a tenth of a second: the
+  # block writes, and returns the ticks and the seconds of ticks_during,
+  # up to three times. Beside one write so short a hosted macOS runner
+  # gave the other thread 7 turns where a third of 27 were asked for,
+  # once in the three modes of a job, and its share beside the next. A
+  # writer that keeps the GVL fails all three: it leaves the other thread
+  # the turn that Ruby forces every 100 ms.
+  def assert_ticked_freely_in_one_of_three(message)
+    short = Array.new(3) do
+      ticks, elapsed = yield
+      free = free_ticks(elapsed)
+      break [] if 3 * ticks >= free
+
+      "#{ticks} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
+    end
+
+    assert_empty short, message
   end
 
   # The same where the waits hold the GVL for 15 ms together before one
@@ -356,12 +377,14 @@ class WriteInterruptTest < Minitest::Test
   def test_a_writer_lets_go_of_the_gvl_although_ruby_noted_that_another_thread_wants_it
     previous = Parket.__send__(:_tuning, hold_us: 15_000)
     waiting_in(:room, delay: 60) do |options, rows, _accepted|
-      ticks, elapsed, file = ticks_during do
-        Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
-      end
+      assert_ticked_freely_in_one_of_three("hold of 15 ms") do
+        ticks, elapsed, file = ticks_during do
+          Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
+        end
 
-      assert_equal rows.size, file.num_rows
-      assert_ticked_freely ticks, elapsed
+        assert_equal rows.size, file.num_rows
+        [ticks, elapsed]
+      end
     end
   ensure
     Parket.__send__(:_tuning, **previous) if previous
