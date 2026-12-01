@@ -35,6 +35,18 @@ module ParketPackage
       puts "parket #{Parket::VERSION} from #{File.dirname(loaded.first)}: #{ids.size} rows of #{file.num_row_groups} " \
            "row groups and #{file.column_names.size} columns as rows, as batches and as a buffer"
     end
+
+    # And a file written with the installed gem and read back.
+    require "tmpdir"
+    rows = Array.new(2000) { |i| [i, "name-#{i % 9}", BigDecimal(i) / 100, Time.at(1_700_000_000 + i, in: "UTC")] }
+    schema = { id: "int64 not null", name: :string, amount: "decimal(12, 2)", at: "timestamp(us, UTC)" }
+    Dir.mktmpdir("parket-package") do |directory|
+      path = File.join(directory, "written.parquet")
+      written = Parket.write(path, schema: schema, row_group_rows: 500) { |writer| writer.append_rows(rows) }
+      read = Parket.open(path) { |file| file.each_row(as: :array).to_a }
+      abort "the rows written do not read back" unless read == rows
+      puts "and #{written.num_rows} rows written in #{written.row_groups.size} row groups and read back"
+    end
   RUBY
 
   class << self

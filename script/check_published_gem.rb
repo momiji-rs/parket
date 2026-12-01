@@ -37,7 +37,20 @@ CHECK = <<~'RUBY'
   abort "a precompiled gem with extensions to build: #{spec.extensions.inspect}" unless expected == "ruby" || spec.extensions.empty?
   ids = Parket.open(fixture) { |file| file.each_row(columns: %w[id]).map { |row| row.fetch("id") } }
   abort "read #{ids.size} rows of rg8.parquet, or not the ones it holds" unless ids == (0...1000).to_a
-  puts "parket #{Parket::VERSION} (#{installed}) from RubyGems.org on #{RUBY_DESCRIPTION}: #{ids.size} rows read"
+  # And a file written and read back, with a decimal and a time in it:
+  # those are taken by calling into bigdecimal and Ruby, on threads or not.
+  require "tmpdir"
+  rows = Array.new(2000) { |i| [i, "name-#{i % 9}", BigDecimal(i) / 100, Time.at(1_700_000_000 + i, in: "UTC")] }
+  schema = { id: "int64 not null", name: :string, amount: "decimal(12, 2)", at: "timestamp(us, UTC)" }
+  Dir.mktmpdir("parket-check") do |directory|
+    [0, 4].each do |threads|
+      path = File.join(directory, "t#{threads}.parquet")
+      Parket.write(path, schema: schema, threads: threads, row_group_rows: 500) { |writer| writer.append_rows(rows) }
+      read = Parket.open(path) { |file| file.each_row(as: :array).to_a }
+      abort "threads #{threads}: the rows written do not read back" unless read == rows
+    end
+  end
+  puts "parket #{Parket::VERSION} (#{installed}) from RubyGems.org on #{RUBY_DESCRIPTION}: #{ids.size} rows read, #{rows.size} written"
 RUBY
 
 version, expected = ARGV

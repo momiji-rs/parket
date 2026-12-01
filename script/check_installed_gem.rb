@@ -83,9 +83,37 @@ CHECK = <<~'RUBY'
     end
   end
 
+  # The writer. Every codec it writes is C or Rust code that was
+  # cross-compiled along with the rest, a path is staged beside itself and
+  # renamed, the encoding is on threads the extension starts, and decimals,
+  # times and dates are taken by calling into Ruby. What was written is
+  # read back, and an IO has to get the bytes a path gets.
+  require "stringio"
+  require "tmpdir"
+  schema = { id: "int64 not null", name: :string, amount: "decimal(12, 2)", at: "timestamp(us, UTC)", day: :date }
+  rows = Array.new(3000) do |i|
+    [i, i % 7 == 3 ? nil : "name-#{i % 50}", BigDecimal(i) / 100, Time.at(1_700_000_000 + i, in: "UTC"), Date.new(2026, 1, 1) + (i % 365)]
+  end
+  written = %w[zstd snappy gzip brotli lz4_raw uncompressed]
+  Dir.mktmpdir("parket-check") do |directory|
+    written.product([0, 4]).each do |codec, threads|
+      path = File.join(directory, "#{codec}-#{threads}.parquet")
+      options = { schema: schema, compression: codec.to_sym, threads: threads, row_group_rows: 1000 }
+      file = Parket.write(path, **options) { |writer| writer.append_rows(rows) }
+      abort "#{codec}, threads #{threads}: wrote #{file.num_rows} rows" unless file.num_rows == rows.size
+      read = Parket.open(path) { |reader| reader.each_row(as: :array).to_a }
+      abort "#{codec}, threads #{threads}: the rows written do not read back" unless read == rows
+      io = StringIO.new("".b)
+      Parket.write(io, **options) { |writer| rows.each { |row| writer << row } }
+      abort "#{codec}, threads #{threads}: an IO got other bytes than a path" unless io.string == File.binread(path)
+    end
+    abort "the writer left #{Dir.children(directory).size} files for 12" unless Dir.children(directory).size == 12
+  end
+
   puts "parket #{Parket::VERSION} (#{installed}) on #{RUBY_DESCRIPTION}"
   puts "  extension: #{extension[0].delete_prefix(home)}"
   puts "  read rg8 as rows, batches and a buffer on 0 and 4 threads; codecs #{codecs.join(", ")}; #{others.join(", ")}"
+  puts "  wrote #{rows.size} rows to a path and to an IO on 0 and 4 threads; codecs #{written.join(", ")}"
 RUBY
 
 def run(env, *command, **options)
