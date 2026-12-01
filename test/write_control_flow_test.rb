@@ -610,6 +610,11 @@ class WriteControlFlowTest < Minitest::Test
       Thread.new do
         forgotten = Parket.write(@out, schema: SCHEMA, threads: 3, row_group_rows: 64)
         forgotten.append_rows(rows)
+        # Not the writer, which `append_rows` returns: the value of a
+        # thread is kept by the Thread, and a Thread that the stack still
+        # has a word of keeps its writer from the collector for good, as
+        # it did under Ruby 3.3.
+        nil
       end.join
 
       assert_operator Parket.__send__(:_live_workers), :>, idle

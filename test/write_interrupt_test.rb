@@ -365,14 +365,24 @@ class WriteInterruptTest < Minitest::Test
     previous = Parket.__send__(:_tuning, hold_us: 10_000)
     waiting_in(:room, delay: 5) do |options, _rows, _accepted|
       rows = rows(160)
-      ticks, elapsed, file = ticks_during do
-        Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
-      end
-      forced = (elapsed / 0.1).ceil + 1
+      # Up to three writes. On a machine with more to run than it has
+      # processors the other thread is not always scheduled in the turn it
+      # is given (7 ticks where 9 were asked for, on a host running four
+      # of these suites at once); a writer that never lets go fails every
+      # one of them, with the forced turns and no more.
+      attempts = Array.new(3) do
+        ticks, elapsed, file = ticks_during do
+          Parket.write(@out, schema: SCHEMA, **options) { |w| w.append_rows(rows) }
+        end
 
-      assert_equal 40, file.num_row_groups
-      assert_operator ticks, :>, 2 * forced,
-                      "#{ticks} ticks in #{(elapsed * 1000).round} ms, in which the timer alone forces #{forced} turns"
+        assert_equal 40, file.num_row_groups
+        forced = (elapsed / 0.1).ceil + 1
+        break [] if ticks > 2 * forced
+
+        "#{ticks} ticks in #{(elapsed * 1000).round} ms, in which the timer alone forces #{forced} turns"
+      end
+
+      assert_empty attempts
     end
   ensure
     Parket.__send__(:_tuning, **previous) if previous

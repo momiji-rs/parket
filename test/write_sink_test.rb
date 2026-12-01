@@ -310,6 +310,10 @@ class WriteSinkTest < Minitest::Test
     assert_equal reference(row_group_rows: 1000), File.binread(@out)
   end
 
+  # What the C library calls EIO: "Input/output error" in glibc and on
+  # macOS, "I/O error" in musl. Ruby and Rust both ask it.
+  EIO = Errno::EIO.new.message.freeze
+
   # The file is synced before it is given its name: a sync that fails
   # leaves nothing at the destination, and what was there.
   def test_a_file_whose_sync_fails_is_not_published
@@ -319,9 +323,9 @@ class WriteSinkTest < Minitest::Test
       writer.append_rows(ROWS)
       error = assert_raises(Errno::EIO) { writer.close }
 
-      assert_equal "Input/output error - #{@out}", error.message
+      assert_equal "#{EIO} - #{@out}", error.message
       assert_equal "#<Parket::Writer path=#{@out.inspect} rows=10 (failed)>", writer.inspect
-      assert_equal "writer failed: Errno::EIO: Input/output error (os error 5)",
+      assert_equal "writer failed: Errno::EIO: #{EIO} (os error 5)",
                    assert_raises(Parket::ClosedError) { writer.close }.message
       assert_raises(Errno::EIO) { Parket.write(@out, schema: SCHEMA, fsync: true) { |w| w.append_rows(ROWS) } }
       # Without the option nothing is synced, and nothing fails.
@@ -341,7 +345,7 @@ class WriteSinkTest < Minitest::Test
       writer.append_rows(ROWS)
       error = assert_raises(Errno::EIO) { writer.close }
 
-      assert_equal "Input/output error - #{@dir}", error.message
+      assert_equal "#{EIO} - #{@dir}", error.message
       assert_predicate writer, :closed?
       assert_equal "#<Parket::Writer path=#{@out.inspect} rows=10 (closed)>", writer.inspect
       assert_equal ROWS, read_rows
@@ -603,7 +607,7 @@ class WriteSinkTest < Minitest::Test
         writer.append_rows(ROWS)
         error = assert_raises(Errno::EIO) { writer.close }
 
-        assert_equal "Input/output error", error.message
+        assert_equal EIO, error.message
         assert_equal "#<Parket::Writer path=nil rows=10 (failed)>", writer.inspect
         assert_raises(Parket::ClosedError) { writer.close }
       end

@@ -436,7 +436,21 @@ class WriteFailureTest < Minitest::Test
   # thread, refuses the column: the writer fails with what arrow-rs said.
   # ARGV: the file, the threads, and "path", "file" or "io".
   BROKEN_TEXT = <<~'RUBY'
-    require "fiddle"
+    begin
+      require "fiddle"
+    rescue LoadError
+      # From Ruby 4.0 fiddle is a bundled gem, which Bundler keeps from a
+      # bundle that does not name it. It is installed with Ruby all the
+      # same, and found by hand here: named in the Gemfile it would have
+      # to be compiled for every Ruby that has it as a default gem.
+      $LOAD_PATH.concat(Dir[File.join(Gem.default_dir, "{gems/fiddle-*/lib,extensions/*/*/fiddle-*}")])
+      begin
+        require "fiddle"
+      rescue LoadError
+        puts "no fiddle"
+        exit
+      end
+    end
     require "stringio"
     require "parket"
     out, threads, kind = ARGV
@@ -477,6 +491,7 @@ class WriteFailureTest < Minitest::Test
       [0, 1, 4].each do |threads|
         output, status = run_ruby_within(60, BROKEN_TEXT, @out, threads, kind)
         lines = output.lines(chomp: true)
+        skip "this Ruby has no fiddle to change a String behind its back with" if lines == ["no fiddle"]
 
         assert_predicate status, :success?, output
         assert_match refused, lines[0], "#{kind}, #{threads} threads"

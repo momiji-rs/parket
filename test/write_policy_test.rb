@@ -658,7 +658,8 @@ class WritePolicyTest < Minitest::Test
     assert_refused ArgumentError, "#{value}1", dictionary: { "id" => 1 }
     assert_refused ArgumentError, "#{value}\"true\"", dictionary: { id: "true" }
     assert_refused ArgumentError, "#{value}:plain", dictionary: { name: true, id: :plain }
-    assert_refused ArgumentError, "#{value}{id: true}", dictionary: { id: { id: true } }
+    # As Hash#inspect prints it, which Ruby 3.4 changed.
+    assert_refused ArgumentError, "#{value}#{{ id: true }.inspect}", dictionary: { id: { id: true } }
     assert_refused ArgumentError, 'dictionary "id": this column is there twice', dictionary: { "id" => true, id: true }
     assert_refused ArgumentError, 'dictionary "name": this column is there twice',
                    dictionary: { id: false, name: true, "name" => true }
