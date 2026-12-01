@@ -1,12 +1,21 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "digest"
+require "malformed_seeds"
+require "raw_footer"
+require "stringio"
 require "tmpdir"
 
 # What parket does with files that are not sound: small fixtures with bits
 # flipped, bytes overwritten, taken out and put in, their ends cut off,
 # their footer lengths changed, or the footer of another file under their
 # pages.
+#
+# The files that are damaged are the fixtures, which other writers wrote,
+# and files of parket's own writer, written for the run by
+# test/malformed_seeds.rb: a reader of parket reads those before any
+# other, and their pages, encodings and footers are the writer's choice.
 #
 # Every mutated file is opened and read in every way a file can be read,
 # on the calling thread and on four decode threads. Each call has to end
@@ -39,6 +48,7 @@ require "tmpdir"
 # the README). No mutation of the default run does it; a run of millions
 # may come across one, and will then fail here on memory.
 class MalformedTest < Minitest::Test
+  SEEDS = File.expand_path("malformed_seeds.rb", __dir__)
   SEED = Integer(ENV.fetch("PARKET_FUZZ_SEED", "20261128"))
   MUTATIONS = Integer(ENV.fetch("PARKET_FUZZ_MUTATIONS", "2000"))
   FIRST = Integer(ENV.fetch("PARKET_FUZZ_FIRST", "0"))
@@ -59,14 +69,16 @@ class MalformedTest < Minitest::Test
   WATCH_SECONDS = 0.1
   # A run of this many mutations is long enough to say what share of the
   # calls ends in which way, and to come across an arrow-rs panic: of the
-  # 40,000 calls of the default run, 122 end in one.
+  # 42,408 calls of the default run, 102 end in one. 446 of its 2,000
+  # mutations are of a file that parket wrote.
   ENOUGH_TO_JUDGE = 1000
 
   # The child. ARGV: the fixture directory, the seed, the first mutation,
   # how many, the seconds a call may take, a directory for the files that
   # are opened by path, a directory to keep every mutated file in (or ""),
-  # and what to do wrong on purpose, as "<mutation>:<fault>" (or ""), by
-  # which the tests below prove that each kind of failure is noticed.
+  # what to do wrong on purpose, as "<mutation>:<fault>" (or ""), by
+  # which the tests below prove that each kind of failure is noticed, and
+  # test/malformed_seeds.rb.
   #
   # It prints "start", the number and the mutation before it reads a file,
   # and "done", the number, the count of calls that returned, that raised
@@ -77,12 +89,13 @@ class MalformedTest < Minitest::Test
     require "parket"
     require "stringio"
 
-    ROOT, SEED, FIRST, COUNT, ALLOWED, SCRATCH, KEEP, FAULT = ARGV
+    ROOT, SEED, FIRST, COUNT, ALLOWED, SCRATCH, KEEP, FAULT, SEEDS = ARGV
+    require SEEDS
     SEED_NUMBER = Integer(SEED)
     SECONDS = Float(ALLOWED)
     FAULT_AT, FAULT_KIND = FAULT.split(":")
 
-    NAMES = %w[
+    FIXTURES = %w[
       gen/empty gen/dup_names gen/uuid gen/misc gen/legacy_list gen/decimals gen/v2_zstd gen/names
       gen/temporal gen/primitives gen/nested gen/codecs gen/nested_rg gen/dict gen/readme gen/rg8
       pyarrow/null_type pyarrow/ts_int96 pyarrow/large_string pyarrow/string_view
@@ -91,7 +104,11 @@ class MalformedTest < Minitest::Test
       parquet-ruby/decimal parquet-ruby/complex parquet-ruby/big-decimal parquet-ruby/numeric
       parquet-ruby/repack_mixed_codecs parquet-ruby/snowflake_export parquet-ruby/3-byte-decimal
     ].freeze
-    FILES = NAMES.to_h { |name| [name, File.binread(File.join(ROOT, "#{name}.parquet")).freeze] }.freeze
+    # The fixtures, and after them the files that parket's writer makes
+    # here and now: "written/payments" and the rest.
+    FILES = FIXTURES.to_h { |name| [name, File.binread(File.join(ROOT, "#{name}.parquet")).freeze] }
+                    .merge(MalformedSeeds.files).freeze
+    NAMES = FILES.keys.freeze
 
     # Listed as often as they are to be drawn.
     KINDS = %i[flip flip flip footer_flip footer_flip byte byte truncate cut footer_length splice zero
@@ -353,7 +370,7 @@ class MalformedTest < Minitest::Test
       output, writer = IO.pipe
       pid = Process.spawn(RbConfig.ruby, "-W0", "-I", ChildProcessHelper::LIB, "-e", CHILD,
                           FixtureHelper::FIXTURE_ROOT, seed.to_s, first.to_s, count.to_s, seconds_per_call.to_s,
-                          scratch, keep, fault, out: writer, err: stderr, pgroup: true)
+                          scratch, keep, fault, SEEDS, out: writer, err: stderr, pgroup: true)
       writer.close
       lines = []
       reading = Thread.new { output.each_line { |line| lines << line.chomp.split("\t") } }
@@ -485,6 +502,71 @@ class MalformedTest < Minitest::Test
                     "no call ended in a caught arrow-rs panic. If arrow-rs no longer panics on these files, " \
                     "the guard's panic branch needs another test"
     assert_empty run.failures.grep(/stderr/)
+  end
+
+  # --- the files of parket's own writer ----------------------------------
+
+  # What test/malformed_seeds.rb says its files are: sound, and written
+  # the way Parket.write writes. Checked against the bytes of each, with
+  # no reader of Parquet between: data pages of version 1 and no
+  # statistics in their headers, a page index for every chunk that has
+  # statistics, and nothing in the key-value metadata that the caller
+  # did not put there.
+  def test_the_writers_files_are_as_a_writer_writes_them
+    files = MalformedSeeds.files
+
+    assert_equal %w[all_types brotli dictionaries empty gzip lz4_raw nulls payments plain row_groups],
+                 files.keys.map { |name| name.delete_prefix("written/") }.sort
+    encodings = []
+    codecs = []
+    orders = []
+    files.each do |name, bytes|
+      footer = RawFooter.read(bytes)
+
+      assert_equal [1, "parket version #{Parket::VERSION} (parquet-rs version 60.2.0)"], [footer.version, footer.created_by], name
+      refute_includes footer.key_values.keys, "ARROW:schema", name
+      orders.concat(footer.column_orders)
+      footer.row_groups.flatten.each do |chunk|
+        headers = RawFooter.page_headers(bytes, chunk)
+
+        assert_empty headers.map { |header| header[:type] } - %i[data_page dictionary_page], "#{name}, #{chunk.path}"
+        assert_equal [nil], headers.map { |header| header[:statistics] }.uniq, "#{name}, #{chunk.path}"
+        assert_equal chunk.num_values, headers.select { |header| header[:type] == :data_page }.sum { |header| header[:num_values] }
+        assert_equal !chunk.statistics.nil?, !chunk.column_index.nil?, "#{name}, #{chunk.path}"
+        encodings.concat(chunk.encodings)
+      end
+      Parket.open(StringIO.new(bytes)) do |reader|
+        assert_equal footer.num_rows, reader.each_row.count, name
+        assert_equal footer.group_rows, reader.row_groups.map(&:num_rows), name
+        codecs.concat(reader.row_groups.flat_map { |group| group.columns.map(&:compression) })
+      end
+    end
+
+    assert_equal %i[delta_binary_packed plain rle rle_dictionary], encodings.uniq.sort
+    assert_equal %i[brotli gzip lz4_raw snappy uncompressed zstd], codecs.uniq.sort
+    assert_equal %i[ieee_754_total_order type_order], orders.uniq.sort
+  end
+
+  # The files are the same bytes in every process, which is what makes a
+  # mutation of one the same mutation in every child and in every run.
+  def test_the_writers_files_are_the_same_in_every_process
+    script = 'require ARGV[0]; require "digest"; MalformedSeeds.files.each { |name, bytes| puts "#{name} #{Digest::SHA256.hexdigest(bytes)}" }'
+    output, status = run_ruby(script, SEEDS)
+
+    assert_predicate status, :success?, output
+    assert_equal MalformedSeeds.files.map { |name, bytes| "#{name} #{Digest::SHA256.hexdigest(bytes)}" }, output.lines(chomp: true)
+  end
+
+  # And they are damaged and read like the fixtures: each of them, many
+  # times in a run of the default length.
+  def test_the_writers_files_are_among_those_that_are_damaged
+    skip "a run of under #{ENOUGH_TO_JUDGE} mutations may leave some file out" if MUTATIONS < ENOUGH_TO_JUDGE
+
+    damaged = campaign.labels.values.map { |label| label.split.first }.tally
+
+    assert_empty MalformedSeeds.files.keys - damaged.keys
+    assert_operator damaged.select { |name, _| name.start_with?("written/") }.values.sum, :>, MUTATIONS / 10
+    assert_operator damaged.reject { |name, _| name.start_with?("written/") }.values.sum, :>, MUTATIONS / 2
   end
 
   # The numbers Random gives for a seed are the same everywhere, so the

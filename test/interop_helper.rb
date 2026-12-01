@@ -141,7 +141,7 @@ module InteropHelper
     #   offset:, limit: the rows to return values of (limit: 0 for none),
     #                   as in a scan of parket's own;
     #   where:   DuckDB predicates, each answered under "prune" with the
-    #            row groups a scan with it read.
+    #            row groups a scan with it read and the rows it matched.
     #
     # An engine that cannot read a file answers { "error" => "..." } for
     # it, and the others are still read.
@@ -153,18 +153,27 @@ module InteropHelper
     end
 
     # What read.py printed, whole: "versions" and "time_zone" beside
-    # "files".
-    def document(*files, time_zone: TIME_ZONE)
+    # "files", and "datasets".
+    #
+    # +datasets+ are directories of files in the hive layout
+    # (`payments/month=2026-03/part0.parquet`), each read as one table
+    # whose last columns are the keys of the directory names: a path, or
+    # a Hash of :path and any of columns:, limit: and where:, which mean
+    # what they mean for a file. They are answered under "datasets", one
+    # Hash per directory in the order given; read.py describes them.
+    def document(*files, time_zone: TIME_ZONE, datasets: [])
       raise Unavailable, @unavailable if @unavailable
 
       uv = self.uv or raise Unavailable, "uv is not on the PATH"
       requests = files.flatten(1).map { |file| request(file) }
+      directories = datasets.map { |dataset| request(dataset, %i[path columns limit where]) }
       # ASCII only, so that no locale has a say in how Python decodes it.
-      input = JSON.generate({ time_zone:, files: requests }, ascii_only: true)
+      input = JSON.generate({ time_zone:, files: requests, datasets: directories }, ascii_only: true)
       output, errors, status = Open3.capture3(*command(uv), "--request", "-", stdin_data: input)
       parsed = parse(output, errors, status)
       check_versions(parsed)
-      check_paths(parsed, requests)
+      check_paths(parsed, "files", requests)
+      check_paths(parsed, "datasets", directories)
       parsed
     end
 
@@ -301,12 +310,12 @@ module InteropHelper
 
     private
 
-    def request(file)
+    def request(file, known = %i[path columns offset limit where])
       case file
       when String then { path: file }
       when Hash
-        unknown = file.keys - %i[path columns offset limit where]
-        raise ArgumentError, "a file is a path or { path:, columns:, offset:, limit:, where: }, got #{unknown.inspect} as well" if unknown.any?
+        unknown = file.keys - known
+        raise ArgumentError, "a file is a path or { #{known.join(":, ")}: }, got #{unknown.inspect} as well" if unknown.any?
         raise ArgumentError, "a file needs a path: #{file.inspect}" unless file[:path]
 
         file.compact.merge(path: file[:path].to_s)
@@ -346,11 +355,11 @@ module InteropHelper
       raise Failed, "the engines are pinned to #{pinned} on Python #{PYTHON_VERSION}, and read.py ran #{versions}"
     end
 
-    def check_paths(document, requests)
-      paths = document.fetch("files").map { |file| file.fetch("path") }
+    def check_paths(document, kind, requests)
+      paths = document.fetch(kind).map { |file| file.fetch("path") }
       return if paths == requests.map { |request| request[:path] }
 
-      raise Failed, "read.py answered for #{paths.inspect}"
+      raise Failed, "read.py answered for the #{kind} #{paths.inspect}"
     end
 
     def columns(engine)
@@ -394,7 +403,13 @@ module InteropHelper
   # InteropHelper.read for a test: skips the test where the engines cannot
   # be run, or fails it if PARKET_INTEROP=require.
   def interop_read(*files, time_zone: TIME_ZONE)
-    InteropHelper.read(*files, time_zone:)
+    interop_document(*files, time_zone:).fetch("files")
+  end
+
+  # InteropHelper.document for a test, in the same way: for one that has
+  # datasets read, beside its files or instead of them.
+  def interop_document(*files, time_zone: TIME_ZONE, datasets: [])
+    InteropHelper.document(*files, time_zone:, datasets:)
   rescue Unavailable => e
     message = "#{e.message}: DuckDB and pyarrow run under uv (https://docs.astral.sh/uv/)"
     flunk "#{message}, and PARKET_INTEROP=require says they have to" if InteropHelper.required?

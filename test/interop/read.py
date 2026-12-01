@@ -20,9 +20,14 @@ By hand, with the versions that test/interop_helper.rb pins:
     --request FILE  read the request from FILE, or from stdin for "-", as
                     JSON, in place of the options above:
                     {"time_zone": Z, "files": [{"path": P, "columns": [NAME],
-                    "offset": N, "limit": N, "where": [SQL]}]}
+                    "offset": N, "limit": N, "where": [SQL]}],
+                    "datasets": [{"path": DIRECTORY, "columns": [NAME],
+                    "limit": N, "where": [SQL]}]}
                     Everything but "path" may be left out. One process then
-                    reads any number of files, each with its own options.
+                    reads any number of files, each with its own options,
+                    and any number of datasets: directories of files in the
+                    hive layout, `payments/month=2026-03/part0.parquet`,
+                    read as one table.
 
 Exit status: 0 with the document; 64 for a request this script does not
 understand and 70 for a failure of its own, each with the reason on stderr.
@@ -33,7 +38,8 @@ Output, one JSON document on stdout:
 
     {"versions": {"python": V, "duckdb": V, "pyarrow": V},
      "time_zone": Z,
-     "files": [{"path": P, "duckdb": ENGINE, "pyarrow": ENGINE}]}
+     "files": [{"path": P, "duckdb": ENGINE, "pyarrow": ENGINE}],
+     "datasets": [{"path": P, "duckdb": DATASET, "pyarrow": DATASET}]}
 
 ENGINE is {"error": TEXT} if the engine could not read the file, with the
 class and the first line of its message. Otherwise:
@@ -68,19 +74,49 @@ class and the first line of its message. Otherwise:
         [{"num_rows": N, "columns": [CHUNK]}], with one CHUNK per leaf of
         the selected columns: path, physical_type, num_values, compression,
         encodings (an array), null_count, distinct_count, and
-        - in pyarrow: min and max, rendered like a value of the column, or
-          null where pyarrow reports none. It reports none for the FLOAT
-          and DOUBLE chunks of a file that arrow-rs 60 wrote, whose footer
+        - min and max, rendered like a value of the column, or null where
+          the engine reports none. pyarrow reports none for the FLOAT and
+          DOUBLE chunks of a file that arrow-rs 60 wrote, whose footer
           declares an order for them that pyarrow 26 does not know;
-        - in DuckDB: min_text and max_text, the text DuckDB prints for
-          them, and min_exact and max_exact.
+        - in DuckDB also min_text and max_text, the text DuckDB prints for
+          them, and min_exact and max_exact. Its min and max are that text
+          read back as a value of the column, so they are null as well
+          where DuckDB prints a bound that it does not read: the first day
+          of its calendar, and a bound inside a list or a struct. It prints
+          no bound for a FLOAT or DOUBLE chunk whose bound is an infinity.
         Everything is as the engine names it. The path of a leaf inside a
         list or a struct is joined by "." in pyarrow and by ", " in DuckDB,
         and pyarrow's name for the LZ4_RAW codec is "LZ4".
     prune (DuckDB only)
         one object per predicate: {"where": SQL, "row_groups_scanned": N,
-        "row_groups_total": N, "rows_matched": N, "plan": NAME}. See
-        `pruned` for where the numbers come from.
+        "row_groups_total": N, "rows_scanned": N, "bytes_read": N,
+        "rows_matched": N, "row_numbers": [N], "plan": NAME}. See `pruned`
+        for where the numbers come from.
+
+DATASET is {"error": TEXT} as well, or what the engine made of every file
+under the directory, read as one table with the keys of the directory
+names as columns:
+
+    files
+        [{"path": P, "num_rows": N, "num_row_groups": N}], the files in the
+        order of their paths, which are relative to the directory.
+    num_rows
+        of all the files.
+    columns
+        as for a file, the columns of the files first and then those of the
+        directory names, each with "partition": true or false. Without
+        "nullable": a directory name is not declared. pyarrow reads a
+        UUID column of a dataset as its sixteen bytes, where it reads that
+        of a file as a UUID.
+    values
+        one array per column, the rows of the first file first, each file
+        in its own order, `limit` rows at most.
+    prune (DuckDB only)
+        as for a file, with "files_read" and "files_total" besides, with
+        "row_groups_to_scan", the row groups of the files that DuckDB did
+        not rule out by their directory names, where "row_groups_total"
+        counts those of every file, and with "row_numbers" as an object of
+        path to the rows of that file.
 
 How a value is rendered, by kind. The point of each is that nothing is
 rounded and nothing depends on a time zone or a locale. A null is null.
@@ -120,6 +156,7 @@ import traceback
 
 import duckdb
 import pyarrow as pa
+import pyarrow.dataset as pa_dataset
 import pyarrow.parquet as pq
 
 # Away from UTC on purpose. A mistake that moves an instant by the offset of
@@ -205,6 +242,9 @@ DUCKDB_TIMES = {
 }
 
 PLAIN_DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?\Z")
+# What DuckDB prints for a decimal whose scale is its precision, which has
+# no digit before the point: ".5" and "-.5".
+BARE_FRACTION = re.compile(r"\A(-?)(\.[0-9]+)\Z")
 INFINITIES = ("infinity", "-infinity")
 
 
@@ -218,6 +258,7 @@ def checked_decimal(scale):
     def check(text):
         if text is None:
             return None
+        text = BARE_FRACTION.sub(r"\g<1>0\g<2>", text)
         # DuckDB prints a decimal in plain notation at its scale. Should a
         # release print it another way, that must not pass as a value.
         fraction = text.partition(".")[2]
@@ -312,42 +353,99 @@ def scan_nodes(node):
             yield from scan_nodes(value)
 
 
-def pruned(con, source, where, total):
-    """How many row groups a scan with the predicate +where+ reads.
+def alone(source, *options):
+    """The table that is one file and nothing else.
 
-    The numbers are those of DuckDB's own profile of the query, taken with
-    EXPLAIN (ANALYZE, FORMAT JSON), which runs it: the table scan reports
-    `row_groups_scanned`. The plan's text is not looked at.
+    DuckDB reads `month=2026-03` in the path of a file as a column of it
+    unless told not to, also where one file is asked for.
+    """
+    return f"read_parquet({', '.join([source, 'hive_partitioning = false', *options])})"
+
+
+def profiled(con, table, where):
+    """DuckDB's profile of a scan of +table+ with the predicate +where+.
+
+    Taken with EXPLAIN (ANALYZE, FORMAT JSON), which runs the query. Returns
+    the table scans of the plan and the bytes the query read from the files.
 
     The query is SELECT *, not SELECT count(*). DuckDB answers a count from
     the statistics alone when they decide every row group, without a scan,
     and the profile of that is {"result": "error"}: a predicate that falls
     on row-group boundaries would have no number to report.
+    """
+    query = f"SELECT * FROM {table} WHERE {where}"
+    profile = json.loads(con.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}").fetchall()[0][1])
+    if "operator" not in profile and "children" not in profile:
+        raise ValueError(f"DuckDB's profile of the scan has no plan in it: {json.dumps(profile)[:200]}")
+    return list(scan_nodes(profile)), profile.get("io", {}).get("total_bytes_read")
+
+
+def pruned(con, source, where, total):
+    """How many row groups a scan with the predicate +where+ reads.
+
+    The numbers are those of DuckDB's own profile of the query, see
+    `profiled`: the table scan reports `row_groups_scanned` and
+    `rows_scanned`, the rows of the row groups it did not skip, and the
+    profile as a whole the bytes that were read from the file, which is
+    `bytes_read`. The plan's text is not looked at.
 
     A predicate that the statistics of the file rule out altogether is
     planned as an empty result with no scan at all. That is reported as 0
     scanned with "plan": "EMPTY_RESULT"; otherwise "plan" is "TABLE_SCAN".
 
-    `rows_matched` is a separate SELECT count(*). A predicate that matches
-    nothing by mistake reads no row group either, and would look like
-    pruning: assert the count together with the row groups.
+    `row_numbers` are the rows that match, counted from 0 in the order of
+    the file, from a query of its own, and `rows_matched` is how many they
+    are. A predicate that matches nothing by mistake reads no row group
+    either, and would look like pruning: assert the rows together with the
+    row groups.
+
+    That DuckDB counts a row group as not scanned is its word. A test that
+    wants more than that overwrites the pages of the row groups a predicate
+    does not need: a scan that reads them all the same then fails.
     """
-    query = f"SELECT * FROM read_parquet({source}) WHERE {where}"
-    profile = json.loads(con.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}").fetchall()[0][1])
-    if "operator" not in profile and "children" not in profile:
-        raise ValueError(f"DuckDB's profile of the scan has no plan in it: {json.dumps(profile)[:200]}")
-    scans = list(scan_nodes(profile))
+    scans, bytes_read = profiled(con, alone(source), where)
     for scan in scans:
         if scan.get("total_row_groups_to_scan") != total:
             raise ValueError(f"the scan reports {scan.get('total_row_groups_to_scan')!r} row groups to scan, the footer has {total}")
-    matched = con.execute(f"SELECT count(*) FROM read_parquet({source}) WHERE {where}").fetchall()[0][0]
+    numbers = [number for number, in con.execute(
+        f"SELECT file_row_number FROM {alone(source, 'file_row_number = true')} WHERE {where} "
+        "ORDER BY file_row_number").fetchall()]
     return {
         "where": where,
         "row_groups_scanned": sum(scan["row_groups_scanned"] for scan in scans),
         "row_groups_total": total,
-        "rows_matched": matched,
+        "rows_scanned": sum(scan["rows_scanned"] for scan in scans),
+        "bytes_read": bytes_read,
+        "rows_matched": len(numbers),
+        "row_numbers": numbers,
         "plan": "TABLE_SCAN" if scans else "EMPTY_RESULT",
     }
+
+
+def duckdb_bounds(con, source, leaves):
+    """{(row group, leaf): [min, max]} of the chunks of the leaf columns +leaves+.
+
+    +leaves+ is {leaf: the DuckDB type of the column that the leaf is}.
+    DuckDB reports the bounds of a chunk as text. Here that text is read
+    back as a value of the column and rendered as the values of the column
+    are, so that a bound can be compared with them. A text that DuckDB does
+    not read back gives null. One query per type, not per column: a file
+    may have a thousand columns.
+    """
+    by_type = {}
+    for leaf, type_name in leaves.items():
+        by_type.setdefault(type_name, []).append(leaf)
+    bounds = {}
+    for type_name, of_type in by_type.items():
+        _kind, _unit, low, conversion = duckdb_rendering(type_name, "low")
+        _kind, _unit, high, _conversion = duckdb_rendering(type_name, "high")
+        convert = conversion or (lambda value: value)
+        for group, leaf, smallest, largest in con.execute(
+                f"SELECT row_group_id, column_id, {low}, {high} FROM (SELECT row_group_id, column_id, "
+                f"TRY_CAST(stats_min_value AS {type_name}) AS low, TRY_CAST(stats_max_value AS {type_name}) AS high "
+                f"FROM parquet_metadata({source}) WHERE column_id IN ({', '.join(map(str, of_type))}))").fetchall():
+            bounds[(group, leaf)] = [convert(smallest), convert(largest)]
+    return bounds
 
 
 def with_duckdb(con, request):
@@ -355,7 +453,7 @@ def with_duckdb(con, request):
     # A literal, not a bound parameter: EXPLAIN takes none. DuckDB expands
     # glob characters in it, so a path with * ? or [ in it is not for here.
     source = quoted(path)
-    described = con.execute(f"DESCRIBE SELECT * FROM read_parquet({source})").fetchall()
+    described = con.execute(f"DESCRIBE SELECT * FROM {alone(source)}").fetchall()
     top_level = duckdb_top_level(con, source)
     if len(top_level) != len(described):
         raise ValueError(f"DESCRIBE has {len(described)} columns and parquet_schema() {len(top_level)}")
@@ -385,7 +483,7 @@ def with_duckdb(con, request):
         window = f" LIMIT {limit}" if limit is not None else ""
         window += f" OFFSET {offset}" if offset else ""
         rows = con.execute(
-            f"SELECT {', '.join(expressions[position] for position in rendered)} FROM read_parquet({source}){window}").fetchall()
+            f"SELECT {', '.join(expressions[position] for position in rendered)} FROM {alone(source)}{window}").fetchall()
         for position, column in zip(rendered, zip(*rows)):
             conversion = conversions[position]
             values[position] = list(column) if conversion is None else [conversion(value) for value in column]
@@ -398,9 +496,15 @@ def with_duckdb(con, request):
         metadata[key] = None if value is None else bytes(value).decode("utf-8")
 
     wanted_leaves = set()
-    for index in chosen:
+    bounded = {}
+    for index, column in zip(chosen, columns):
         _name, _repetition, first, count = top_level[index]
         wanted_leaves.update(range(first, first + count))
+        # A column that is its own leaf: the bounds of its chunks are
+        # values of the column.
+        if count == 1 and column["kind"] not in (None, "null"):
+            bounded[first] = column["type"]
+    bounds = duckdb_bounds(con, source, bounded)
     row_groups = [{"num_rows": None, "columns": []} for _ in range(num_row_groups)]
     for (group, leaf, group_rows, leaf_path, physical, num_values, low, high, low_exact, high_exact, nulls, distinct,
          compression, encodings) in con.execute(
@@ -409,10 +513,11 @@ def with_duckdb(con, request):
             f"compression, encodings FROM parquet_metadata({source}) ORDER BY row_group_id, column_id").fetchall():
         row_groups[group]["num_rows"] = group_rows
         if leaf in wanted_leaves:
+            smallest, largest = bounds.get((group, leaf), [None, None])
             row_groups[group]["columns"].append({
                 "path": leaf_path, "physical_type": physical, "num_values": num_values,
                 "compression": compression, "encodings": [name.strip() for name in encodings.split(",")],
-                "null_count": nulls, "distinct_count": distinct,
+                "null_count": nulls, "distinct_count": distinct, "min": smallest, "max": largest,
                 "min_text": low, "max_text": high, "min_exact": low_exact, "max_exact": high_exact,
             })
 
@@ -421,6 +526,86 @@ def with_duckdb(con, request):
         "format_version": format_version, "columns": columns, "values": values, "metadata": metadata,
         "row_groups": row_groups,
         "prune": [pruned(con, source, where, num_row_groups) for where in request.get("where") or []],
+    }
+
+
+def relative(path, root):
+    """A path under +root+ as the tests name it: from the root, with slashes."""
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def dataset_pruned(con, pattern, root, where, files):
+    """What a scan of a dataset with the predicate +where+ reads.
+
+    As `pruned`, over every file under the directory. DuckDB first rules
+    out the files whose directory names the predicate excludes, and names
+    how many are left as "Total Files Read"; the row groups it then
+    reports as to scan are those of the files that are left.
+    """
+    scans, bytes_read = profiled(con, f"read_parquet({pattern}, hive_partitioning = true)", where)
+    numbers = {}
+    for name, number in con.execute(
+            f"SELECT filename, file_row_number FROM read_parquet({pattern}, hive_partitioning = true, filename = true, "
+            f"file_row_number = true) WHERE {where} ORDER BY filename, file_row_number").fetchall():
+        numbers.setdefault(relative(name, root), []).append(number)
+    return {
+        "where": where,
+        "files_read": sum(int(scan["extra_info"]["Total Files Read"]) for scan in scans),
+        "files_total": len(files),
+        "row_groups_scanned": sum(scan["row_groups_scanned"] for scan in scans),
+        "row_groups_to_scan": sum(scan["total_row_groups_to_scan"] for scan in scans),
+        "row_groups_total": sum(file["num_row_groups"] for file in files),
+        "rows_scanned": sum(scan["rows_scanned"] for scan in scans),
+        "bytes_read": bytes_read,
+        "rows_matched": sum(len(rows) for rows in numbers.values()),
+        "row_numbers": numbers,
+        "plan": "TABLE_SCAN" if scans else "EMPTY_RESULT",
+    }
+
+
+def dataset_with_duckdb(con, request):
+    root = request["path"]
+    # Every file below the directory, as DuckDB's own documentation reads
+    # a hive layout. A literal, as in `with_duckdb`.
+    pattern = quoted(os.path.join(root, "**", "*.parquet"))
+    table = f"read_parquet({pattern}, hive_partitioning = true, filename = true, file_row_number = true)"
+    found = sorted(con.execute(f"SELECT file_name, num_rows, num_row_groups FROM parquet_file_metadata({pattern})").fetchall())
+    if not found:
+        raise ValueError(f"no file matches {pattern}")
+    files = [{"path": relative(name, root), "num_rows": rows, "num_row_groups": groups} for name, rows, groups in found]
+    described = con.execute(f"DESCRIBE SELECT * FROM read_parquet({pattern}, hive_partitioning = true)").fetchall()
+    stored = {name for name, _repetition, _first, _count in duckdb_top_level(con, quoted(found[0][0]))}
+    names = [row[0] for row in described]
+    chosen = selection(names, request.get("columns"), root)
+
+    columns, expressions, conversions = [], [], []
+    for index in chosen:
+        name, type_name = described[index][0], described[index][1]
+        kind, unit, expression, conversion = duckdb_rendering(type_name, identifier(name))
+        column = {"name": name, "type": type_name, "kind": kind, "partition": name not in stored}
+        if unit:
+            column["unit"] = unit
+        columns.append(column)
+        expressions.append(expression)
+        conversions.append(conversion)
+
+    limit = request.get("limit")
+    values = [None if expression is None else [] for expression in expressions]
+    rendered = [position for position, expression in enumerate(expressions) if expression is not None]
+    if rendered and limit != 0:
+        # In the order of the files and, within one, of its rows: said
+        # here, because DuckDB reads the files of a glob side by side.
+        window = f" LIMIT {limit}" if limit is not None else ""
+        rows = con.execute(
+            f"SELECT {', '.join(expressions[position] for position in rendered)} FROM {table} "
+            f"ORDER BY filename, file_row_number{window}").fetchall()
+        for position, column in zip(rendered, zip(*rows)):
+            conversion = conversions[position]
+            values[position] = list(column) if conversion is None else [conversion(value) for value in column]
+
+    return {
+        "files": files, "num_rows": sum(file["num_rows"] for file in files), "columns": columns, "values": values,
+        "prune": [dataset_pruned(con, pattern, root, where, files) for where in request.get("where") or []],
     }
 
 
@@ -650,6 +835,43 @@ def with_pyarrow(request):
     }
 
 
+def dataset_with_pyarrow(request):
+    root = request["path"]
+    dataset = pa_dataset.dataset(root, format="parquet", partitioning="hive")
+    fragments = sorted(dataset.get_fragments(), key=lambda fragment: fragment.path)
+    if not fragments:
+        raise ValueError(f"no file under {root}")
+    schema = dataset.schema
+    stored = set(fragments[0].physical_schema.names)
+    chosen = selection(schema.names, request.get("columns"), root)
+
+    columns = []
+    for index in chosen:
+        field = schema.field(index)
+        kind, unit = pyarrow_kind(field.type)
+        column = {"name": field.name, "type": str(field.type), "kind": kind, "partition": field.name not in stored}
+        if unit:
+            column["unit"] = unit
+        columns.append(column)
+
+    files = [{"path": relative(fragment.path, root), "num_rows": fragment.metadata.num_rows,
+              "num_row_groups": fragment.metadata.num_row_groups} for fragment in fragments]
+    limit = request.get("limit")
+    if limit == 0:
+        values = [None if column["kind"] is None else [] for column in columns]
+    else:
+        # A file at a time, in the order of the paths: the table of each
+        # has the columns of the dataset, those of its directory names
+        # filled in.
+        table = pa.concat_tables([fragment.to_table(schema=schema) for fragment in fragments])
+        if limit is not None:
+            table = table.slice(0, limit)
+        values = [None if column["kind"] is None else pyarrow_values(table.column(index), column["kind"])
+                  for index, column in zip(chosen, columns)]
+
+    return {"files": files, "num_rows": sum(file["num_rows"] for file in files), "columns": columns, "values": values}
+
+
 # --------------------------------------------------------------------------
 
 def attempt(read):
@@ -697,6 +919,20 @@ def checked(request):
     return request
 
 
+def checked_dataset(request):
+    """A request for one dataset: a directory, and what `checked` takes but an offset."""
+    if isinstance(request, str):
+        request = {"path": request}
+    if not isinstance(request, dict) or not isinstance(request.get("path"), str):
+        refuse(f"a dataset is a directory or {{path, columns, limit, where}}, got {request!r}")
+    unknown = set(request) - {"path", "columns", "limit", "where"}
+    if unknown:
+        refuse(f"a dataset is {{path, columns, limit, where}}, got {sorted(unknown)!r} as well")
+    if not os.path.isdir(request["path"]):
+        refuse(f"a dataset is a directory, and {request['path']!r} is none")
+    return checked(request)
+
+
 def arguments():
     parser = Arguments(description="Read Parquet files with DuckDB and pyarrow; print JSON.")
     parser.add_argument("files", nargs="*")
@@ -718,15 +954,19 @@ def main():
         # locale's.
         with (sys.stdin.buffer if options.request == "-" else open(options.request, "rb")) as source:
             request = json.loads(source.read())
-        if not isinstance(request, dict) or not isinstance(request.get("files", []), list):
-            refuse("a request is {time_zone, files: [...]}")
+        if (not isinstance(request, dict) or not isinstance(request.get("files", []), list)
+                or not isinstance(request.get("datasets", []), list)):
+            refuse("a request is {time_zone, files: [...], datasets: [...]}")
         files = request.get("files", [])
+        datasets = request.get("datasets", [])
         time_zone = options.time_zone or request.get("time_zone") or DEFAULT_TIME_ZONE
     else:
         files = [{"path": path, "columns": options.columns, "offset": options.offset, "limit": options.limit,
                   "where": options.where} for path in options.files]
+        datasets = []
         time_zone = options.time_zone or DEFAULT_TIME_ZONE
     files = [checked(file) for file in files]
+    datasets = [checked_dataset(dataset) for dataset in datasets]
 
     # The document is the only thing on stdout: whatever else a library
     # prints there goes to stderr instead.
@@ -744,6 +984,9 @@ def main():
         "files": [{"path": file["path"],
                    "duckdb": attempt(lambda: with_duckdb(con, file)),
                    "pyarrow": attempt(lambda: with_pyarrow(file))} for file in files],
+        "datasets": [{"path": dataset["path"],
+                      "duckdb": attempt(lambda: dataset_with_duckdb(con, dataset)),
+                      "pyarrow": attempt(lambda: dataset_with_pyarrow(dataset))} for dataset in datasets],
     }
     # allow_nan=False: a NaN or an infinity that reached this point was not
     # rendered, and must not be written as a token no JSON parser has to

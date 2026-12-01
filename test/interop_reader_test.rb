@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "interop_helper"
+require "fileutils"
 require "pathname"
 require "tmpdir"
 
@@ -553,7 +554,8 @@ class InteropReaderTest < Minitest::Test
             flat.each do |field, position|
               assert_same_chunk group.columns[position], theirs.fetch("columns")[position], field,
                                 read.fetch("columns")[position], engine_name,
-                                "#{name}, #{engine_name}, row group #{group.index}, column #{field.name.inspect}"
+                                "#{name}, #{engine_name}, row group #{group.index}, column #{field.name.inspect}",
+                                differs: DIFFERENCES.key?([name, engine_name, field.name])
             end
           end
         end
@@ -561,7 +563,7 @@ class InteropReaderTest < Minitest::Test
     end
   end
 
-  def assert_same_chunk(chunk, theirs, field, column, engine_name, message)
+  def assert_same_chunk(chunk, theirs, field, column, engine_name, message, differs: false)
     assert_equal chunk.path, theirs.fetch("path"), message
     assert_equal chunk.physical_type.to_s.upcase, theirs.fetch("physical_type"), message
     assert_equal chunk.num_values, theirs.fetch("num_values"), message
@@ -577,6 +579,19 @@ class InteropReaderTest < Minitest::Test
     assert_equal [statistics.null_count, statistics.distinct_count], theirs.values_at("null_count", "distinct_count"), message
     if engine_name == "duckdb"
       assert_equal [statistics.min_exact, statistics.max_exact], theirs.values_at("min_exact", "max_exact"), message
+      # The bounds, as values of the column: read.py has them from the
+      # text DuckDB prints. Not for a column that DuckDB reads as another
+      # type, or has an infinity in. And of a FLOAT or DOUBLE chunk it
+      # prints the bounds that are numbers, and nothing for an infinity.
+      return if differs
+
+      expected = if total_order?(field)
+                   [statistics.min, statistics.max].map { |bound| InteropHelper.float_hex(bound) unless bound.nil? || bound.infinite? }
+                 else
+                   InteropHelper.expected([statistics.min, statistics.max], field, column)
+                 end
+
+      assert_equal expected, theirs.values_at("min", "max"), message
     elsif total_order?(field)
       assert_equal [nil, nil], theirs.values_at("min", "max"), message
     else
@@ -689,6 +704,46 @@ class InteropReaderTest < Minitest::Test
     assert_raises(ArgumentError) { InteropHelper.read({ path:, rows: 3 }) }
     assert_raises(ArgumentError) { InteropHelper.read({ columns: ["id"] }) }
     assert_raises(ArgumentError) { InteropHelper.read(42) }
+  end
+
+  # A file under a directory named `key=value` is that file and no more:
+  # DuckDB would make a column of the name of the directory. Read as a
+  # dataset, the directory is one table, with that column. What a
+  # dataset of several files is, with its predicates, is in
+  # test/write_acceptance_test.rb.
+  def test_a_file_in_a_hive_directory_and_the_directory_as_a_dataset
+    Dir.mktmpdir("parket-interop") do |directory|
+      FileUtils.mkdir_p(File.join(directory, "year=2026"))
+      path = File.join(directory, "year=2026", "part0.parquet")
+      FileUtils.cp(fixture("gen", "rg8.parquet"), path)
+      document = interop_document(path, fixture("gen", "rg8.parquet"), datasets: [{ path: directory, where: ["year = 2026", "year = 2025"] }])
+      inside, outside = document.fetch("files")
+      dataset, = document.fetch("datasets")
+
+      ENGINES.each do |engine_name|
+        assert_equal outside.fetch(engine_name), inside.fetch(engine_name), engine_name
+        found = dataset.fetch(engine_name)
+        columns = outside.fetch(engine_name).fetch("columns").map { |column| column.fetch("name") }
+
+        assert_equal columns + ["year"], found.fetch("columns").map { |column| column.fetch("name") }, engine_name
+        assert_equal ([false] * columns.size) + [true], found.fetch("columns").map { |column| column.fetch("partition") }, engine_name
+        assert_equal outside.fetch(engine_name).fetch("values"), found.fetch("values")[0...-1], engine_name
+        assert_equal [2026], found.fetch("values").last.uniq, engine_name
+        assert_equal [{ "path" => "year=2026/part0.parquet", "num_rows" => outside.fetch(engine_name).fetch("num_rows"),
+                        "num_row_groups" => outside.fetch(engine_name).fetch("num_row_groups") }], found.fetch("files"), engine_name
+      end
+      matched, ruled_out = dataset.fetch("duckdb").fetch("prune")
+      rows = outside.fetch("duckdb").fetch("num_rows")
+
+      assert_equal [1, 1, rows, { "year=2026/part0.parquet" => (0...rows).to_a }],
+                   matched.values_at("files_read", "files_total", "rows_matched", "row_numbers")
+      assert_equal [0, 1, 0, {}], ruled_out.values_at("files_read", "files_total", "rows_matched", "row_numbers")
+      # A dataset is a directory, and takes no offset.
+      error = assert_raises(InteropHelper::Failed) { InteropHelper.document(datasets: [path]) }
+
+      assert_match(/read\.py: a dataset is a directory, and .+ is none/, error.message)
+      assert_raises(ArgumentError) { InteropHelper.document(datasets: [{ path: directory, offset: 1 }]) }
+    end
   end
 
   # --- the session and the pins ---------------------------------------------------
