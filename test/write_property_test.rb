@@ -28,11 +28,6 @@ require "tmpdir"
 #   append: the writer has then taken the rows before it and no other;
 # - DuckDB and pyarrow read the same from it, for a sample of the files.
 #
-# The second does not hold in one case, which this test found: a KNOWN
-# DEFECT of the writer, pinned by the last test of the file, which fails
-# when it is mended. Until then `defect?` keeps the random files clear
-# of it.
-#
 # The files are a function of a seed and a number, so a run is the same
 # every time, and a failure names what to run again:
 #
@@ -609,22 +604,6 @@ class WritePropertyTest < Minitest::Test
     pick(random, choices)
   end
 
-  # KNOWN DEFECT of the writer, which this test found; see
-  # test_known_defect_a_refusal_where_long_values_are_due_moves_a_hand_off
-  # at the end of the file. A bulk append that stops at a refused value
-  # does not hand off the rows before it where they are due by the rule
-  # for long values, and they go with the rows of the next append: the
-  # file then has the same rows and other bytes.
-  #
-  # Until that is mended, no value is refused in a bulk append of a file
-  # in which the rule can come into play: one whose hand-offs are tuned
-  # to a few bytes of a column, or one of many times the rows, in which
-  # a column gathers the 8 MiB of the rule itself. `<<` is not a bulk
-  # append and has no such defect; its values are refused in every file.
-  def defect?(how, plan)
-    !%i[push push_hashes].include?(how) && (plan.tuning.key?(:column_bytes) || SCALE > 1)
-  end
-
   # Appends +rows+ with a value that is refused in one cell of them, and
   # goes on behind it. The append has to raise the error of that value,
   # which knows its row and its column, and to have taken exactly the
@@ -726,7 +705,7 @@ class WritePropertyTest < Minitest::Test
       write = lambda do |writer|
         pieces.each do |from, piece, how|
           # Now and then with a value in it that the writer refuses.
-          if REFUSING.include?(how) && !piece.empty? && random.rand(5).zero? && !defect?(how, plan)
+          if REFUSING.include?(how) && !piece.empty? && random.rand(5).zero?
             append_past_a_refusal(writer, how, plan, piece, from, random, reference)
           else
             append(writer, how, plan, piece, from, random, reference)
@@ -1038,12 +1017,9 @@ class WritePropertyTest < Minitest::Test
     assert_empty failures, explain(failures)
   end
 
-  # KNOWN DEFECT of the writer: the same rows and the same options give
-  # another file after a value was refused, in one case. This test
-  # passes while the defect is there and FAILS ONCE IT IS MENDED: then
-  # it is to be turned around, to assert that the files are the same,
-  # and `defect?` above is to go, so that the random files have values
-  # refused in their bulk appends everywhere.
+  # A value refused in the row where a hand-off of long values is due
+  # leaves the file what its rows and options make it. The random files
+  # above found that it once did not.
   #
   # The case, with nothing tuned. A row is a megabyte. Rows of long
   # values are handed off as soon as a column holds 8 MiB of them, which
@@ -1051,20 +1027,16 @@ class WritePropertyTest < Minitest::Test
   # hand-off, at 24 rows. `append_rows` and `append_batch` convert a
   # chunk of rows a column at a time. Where the column before the long
   # values refuses row 8, the chunk ends there, with the eight rows
-  # before it converted and their hand-off due; the append raises, as it
-  # should, and has not handed them off, which it should have. They are
-  # handed off with the row that comes next, nine rows, and the row
-  # group ends a row later. In ext/parket/src/write/rows.rs that is
-  # `append`, which returns the refusal before it looks at `due`, and
-  # `Apart::Refused` in batch.rs.
+  # before it converted and their hand-off due. The append raises, and
+  # the hand-off is owed: the next call makes it first. When it was
+  # forgotten, the eight rows were handed off with the row that came
+  # next, nine rows, and the row group ended a row later: [25, 15] where
+  # an undisturbed write has [24, 16].
   #
-  # The values are all in the file and all right; what is lost is that
-  # a file is decided by its rows and its options alone, which
-  # test/write_determinism_test.rb states and every other file here
-  # holds to. `<<` hands off before it takes the next row, and a value
-  # refused in the column of long values itself ends the chunk before
-  # the column is full: neither has the defect.
-  def test_known_defect_a_refusal_where_long_values_are_due_moves_a_hand_off
+  # `<<` hands off before it takes the next row, and a value refused in
+  # the column of long values itself ends the chunk before the column
+  # is full: neither ever had the fault, and both are here to stay so.
+  def test_a_refusal_where_long_values_are_due_leaves_the_hand_off_where_it_was
     schema = { id: "int32 not null", blob: "binary not null" }
     rows = Array.new(40) { |index| [index, (97 + (index % 26)).chr * (1 << 20)] }
     options = { row_group_bytes: 20 << 20, compression: :uncompressed }
@@ -1091,10 +1063,8 @@ class WritePropertyTest < Minitest::Test
         same = FileUtils.compare_file(path, clean)
         [[name, column, refused], same ? :same : Parket.open(path) { |f| [f.column("id").to_a == (0...40).to_a, f.row_groups.map(&:num_rows)] }]
       end
-      defect = { ["append_rows", 0, 8] => [true, [25, 15]], ["append_batch", 0, 8] => [true, [25, 15]] }
 
-      assert_equal(found.transform_values { :same }.merge(defect), found,
-                   "the defect is no longer what it was. If every file is now the same, it is mended: see the comment above this test")
+      assert_equal(found.transform_values { :same }, found)
     end
   end
 

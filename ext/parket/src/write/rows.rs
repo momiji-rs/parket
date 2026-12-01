@@ -907,6 +907,18 @@ pub(super) fn append<S: Source>(
         call.publish();
         done += converted.rows;
         if let Some(bad) = converted.bad {
+            // The rows before the refused one are appended, and where
+            // they made a hand-off due it is owed: the next call makes
+            // it first, as after an interrupt. Left unmarked, they went
+            // with the rows of the next append, one hand-off of nine
+            // rows where an undisturbed write makes one of eight, and a
+            // row group of long values ended a row later: the same rows
+            // in another file. Not made here, because the refusal is
+            // what this call has to raise, and a hand-off can wait and
+            // can raise something of its own.
+            if due {
+                call.core().owed = true;
+            }
             return Err(call.refused(ruby, &bad, first));
         }
         if due {
