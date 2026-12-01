@@ -265,7 +265,9 @@ class WriteMemoryTest < Minitest::Test
 
   # --- the rule itself, by what a writer has appended when it waits ------
 
-  LONG = 3000
+  # Ten seconds: with three, a runner of CI that was slow to schedule the
+  # test let a row group into the file before the rows were counted.
+  LONG = 10_000
 
   # How many rows a writer has taken when it waits to open another row
   # group, with nothing going into the file for seconds: the rows of the

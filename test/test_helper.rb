@@ -112,6 +112,36 @@ module ChildProcessHelper
   RUBY
 end
 
+# With PARKET_SLOWEST=n in the environment, as the jobs of CI have it, the
+# n tests that took longest are listed after the run. A job that runs out
+# of time, or one platform that takes four times as long as the others,
+# then says where the time went: the dots do not.
+class SlowestTests < Minitest::AbstractReporter
+  def initialize(count)
+    super()
+    @count = count
+    @times = []
+  end
+
+  def record(result)
+    @times << [result.time, "#{result.klass}##{result.name}"]
+  end
+
+  def report
+    total = @times.sum(&:first)
+    puts "", format("The %d slowest of %d tests, which took %.1f s together:", [@count, @times.size].min, @times.size, total)
+    @times.max(@count).each { |time, name| puts format("  %7.2f s  %s", time, name) }
+  end
+end
+
+module Minitest
+  def self.plugin_parket_slowest_init(_options)
+    count = ENV.fetch("PARKET_SLOWEST", "0").to_i
+    reporter << SlowestTests.new(count) if count.positive?
+  end
+end
+Minitest.extensions << "parket_slowest"
+
 module DescriptorHelper
   # How many descriptors this process has open, for a test that counts
   # what a scan leaves open: taken once nothing else is about to close

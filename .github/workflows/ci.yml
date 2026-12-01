@@ -17,7 +17,13 @@ jobs:
   test:
     name: Ruby ${{ matrix.ruby }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Three runs of the suite and a build. The slowest runner needed 45
+    # minutes for less than that before the tests under GC.stress got a
+    # process of their own; what a job takes now is in its log, with the
+    # tests that took longest.
+    timeout-minutes: 75
+    env:
+      PARKET_SLOWEST: "15"
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +65,9 @@ jobs:
     name: Ruby ${{ matrix.ruby }} on Alpine (musl)
     runs-on: ubuntu-latest
     container: ruby:${{ matrix.ruby }}-alpine
-    timeout-minutes: 45
+    timeout-minutes: 75
+    env:
+      PARKET_SLOWEST: "15"
     strategy:
       fail-fast: false
       matrix:

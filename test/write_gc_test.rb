@@ -310,16 +310,19 @@ class WriteGcTest < Minitest::Test
     row.each_with_index.map { |cell, column| [6, 7].include?(column) && cell ? cell.b : cell }
   end
 
+  # Few rows: under GC.stress every cell of these columns is a collection
+  # or several, and with 60 rows this one test took a third of the time of
+  # its file. The 24 still cross a hand-off, a grid and two row groups.
   def test_times_uuids_and_fixed_binary_under_gc_stress
-    rows = Array.new(60) { |index| fixed_row(index) }
+    rows = Array.new(24) { |index| fixed_row(index) }
     expected = rows.map { |row| binary_cells(row) }
     [{ handoff_rows: 9, grid_rows: 4 }, { handoff_rows: 9, grid_rows: 4, protect: true }].each do |tuning|
       with_tuning(**tuning) do
         SHAPES.each_key do |shape|
-          file = stressed { write(FIXED, rows, shape:, row_group_rows: 25, dictionary: { "uuid" => true, code: false }) }
+          file = stressed { write(FIXED, rows, shape:, row_group_rows: 10, dictionary: { "uuid" => true, code: false }) }
           groups = stressed { file.row_groups }
 
-          assert_equal [25, 25, 10], groups.map(&:num_rows), shape
+          assert_equal [10, 10, 4], groups.map(&:num_rows), shape
           assert_equal tagged(expected), tagged(read_rows), shape
         end
       end
