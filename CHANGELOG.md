@@ -3,7 +3,7 @@
 Parket follows [Semantic Versioning](https://semver.org/). Until 1.0 a minor
 release may change the API; the changes are listed here.
 
-## 0.2.0
+## 0.2.0 - 2026-12-01
 
 The write path: `Parket.write`. Reading is as in 0.1, but for the fix
 and the three small changes listed at the end.
