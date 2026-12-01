@@ -39,6 +39,7 @@ use parquet::{
 
 use crate::{
     error::{block_signals, guard, ScanError},
+    ffi,
     gvl::{self, Blocking},
     pipeline::{self, LiveWorker},
 };
@@ -93,11 +94,106 @@ static PROTECT: AtomicBool = AtomicBool::new(false);
 /// 1 MiB was measured as fast as one of 32 MiB with four threads.
 static QUEUE_BYTES: AtomicUsize = AtomicUsize::new(8 << 20);
 
-/// The row groups that may be open or complete and not in the file yet.
-/// The thread that appends waits before it opens one more. Without the
-/// limit, a sink of 100 MB/s held 734 MiB of a 738 MiB file in memory; a
-/// limit of 2 cost a third of the speed on a fast sink, and 4 nothing.
-static OPEN_GROUPS: AtomicUsize = AtomicUsize::new(4);
+/// The same for rows whose bytes are mostly those of one column: long
+/// values. 0 is no more than for other rows, and what a writer has.
+///
+/// A column chunk is encoded by one thread, in the order of its rows, so
+/// where one column has the bytes, the threads have work only if rows of
+/// as many row groups wait. With 8 MiB waiting they are those of one row
+/// group, and long values are encoded little faster by four threads than
+/// by one. With as much waiting as the row groups that are not in the
+/// file yet may hold (see `OPEN_GROUPS`), 4 KiB values took 193 ms and
+/// not 260, 105 and not 210 in row groups of 16 MiB, and 100 KiB values
+/// 98 and not 140; more than that bought nothing.
+///
+/// It is not what a writer does, for what it costs in memory. Not in
+/// what the writer holds: the rows that wait are rows of row groups that
+/// are not in the file yet, which count by their raw bytes whether they
+/// are encoded or not. But two threads that each encode megabytes at a
+/// time each keep what they have freed, as the allocator has it on both
+/// platforms: a write of values of 100 KB in row groups of 64 MiB, to a
+/// file that is slower than the threads, added 153 MiB to its process
+/// with 8 MiB waiting and 258 with 64 on x86_64-linux (150 either way
+/// where every large block goes back to the system as it is freed), and
+/// 203 and 312 on arm64-darwin.
+static LONG_QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The row groups that may be open or complete and not in the file yet,
+/// and the raw bytes they may hold together. The thread that appends
+/// waits before it opens one more: without that, a sink of 100 MB/s held
+/// 734 MiB of a 738 MiB file in memory.
+///
+/// A row group is opened while fewer than two are there, or while there
+/// are fewer than the file has threads and they hold less than the bytes
+/// of three row groups, and less than 64 MiB at that. So what is held of
+/// row groups that are not in the file yet is never more than their raw
+/// bytes, of which there are at most
+///
+///     max(2 x G, G + min(3 x G, 64 MiB))
+///
+/// where G is `row_group_bytes` and the hand-off that a row group ends
+/// past it. That is the four row groups a count of four allowed while
+/// they are small, and two of the size a row group has by default: a
+/// write of values of 100 KB in such row groups, to a file that is
+/// slower than the threads, added 281 MiB to its process under a count
+/// of four and adds 153 on x86_64-linux, and 329 and 203 on
+/// arm64-darwin, in the same time. And a table of numbers, whose row
+/// groups are a few megabytes, has as many open as there are threads to
+/// encode them, which a count of four kept from eight threads: 20
+/// million rows of numbers took 77 ms with eight and take 56 (86 and 70
+/// on arm64-darwin).
+///
+/// 0 for either is that rule; a test sets a count, or bytes, of its own.
+static OPEN_GROUPS: AtomicUsize = AtomicUsize::new(0);
+static OPEN_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The most raw bytes that the row groups which are not in the file yet
+/// hold before another is opened, whatever a row group may have.
+const MOST_OPEN_BYTES: usize = 64 << 20;
+
+/// The row groups that are opened whatever those before them hold: with
+/// one, the thread that appends would wait for the whole of a row group
+/// to be in the file before it began the next.
+const FEWEST_OPEN_GROUPS: usize = 2;
+
+/// The raw bytes up to which a file starts no encoder thread: what is
+/// handed off before a file has this many is encoded by the thread that
+/// appends, as the rows that `close` hands off are. A row group that is
+/// full at the last row of a file of a hundred rows is handed off like
+/// any other, and a thread started for it took longer to start than the
+/// rows to encode: 46 to 80 microseconds on a file of 100 to 190.
+static SMALL_BYTES: AtomicUsize = AtomicUsize::new(64 << 10);
+
+/// The raw bytes that a file without threads gathers before it encodes
+/// them, a column at a time, where it has `WIDE_DICTIONARIES` columns or
+/// more that are written with a dictionary; a row group that ends is
+/// encoded at once.
+///
+/// A file without threads encodes every hand-off as it is made: all of
+/// its columns, one after the other. A dictionary in the making is
+/// megabytes, of values and of the table they are found by, and two
+/// hundred of them are more than a processor keeps near: gone through
+/// for every three thousand rows, each is fetched from memory again for
+/// its turn. Taking the rows of a column for as long as it has any, as
+/// an encoder thread does, keeps one dictionary near at a time. Two
+/// hundred columns of numbers, written with dictionaries, took 434 ms
+/// on x86_64-linux and 265 with 32 MiB gathered (the whole row group:
+/// 267), and 317 and 294 on arm64-darwin.
+///
+/// What is written is the same either way: a column is given the same
+/// rows in the same pieces. And a file holds no more by it than its
+/// bound allows, the raw bytes of a row group: what is gathered is rows
+/// of the row group that is open.
+///
+/// Only such tables gain. The rows that wait are out of the processor's
+/// reach as well by the time they are encoded, which costs where the
+/// encoders are small: gathering 32 MiB made the same table written
+/// without dictionaries 9% slower (58 to 63 ms), 4 KiB values 9%, and
+/// ten columns with dictionaries 4%.
+static GATHER_BYTES: AtomicUsize = AtomicUsize::new(32 << 20);
+
+/// See `GATHER_BYTES`.
+const WIDE_DICTIONARIES: usize = 64;
 
 /// Whether what is handed off is encoded. A benchmark turns it off to
 /// time the conversion alone: every hand-off is then dropped where it
@@ -130,11 +226,31 @@ static SPAWN: AtomicBool = AtomicBool::new(true);
 /// goes on while what it produced before is written.
 ///
 /// Each write to an IO lets go of the GVL, and beside a busy thread it is
-/// a time slice until it is back: a row group written in pieces of a few
-/// kilobytes would take seconds. And the bytes on their way to an IO are
-/// held twice for a moment, here and in the String the IO is given.
+/// a time slice until it is back: a file written a row group at a time,
+/// or in pieces of a few kilobytes, would take seconds. So nothing but
+/// the bytes says when: a call is made for these many, and one for what
+/// is left at the close, the footer with it. And the bytes on their way
+/// to an IO are held twice for a moment, here and in the String the IO
+/// is given.
 static SPILL_BYTES: AtomicUsize = AtomicUsize::new(8 << 20);
 static DRAIN_BYTES: AtomicUsize = AtomicUsize::new(4 << 20);
+
+/// The bytes of a batch of buffers from which on the whole of its append
+/// is made with the GVL released: see `batch::append_batch`.
+///
+/// An append that waits for its encoder threads lets go of the GVL for
+/// the wait, and takes it back to go on. Beside a Ruby thread that is
+/// busy, taking it back is a time slice, a tenth of a second, and a
+/// batch of 20 million numbers waited some thirty times: 1.1 to 1.5 s
+/// for what takes 0.1 s alone. Buffers are copied by code that needs
+/// nothing of Ruby, so such an append lets go once, and is back when it
+/// is done: 0.4 s.
+///
+/// A batch that is smaller than this goes the other way: it would let
+/// go once per call where the waits of several calls let go once
+/// between them, which they do about every 20 MB. Batches of 24 MB took
+/// 2.3 s this way beside a busy thread, and 1.75 s the other.
+static UNHELD_BYTES: AtomicUsize = AtomicUsize::new(32 << 20);
 
 /// A pause in the encoding of every hand-off, in milliseconds, that
 /// nothing cuts short: an encoder thread that is deep in arrow-rs when
@@ -216,14 +332,21 @@ enum Setting {
     Route(&'static AtomicU8),
 }
 
-static SETTINGS: [(&str, Setting); 17] = [
+const SETTINGS_LEN: usize = 22;
+
+static SETTINGS: [(&str, Setting); SETTINGS_LEN] = [
     ("handoff_rows", Setting::Count(&HANDOFF_ROWS)),
     ("grid_rows", Setting::Count(&GRID_ROWS)),
     ("handoff_bytes", Setting::Count(&HANDOFF_BYTES)),
     ("column_bytes", Setting::Count(&COLUMN_BYTES)),
     ("protect", Setting::Flag(&PROTECT)),
     ("queue_bytes", Setting::Count(&QUEUE_BYTES)),
+    ("long_queue_bytes", Setting::Count(&LONG_QUEUE_BYTES)),
     ("open_groups", Setting::Count(&OPEN_GROUPS)),
+    ("open_bytes", Setting::Count(&OPEN_BYTES)),
+    ("small_bytes", Setting::Count(&SMALL_BYTES)),
+    ("gather_bytes", Setting::Count(&GATHER_BYTES)),
+    ("unheld_bytes", Setting::Count(&UNHELD_BYTES)),
     ("encode", Setting::Flag(&ENCODE)),
     ("sink_delay", Setting::Millis(&SINK_DELAY_MS)),
     ("inline_close", Setting::Flag(&INLINE_CLOSE)),
@@ -237,13 +360,21 @@ static SETTINGS: [(&str, Setting); 17] = [
 ];
 
 /// `Parket._write_tuning(handoff_rows:, grid_rows:, handoff_bytes:,
-/// column_bytes:, protect:, queue_bytes:, open_groups:, encode:,
-/// sink_delay:, inline_close:, spawn:, buffers_only:, decimal_route:,
-/// spill_bytes:, drain_bytes:, encode_delay:, fault:)`: sets the given
+/// column_bytes:, protect:, queue_bytes:, long_queue_bytes:, open_groups:,
+/// open_bytes:, small_bytes:, gather_bytes:, unheld_bytes:, encode:, sink_delay:, inline_close:,
+/// spawn:, buffers_only:, decimal_route:, spill_bytes:, drain_bytes:,
+/// encode_delay:, fault:)`: sets the given
 /// settings for the writers opened from now on, and returns all of them as
 /// they were before the call, as a Hash that can be passed back to restore
 /// them.
 fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
+    tuned(ruby, arguments).map_err(|error| ffi::raisable(ruby, error))
+}
+
+/// What `tuning` does. Its frame owns nothing that has a destructor
+/// while a value is asked what number it is, which is a call into Ruby
+/// for a value that is none: see `write::Call`.
+fn tuned(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
     let given = match arguments {
         [] => None,
         [keywords] => RHash::from_value(*keywords),
@@ -257,21 +388,22 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
     }
     // Everything is read before anything is set: a call that is refused
     // has changed nothing.
+    #[derive(Clone, Copy)]
     enum New {
         Count(usize),
         Millis(u64),
         Flag(bool),
         Route(Route),
     }
-    let mut news = Vec::with_capacity(SETTINGS.len());
+    let mut news: [Option<New>; SETTINGS_LEN] = [None; SETTINGS_LEN];
     let mut taken = 0;
-    for (name, setting) in &SETTINGS {
+    for (at, (name, setting)) in SETTINGS.iter().enumerate() {
         let value: Option<Value> = match given {
             Some(given) => given.get(ruby.to_symbol(name)),
             None => None,
         };
         taken += usize::from(value.is_some());
-        news.push(match (setting, value) {
+        let new = match (setting, value) {
             (_, None) => None,
             (Setting::Count(_), Some(value)) => Some(New::Count(usize::try_convert(value)?)),
             (Setting::Millis(_), Some(value)) => Some(New::Millis(u64::try_convert(value)?)),
@@ -296,7 +428,10 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
                     }
                 }
             }
-        });
+        };
+        if let Some(slot) = news.get_mut(at) {
+            *slot = new;
+        }
     }
     if let Some(given) = given {
         if given.len() != taken {
@@ -356,6 +491,8 @@ pub(crate) struct Limits {
     pub(crate) row_group_rows: usize,
     pub(crate) row_group_bytes: usize,
     pub(crate) protect: bool,
+    /// See `UNHELD_BYTES`.
+    pub(crate) unheld_bytes: usize,
     /// See `BUFFERS_ONLY`.
     pub(crate) buffers_only: bool,
     /// See `DECIMAL_ROUTE`.
@@ -374,6 +511,7 @@ impl Limits {
             row_group_rows: row_group_rows.max(1),
             row_group_bytes: row_group_bytes.max(1),
             protect: PROTECT.load(Ordering::Relaxed),
+            unheld_bytes: UNHELD_BYTES.load(Ordering::Relaxed),
             buffers_only: BUFFERS_ONLY.load(Ordering::Relaxed),
             decimal_route: route_of(DECIMAL_ROUTE.load(Ordering::Relaxed)),
         }
@@ -407,6 +545,8 @@ struct Actor {
     /// The writer of the column's other encoding, until the first values
     /// have said which of the two the chunk is written with.
     other: Option<ArrowColumnWriter>,
+    /// Whether `writer` is the one that starts with a dictionary.
+    dictionary: bool,
 }
 
 impl Actor {
@@ -415,14 +555,17 @@ impl Actor {
             Choice::Sample => Self {
                 writer: dictionary,
                 other: Some(direct),
+                dictionary: true,
             },
             Choice::Dictionary => Self {
                 writer: dictionary,
                 other: None,
+                dictionary: true,
             },
             Choice::Direct => Self {
                 writer: direct,
                 other: None,
+                dictionary: false,
             },
         }
     }
@@ -435,6 +578,7 @@ impl Actor {
             // column holds may change from one row group to the next.
             if !props::wants_dictionary(&parts) {
                 self.writer = direct;
+                self.dictionary = false;
             }
         }
         let array = parts.into_array(lane.kind)?;
@@ -442,6 +586,11 @@ impl Actor {
             self.writer.write(&leaf)?;
         }
         Ok(())
+    }
+
+    /// Whether the chunk is known to be written with a dictionary.
+    fn keeps_dictionary(&self) -> bool {
+        self.dictionary && self.other.is_none()
     }
 
     /// Ends the chunk: its pages, ready to go into the file.
@@ -485,6 +634,8 @@ struct Group {
     ready: usize,
     /// The seats whose chunk is complete.
     complete: usize,
+    /// The raw bytes that were handed off to it.
+    raw: usize,
 }
 
 /// What one thread has taken to encode: every hand-off that was waiting
@@ -545,6 +696,9 @@ struct State {
     file: Option<SerializedFileWriter<Sink>>,
     /// The raw bytes that were handed off and are not encoded yet.
     queued: usize,
+    /// The raw bytes of the row groups that are not in the file yet:
+    /// what was handed off to them, encoded or not.
+    held: usize,
     /// The first failure of an encoder thread, until the thread that
     /// appends takes it to raise it.
     error: Option<ScanError>,
@@ -563,6 +717,12 @@ struct State {
 }
 
 /// What a thread found to do.
+///
+/// The file is held in place, large as it is beside a task: what was
+/// found is on the stack of the thread that looked, for the one step it
+/// takes, and a box would be an allocation for every row group and
+/// nothing saved.
+#[allow(clippy::large_enum_variant)]
 enum Found {
     Splice(SerializedFileWriter<Sink>, Group),
     Encode(Task),
@@ -696,6 +856,7 @@ impl State {
     fn stop(&mut self) -> Scrap {
         self.stopped = true;
         self.queued = 0;
+        self.held = 0;
         Scrap::of(mem::take(&mut self.groups), self.file.take())
     }
 }
@@ -781,6 +942,7 @@ impl Shared {
             match state.find() {
                 Found::Splice(file, group) => {
                     drop(state);
+                    let raw = group.raw;
                     let outcome = self.splice(file, group);
                     state = self.lock();
                     let scrap = match outcome {
@@ -788,6 +950,7 @@ impl Shared {
                         Ok(file) => {
                             state.file = Some(file);
                             state.spliced += 1;
+                            state.held = state.held.saturating_sub(raw);
                             Scrap::none()
                         }
                         Err(error) => self.fail(&mut state, error),
@@ -915,7 +1078,7 @@ impl Shared {
             return Ok(file);
         }
         let mut file = file;
-        let file = guard(move || {
+        guard(move || {
             let mut writer = file.next_row_group()?;
             for seat in group.seats {
                 let Some(chunk) = seat.chunk else {
@@ -926,14 +1089,11 @@ impl Shared {
             writer.close()?;
             // arrow-rs keeps the last kilobytes of what it writes until
             // there are more. A row group is to be in the sink whole when
-            // it is said to be: an IO is given whole row groups.
+            // it is said to be in the file: what is held of it here is
+            // then what the spill counts, and nothing besides.
             file.flush().map_err(ScanError::from)?;
             Ok(file)
-        })?;
-        if let Some(spill) = &self.spill {
-            spill.group_done();
-        }
-        Ok(file)
+        })
     }
 
     /// Sleeps for the delay a test asked for, if any. `false` if the file
@@ -1061,11 +1221,15 @@ impl Drop for Worker {
 enum Want {
     /// Room for a hand-off: fewer bytes waiting than `queue`, and, if the
     /// hand-off opens a row group (`opens` is the number opened so far),
-    /// fewer than `most` of them not in the file yet.
+    /// fewer than `most` of them not in the file yet, which hold fewer
+    /// raw bytes than `budget` unless they are fewer than `fewest`. See
+    /// `OPEN_GROUPS`.
     Room {
         queue: usize,
         opens: Option<usize>,
         most: usize,
+        fewest: usize,
+        budget: usize,
     },
     /// Every one of the `opened` row groups in the file.
     Spliced { opened: usize },
@@ -1079,9 +1243,18 @@ impl Want {
             return true;
         }
         match self {
-            Want::Room { queue, opens, most } => {
+            Want::Room {
+                queue,
+                opens,
+                most,
+                fewest,
+                budget,
+            } => {
                 state.queued < queue
-                    && opens.is_none_or(|opened| opened.saturating_sub(state.spliced) < most)
+                    && opens.is_none_or(|opened| {
+                        let open = opened.saturating_sub(state.spliced);
+                        open < most && (open < fewest || state.held < budget)
+                    })
             }
             Want::Spliced { opened } => state.spliced >= opened,
         }
@@ -1216,11 +1389,23 @@ pub(crate) struct Engine {
     /// The most encoder threads the file gets; 0 for a file that the
     /// thread that appends encodes itself.
     threads: usize,
-    /// See `QUEUE_BYTES` and `OPEN_GROUPS`.
+    /// See `QUEUE_BYTES` and `LONG_QUEUE_BYTES`.
     queue_bytes: usize,
+    long_queue_bytes: usize,
+    /// Whether the rows of the next hand-off are long values; see
+    /// `Engine::expect`.
+    long: bool,
+    /// See `OPEN_GROUPS`: the most row groups that are not in the file
+    /// yet, and the raw bytes from which on no more are opened.
     open_groups: usize,
+    open_bytes: usize,
     /// See `INLINE_CLOSE`.
     inline_close: bool,
+    /// See `SMALL_BYTES` and `GATHER_BYTES`.
+    small_bytes: usize,
+    gather_bytes: usize,
+    /// The raw bytes that were handed off so far.
+    handed: usize,
     /// How long the waits of the thread that appends may add up to with
     /// the GVL held; see `Engine::wait`.
     hold: Duration,
@@ -1248,6 +1433,17 @@ impl Switch {
     /// Whether this process is the one that opened the file.
     pub(crate) fn ours(&self) -> bool {
         process::id() == self.pid
+    }
+
+    /// Has the thread that appends come back to Ruby: a wait of it
+    /// returns, and a stretch of an append that it makes with the GVL
+    /// released ends where it next looks. What Ruby's unblock function
+    /// does; it calls no Ruby, and may run on any thread.
+    pub(crate) fn interrupt(&self) {
+        // The flag, rather than a bare notification, because Ruby may
+        // call this before the thread has started to wait.
+        self.shared.lock().interrupted = true;
+        self.shared.news.notify_all();
     }
 
     /// Ends the file: the sink writes nothing more, and the encoder
@@ -1314,6 +1510,7 @@ impl Engine {
         columns: &[ColumnSpec],
         options: &Options,
         threads: usize,
+        row_group_bytes: usize,
     ) -> Result<Self, ScanError> {
         guard(|| {
             let dead = sink.dead();
@@ -1355,6 +1552,7 @@ impl Engine {
                     spliced: 0,
                     file: Some(file),
                     queued: 0,
+                    held: 0,
                     error: None,
                     stopped: false,
                     interrupted: false,
@@ -1382,7 +1580,14 @@ impl Engine {
                     }
                 }));
             }
-            let open_groups = OPEN_GROUPS.load(Ordering::Relaxed).max(1);
+            let open_groups = match OPEN_GROUPS.load(Ordering::Relaxed) {
+                0 => threads.max(FEWEST_OPEN_GROUPS),
+                most => most,
+            };
+            let open_bytes = match OPEN_BYTES.load(Ordering::Relaxed) {
+                0 => row_group_bytes.saturating_mul(3).min(MOST_OPEN_BYTES),
+                budget => budget,
+            };
             Ok(Self {
                 shared,
                 dictionary,
@@ -1393,8 +1598,14 @@ impl Engine {
                 // making at once would have nothing to do.
                 threads: threads.min(columns.len().saturating_mul(open_groups)),
                 queue_bytes: QUEUE_BYTES.load(Ordering::Relaxed).max(1),
+                long_queue_bytes: LONG_QUEUE_BYTES.load(Ordering::Relaxed),
+                long: false,
                 open_groups,
+                open_bytes,
                 inline_close: INLINE_CLOSE.load(Ordering::Relaxed),
+                small_bytes: SMALL_BYTES.load(Ordering::Relaxed),
+                gather_bytes: GATHER_BYTES.load(Ordering::Relaxed),
+                handed: 0,
                 hold: pipeline::hold(),
                 held: Duration::ZERO,
                 finished: None,
@@ -1431,14 +1642,15 @@ impl Engine {
         self.shared.spilled()
     }
 
-    /// Moves what the file has for an IO into `into`, which is empty.
-    /// Whether there was anything. `delivered` is to follow once it is
-    /// written; see `sink::Spill`.
-    pub(crate) fn take_spilled(&self, into: &mut Vec<u8>) -> bool {
+    /// Moves what the file has for an IO into `into`, which is empty:
+    /// all of it if `whole`, and else what is worth a call. Whether
+    /// there was anything. `delivered` is to follow once it is written;
+    /// see `sink::Spill`.
+    pub(crate) fn take_spilled(&self, into: &mut Vec<u8>, whole: bool) -> bool {
         self.shared
             .spill
             .as_ref()
-            .is_some_and(|spill| spill.take(into))
+            .is_some_and(|spill| spill.take(into, whole))
     }
 
     pub(crate) fn delivered(&self) {
@@ -1455,18 +1667,86 @@ impl Engine {
             .map_or(usize::MAX, |spill| spill.piece())
     }
 
-    /// Waits until there is room for the next hand-off: until fewer raw
-    /// bytes than the queue takes are waiting to be encoded, and, if the
-    /// hand-off opens a row group, until fewer row groups than may be are
-    /// waiting to go into the file. An `Ok` means the hand-off can be
-    /// made; nothing was changed either way.
-    pub(crate) fn make_room(&mut self, ruby: &Ruby) -> Result<Waited, Halt> {
-        let want = Want::Room {
-            queue: self.queue_bytes,
+    /// Says whether the rows of the next hand-off are long values: rows
+    /// whose bytes are mostly those of one column. See
+    /// `LONG_QUEUE_BYTES`.
+    pub(crate) fn expect(&mut self, long: bool) {
+        self.long = long;
+    }
+
+    /// What the next hand-off waits for; see `make_room`.
+    fn room(&self) -> Want {
+        Want::Room {
+            queue: match self.threads {
+                // A file without threads has nobody to wait for: what it
+                // has gathered is encoded by the hand-off itself.
+                0 => usize::MAX,
+                // And one thread encodes one column chunk at a time,
+                // whatever waits.
+                1 => self.queue_bytes,
+                _ if self.long => self.long_queue_bytes.max(self.queue_bytes),
+                _ => self.queue_bytes,
+            },
             opens: (!self.open).then_some(self.opened),
             most: self.open_groups,
-        };
+            fewest: FEWEST_OPEN_GROUPS,
+            budget: self.open_bytes,
+        }
+    }
+
+    /// Waits until there is room for the next hand-off: until fewer raw
+    /// bytes than the queue takes are waiting to be encoded, and, if the
+    /// hand-off opens a row group, until the row groups that are waiting
+    /// to go into the file leave room for one more. An `Ok` means the
+    /// hand-off can be made; nothing was changed either way.
+    pub(crate) fn make_room(&mut self, ruby: &Ruby) -> Result<Waited, Halt> {
+        let want = self.room();
         self.wait(ruby, want)
+    }
+
+    /// As `make_room`, for a thread that has released the GVL for the
+    /// length of an append and waits without it from the start. Whether
+    /// there is room. If not, the thread is wanted where it holds the
+    /// GVL: Ruby has an interrupt for it, the file has failed, which is
+    /// for `make_room` to find, or there are bytes to write to the IO.
+    /// Nothing was changed either way. Calls no Ruby.
+    pub(crate) fn make_room_unheld(&mut self) -> bool {
+        let want = self.room();
+        let mut state = self.shared.lock();
+        state.waiting = true;
+        let met = loop {
+            if mem::take(&mut state.interrupted) || state.error.is_some() || state.stopped {
+                break false;
+            }
+            if want.met(&state) {
+                break true;
+            }
+            if self.shared.spilled() {
+                break false;
+            }
+            state = wait(&self.shared.news, state);
+        };
+        state.waiting = false;
+        met
+    }
+
+    /// Whether a thread that has released the GVL for the length of an
+    /// append is wanted where it holds it, after a hand-off: Ruby has an
+    /// interrupt for it, or there are bytes to write to the IO. What
+    /// `Call::hand_off` looks for with the GVL held. Calls no Ruby.
+    pub(crate) fn wanted(&self) -> bool {
+        mem::take(&mut self.shared.lock().interrupted) || self.shared.spilled()
+    }
+
+    /// The failure of the file, if it has failed: what `make_room` would
+    /// find, for a caller that has nothing to wait for.
+    pub(crate) fn failure(&mut self) -> Option<ScanError> {
+        let mut state = self.shared.lock();
+        match state.error.take() {
+            Some(error) => Some(error),
+            None if state.stopped => Some(ScanError::Format(STOPPED.to_owned())),
+            None => None,
+        }
     }
 
     /// Waits until every row group that was opened is in the file. The
@@ -1602,19 +1882,45 @@ impl Engine {
             return Err(ScanError::Format(WRONG_WIDTH.to_owned()));
         };
         let mut bytes = 0usize;
+        // The columns of the row group that are written with a
+        // dictionary, as far as that is known; see `GATHER_BYTES`.
+        let mut dictionaries = 0usize;
         for (seat, job) in group.seats.iter_mut().zip(jobs) {
             if seat.actor.is_some() && seat.jobs.is_empty() {
                 group.ready += 1;
+            }
+            if seat
+                .actor
+                .as_ref()
+                .is_some_and(|actor| actor.keeps_dictionary())
+            {
+                dictionaries += 1;
             }
             bytes = bytes.saturating_add(job.bytes);
             seat.bytes = seat.bytes.saturating_add(job.bytes);
             seat.jobs.push_back(job);
         }
+        group.raw = group.raw.saturating_add(bytes);
         state.queued = state.queued.saturating_add(bytes);
+        state.held = state.held.saturating_add(bytes);
+        self.handed = self.handed.saturating_add(bytes);
         if last {
             self.open = false;
         }
-        let inline = self.threads == 0 || (closing && self.inline_close && state.live == 0);
+        // No thread for what is encoded sooner than one is started: the
+        // rows of a close, and all the rows of a file that is small so
+        // far. A file that goes on gets its threads once it is not.
+        let small = closing || self.handed <= self.small_bytes;
+        let inline = self.threads == 0 || (small && self.inline_close && state.live == 0);
+        // A file without threads that has many dictionaries in the making
+        // lets the hand-offs wait until there are some, and then encodes
+        // all that wait for a column, one column after the other, as an
+        // encoder thread does; see `GATHER_BYTES`.
+        let gathers = self.threads == 0
+            && !last
+            && !closing
+            && dictionaries >= WIDE_DICTIONARIES
+            && state.queued < self.gather_bytes;
         let start = !inline && state.idle == 0 && state.live < self.threads;
         if start {
             state.live += 1;
@@ -1627,7 +1933,7 @@ impl Engine {
         // No thread to be had for a file that has none: the rows are
         // encoded here, as if none had been asked for.
         let alone = start && !Worker::spawn(&self.shared) && self.shared.lock().live == 0;
-        if inline || alone {
+        if (inline && !gathers) || alone {
             self.shared.work(false);
             if let Some(error) = self.shared.lock().error.take() {
                 return Err(error);
@@ -1670,6 +1976,7 @@ impl Engine {
             seats,
             ready: 0,
             complete: 0,
+            raw: 0,
         })
     }
 

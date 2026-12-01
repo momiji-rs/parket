@@ -79,7 +79,7 @@ class WriteForkTest < Minitest::Test
   # a row group. The child has none, raises at its first hand-off and at
   # its close, waits for nothing, and leaves the file where it is.
   def test_a_forked_child_raises_and_leaves_the_file_of_its_parent_alone
-    with_write_tuning(handoff_rows: 4, sink_delay: 150, inline_close: true) do
+    with_write_tuning(handoff_rows: 4, sink_delay: 150, inline_close: true, small_bytes: 0) do
       writer = Parket.write(@out, schema: SCHEMA, threads: 2, row_group_rows: 4)
       writer.append_rows(ROWS)
 
@@ -103,7 +103,7 @@ class WriteForkTest < Minitest::Test
   # A child that ends in the ordinary way frees the writer it inherited,
   # which is when a writer nobody closed removes its file. Not this one.
   def test_a_child_that_exits_leaves_the_file_of_its_parent
-    with_write_tuning(handoff_rows: 4, inline_close: true) do
+    with_write_tuning(handoff_rows: 4, inline_close: true, small_bytes: 0) do
       [0, 2].each do |threads|
         writer = Parket.write(@out, schema: SCHEMA, threads:)
         writer.append_rows(ROWS)
@@ -129,7 +129,7 @@ class WriteForkTest < Minitest::Test
   # it exits and frees the writer does one byte reach them. The parent
   # completes the file.
   def test_a_forked_child_writes_nothing_to_the_file_or_the_io_of_its_parent
-    with_write_tuning(handoff_rows: 4, inline_close: true) do
+    with_write_tuning(handoff_rows: 4, inline_close: true, small_bytes: 0) do
       [0, 2].each do |threads|
         # What the two row groups of the first eight rows take in a file.
         File.open(File.join(@dir, "two.parquet"), "w") do |held|

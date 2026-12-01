@@ -78,11 +78,12 @@ class WriteInterruptTest < Minitest::Test
 
   # Runs the block with what a write needs to get to the wait +name+ and
   # stay there for +delay+ milliseconds: the options of Parket.write and
-  # the rows to append.
+  # the rows to append. The rows go to a thread from the first hand-off
+  # on, as those of a file of more than a few kilobytes do.
   def waiting_in(name, delay: LONG)
     wait = WAITS.fetch(name)
     with_write_tuning(handoff_rows: 4, sink_delay: delay, open_groups: 4, queue_bytes: 8 << 20, inline_close: true,
-                      **wait[:tuning]) do
+                      small_bytes: 0, **wait[:tuning]) do
       yield wait[:options], rows(wait[:rows]), wait[:accepted]
     end
   end
@@ -377,6 +378,101 @@ class WriteInterruptTest < Minitest::Test
     Parket.__send__(:_tuning, **previous) if previous
   end
 
+  # --- an append that never waits -----------------------------------------
+
+  # Thirty-two columns of four million Integers, which are the same
+  # Array: an append that converts for several of the tenths of a second
+  # that Ruby gives a thread at a time, and holds a few megabytes.
+  WIDE = Array.new(32) { |index| ["c#{index}", "int64 not null"] }.to_h.freeze
+
+  def integers
+    @integers ||= Array.new(4_000_000) { |index| index }
+  end
+
+  # An append that converts faster than its rows are encoded never waits,
+  # and holds the GVL for as long as it converts, as Ruby code that only
+  # computes does. Like that code it gives way when its time slice is
+  # over: it looks at what Ruby has for the thread after every hand-off,
+  # so another thread gets its turn about every tenth of a second,
+  # however long the append is.
+  def test_an_append_that_only_converts_gives_way_as_ruby_code_does
+    # Three times the columns: half a second and more of converting, on
+    # a machine that is quick.
+    schema = Array.new(3 * WIDE.size) { |index| ["c#{index}", "int64 not null"] }.to_h
+    columns = Array.new(schema.size, integers)
+    # Nothing is encoded: the append is conversion, and nothing else.
+    with_write_tuning(encode: false) do
+      ticks, elapsed, file = ticks_during do
+        Parket.write(@out, schema:, threads: 4) { |w| w.append_batch(columns) }
+      end
+
+      assert_equal integers.size, file.num_rows
+      skip "the append took #{(elapsed * 1000).round} ms: too short to tell" if elapsed < 0.3
+      # As many turns as beside Ruby code that computes for as long: one
+      # for every time slice that is over, on a machine that has nothing
+      # else to do, and fewer where other threads want theirs. Half as
+      # many would be an append that looks half as often; one that never
+      # looks leaves the other thread none.
+      busy, = ticks_during do
+        until_then = now + elapsed
+        count = 0
+        count += 1 while now < until_then
+      end
+
+      assert_operator (2 * ticks) + 2, :>=, busy,
+                      "#{ticks} turns in #{(elapsed * 1000).round} ms, and #{busy} beside a loop in Ruby of that length"
+      assert_operator ticks, :>=, 1
+    end
+  end
+
+  # And like that code it can be interrupted: an exception raised in the
+  # thread ends the append at its next hand-off, with the rows before
+  # that appended, and the writer goes on from there to the file an
+  # undisturbed writer makes.
+  def test_an_append_that_only_converts_can_be_interrupted_and_gone_on_with
+    columns = Array.new(WIDE.size, integers)
+    Parket.write(@out, schema: WIDE) { |w| w.append_batch(columns) }
+    undisturbed = Digest::SHA256.file(@out).hexdigest
+    File.delete(@out)
+    writer = Parket.write(@out, schema: WIDE)
+    thread = Thread.new { writer.append_batch(columns) }
+    thread.report_on_exception = false
+    # This thread gets its turn when the time slice of the other is over.
+    sleep 0.02
+    started = now
+    thread.raise(Halt, "enough")
+
+    assert_raises(Halt) { thread.value }
+    assert_operator now - started, :<, PROMPT
+    appended = writer.num_rows
+    skip "the append was over before it could be interrupted" if appended == integers.size
+
+    assert_operator appended, :>, 0
+    refute_predicate writer, :closed?
+    rest = integers.drop(appended)
+    writer.append_batch(Array.new(WIDE.size, rest))
+    file = writer.close
+
+    assert_equal integers.size, file.num_rows
+    assert_equal undisturbed, Digest::SHA256.file(@out).hexdigest
+  end
+
+  def test_a_timeout_ends_an_append_that_only_converts
+    columns = Array.new(WIDE.size, integers)
+    started = now
+    with_write_tuning(encode: false) do
+      # Three of them: a machine that is quick enough converts one in less.
+      Timeout.timeout(0.05) { Parket.write(@out, schema: WIDE) { |w| 3.times { w.append_batch(columns) } } }
+    rescue Timeout::Error
+      # The timeout is raised when its thread gets a turn, a time slice
+      # after it was due at the latest.
+      assert_operator now - started, :<, 0.05 + PROMPT
+      assert_empty files
+    else
+      skip "the append was over before its time was"
+    end
+  end
+
   # --- signals, and the end of the process -------------------------------
 
   # ARGV: the file to write. The main thread writes; signals are for it.
@@ -387,7 +483,9 @@ class WriteInterruptTest < Minitest::Test
     SCHEMA = { id: "int64 not null", name: :string }.freeze
     ROWS = Array.new(40) { |index| [index, "name-#{index}"] }
 
-    def tune(**settings) = Parket.__send__(:_write_tuning, handoff_rows: 4, queue_bytes: 1, inline_close: true, **settings)
+    def tune(**settings)
+      Parket.__send__(:_write_tuning, handoff_rows: 4, queue_bytes: 1, inline_close: true, small_bytes: 0, **settings)
+    end
     def workers = Parket.__send__(:_live_workers)
     def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     def write = Parket.write(OUT, schema: SCHEMA, threads: 1, row_group_rows: 4) { |w| w.append_rows(ROWS) }
@@ -471,7 +569,7 @@ class WriteInterruptTest < Minitest::Test
     def workers = Parket.__send__(:_live_workers)
     def left = Dir.children(File.dirname(OUT)).size
 
-    Parket.__send__(:_write_tuning, handoff_rows: 4, sink_delay: 3000, inline_close: true)
+    Parket.__send__(:_write_tuning, handoff_rows: 4, sink_delay: 3000, inline_close: true, small_bytes: 0)
     write = proc { Parket.write(OUT, schema: SCHEMA, threads: 4, row_group_rows: 4) { |w| w.append_rows(ROWS) } }
 
     waiting = lambda do

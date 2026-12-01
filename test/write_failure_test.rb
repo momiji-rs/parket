@@ -362,7 +362,8 @@ class WriteFailureTest < Minitest::Test
   # longer than it lives.
   def test_a_writer_of_an_io_that_is_collected_calls_nothing
     kept = Small.new(1 << 30)
-    with_tuning(handoff_rows: 4, grid_rows: 1) do
+    # A call of `write` for every row group: for every byte there is.
+    with_tuning(handoff_rows: 4, grid_rows: 1, drain_bytes: 1) do
       Thread.new do
         writer = Parket.write(kept, schema: SCHEMA, row_group_rows: 4, threads: 0)
         writer.append_rows(ROWS)

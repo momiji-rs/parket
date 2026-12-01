@@ -442,12 +442,13 @@ module Parket
     # Anything else with +write+ (a pipe, a socket, a StringIO, an object
     # of your own) is put in binary mode if it has +binmode+, and then
     # given the file by calls of +write+ on the thread that appends, each
-    # with a binary String: whole row groups while they are small, and
-    # four to eight megabytes at a time of what is larger. A +write+ that
-    # returns fewer bytes than it was given is called again with what is
-    # left, in pieces of about twice what it took; one that returns 0 or
-    # no Integer raises Parket::Error; what it raises itself is raised as
-    # it is. Whatever the IO held before is still there: start it empty.
+    # with a binary String of four to eight megabytes, and at the close
+    # one with what is left and the footer: a file of less than four
+    # megabytes is one call. A +write+ that returns fewer bytes than it
+    # was given is called again with what is left, in pieces of about
+    # twice what it took; one that returns 0 or no Integer raises
+    # Parket::Error; what it raises itself is raised as it is. Whatever
+    # the IO held before is still there: start it empty.
     #
     # Every option is checked, and the destination opened, before the
     # block runs: a bad option raises ArgumentError or TypeError and

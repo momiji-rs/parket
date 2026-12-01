@@ -20,7 +20,7 @@ use std::{
     os::fd::RawFd,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         OnceLock,
     },
 };
@@ -34,10 +34,11 @@ use parquet::{arrow::parquet_to_arrow_schema, file::metadata::ParquetMetaData};
 
 use crate::{
     error::{
-        check_stack, guard, to_rb, ScanError, CLOSED_ERROR, ERROR, STACK_HEADROOM,
+        self, check_stack, guard, to_rb, ScanError, CLOSED_ERROR, ERROR, STACK_HEADROOM,
         UNSUPPORTED_ERROR, WRITER_ABORTED, WRITER_CLOSED, WRITER_IN_USE,
     },
     ffi::{self, ID, VALUE},
+    gvl::{self, Blocking},
     meta,
     source::SourcePath,
 };
@@ -61,6 +62,7 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     // How a BigDecimal is read goes by the bigdecimal that is loaded,
     // until a test or a benchmark says otherwise.
     engine::set_decimal_route(cell::init(ruby)?);
+    batch::init(ruby);
     // Set once: the extension is loaded once.
     let _ = WRITE.set(ffi::intern(ruby, "write"));
     let class = module.define_class("Writer", ruby.class_object())?;
@@ -170,6 +172,12 @@ const BREACHED: &str = "RuntimeError: a continuation left a call of the writer u
 /// a continuation: how much of the bytes the IO has, nobody knows.
 const LEFT: &str = "RuntimeError: a continuation left a write to the IO unfinished";
 
+/// What a writer says it failed with when an append of buffers that was
+/// made with the GVL released was left by a continuation in the middle
+/// of its batch: the rows of the batch are neither in the file nor out
+/// of it, and nothing is left that could take the append up again.
+const LEFT_BATCH: &str = "RuntimeError: a continuation left an append of buffers unfinished";
+
 /// Everything of a writer that an append, a close or an abort changes.
 struct Core {
     columns: Vec<Column>,
@@ -228,6 +236,9 @@ struct Core {
     /// The key-value metadata that a close under way is to write, here
     /// for the same reason as `outgoing`.
     pairs: Vec<(String, String)>,
+    /// What an append of a batch keeps while it lasts, here for the
+    /// same reason again; see `batch::Scratch`.
+    batch: batch::Scratch,
     /// What `close` reports, from when the footer is written until the
     /// file is where it goes.
     sealed: Option<Summary>,
@@ -245,6 +256,18 @@ impl Core {
         })
     }
 
+    /// Whether the rows the builders hold are long values: whether one
+    /// column has half the bytes of a hand-off that is due by its bytes,
+    /// or more. See `engine::LONG_QUEUE_BYTES`.
+    fn long(&self) -> bool {
+        let most = self
+            .columns
+            .iter()
+            .map(|column| column.builder.raw_bytes(self.pending))
+            .max();
+        most.is_some_and(|bytes| bytes >= self.limits.handoff_bytes / 2)
+    }
+
     fn heap_bytes(&self) -> usize {
         self.columns
             .iter()
@@ -252,6 +275,7 @@ impl Core {
             .sum::<usize>()
             + self.found.capacity() * size_of::<u32>()
             + self.outgoing.capacity()
+            + self.batch.heap_bytes()
     }
 
     /// The engine of an open writer, in the process that opened it.
@@ -355,10 +379,10 @@ impl Core {
         }))
     }
 
-    /// Moves what the file has for its IO into `outgoing`, and returns
-    /// the most bytes the IO is given at once; `None` if there is
-    /// nothing, as for every file that goes to no IO.
-    fn take_spilled(&mut self) -> Result<Option<usize>, Fault> {
+    /// Moves what the file has for its IO into `outgoing`, all of it if
+    /// `whole`, and returns the most bytes the IO is given at once;
+    /// `None` if there is nothing, as for every file that goes to no IO.
+    fn take_spilled(&mut self, whole: bool) -> Result<Option<usize>, Fault> {
         let Some(engine) = self.engine.as_ref() else {
             return Err(ScanError::Format(NO_ENGINE.to_owned()).into());
         };
@@ -367,7 +391,7 @@ impl Core {
         }
         self.outgoing.clear();
         Ok(engine
-            .take_spilled(&mut self.outgoing)
+            .take_spilled(&mut self.outgoing, whole)
             .then(|| engine.piece().max(1)))
     }
 
@@ -400,6 +424,7 @@ impl Core {
         self.outgoing = Vec::new();
         self.draining = false;
         self.pairs = Vec::new();
+        self.batch = batch::Scratch::default();
         self.sealed = None;
         self.end = end;
     }
@@ -462,7 +487,78 @@ pub(crate) struct Writer {
     state: AtomicU8,
     /// Counts the calls that have ended; see `Call`.
     epoch: Cell<u64>,
-    core: RefCell<Core>,
+    /// Whether the thread that appends may be at work on `core` with the
+    /// GVL released; see `Call::unheld`, and `Drop` for what it is for.
+    adrift: AtomicBool,
+    /// Dropped by hand: see `Drop`.
+    core: ManuallyDrop<RefCell<Core>>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // A process that was forked while the thread that appends was at
+        // work on `core` with the GVL released has `core` as it was at
+        // that instant: a vector may be between two of the assignments
+        // that move it, and what it says it owns may not be its own to
+        // free. The thread does not exist here, and nothing will ever
+        // put `core` right, so it is left as it is, and its memory with
+        // it. The file is the parent's in any case: nothing of it is
+        // removed or written here.
+        if self.adrift.load(Ordering::Acquire) && !self.switch.ours() {
+            return;
+        }
+        // SAFETY: dropped here and nowhere else, once.
+        unsafe { ManuallyDrop::drop(&mut self.core) };
+    }
+}
+
+/// A stretch of a call that the thread makes with the GVL released; see
+/// `Call::unheld`. Plain data, all of it: the frame it is in may come
+/// back by a continuation, and must have nothing to free.
+struct Stretch<'a, T> {
+    /// What Ruby's unblock function reaches the thread by.
+    switch: &'a Switch,
+    /// What `block` runs, and what it runs it on.
+    work: fn(&mut Core, &AtomicU64) -> T,
+    core: *mut Core,
+    counted: &'a AtomicU64,
+    /// What became of it.
+    outcome: Cell<Stretched<T>>,
+}
+
+/// What became of a stretch that was to be made with the GVL released.
+#[derive(Clone, Copy)]
+pub(super) enum Stretched<T> {
+    /// It was made, and came to this.
+    Done(T),
+    /// It was not begun: Ruby had an interrupt for the thread, and did
+    /// not let go of the GVL.
+    Skipped,
+    /// It was begun and never said what it came to: it panicked.
+    Lost,
+}
+
+// SAFETY: `block` is the only thing that touches `core` and `outcome`
+// while Ruby has the stretch, and Ruby calls it once, on the thread that
+// made the stretch; that thread reads `outcome` once the call has
+// returned. `unblock`, which other threads call, touches the switch
+// alone, which is made for that.
+unsafe impl<T> Sync for Stretch<'_, T> {}
+
+impl<T: Copy> Blocking for Stretch<'_, T> {
+    fn block(&self) {
+        self.outcome.set(Stretched::Lost);
+        // SAFETY: `core` is the call's for as long as it lasts, and
+        // nothing else touches it while this runs: the frame that made
+        // the stretch waits for it. Ruby runs no code between that
+        // frame's call and this one, so the frame is the one under way.
+        let outcome = (self.work)(unsafe { &mut *self.core }, self.counted);
+        self.outcome.set(Stretched::Done(outcome));
+    }
+
+    fn unblock(&self) {
+        self.switch.interrupt();
+    }
 }
 
 impl DataTypeFunctions for Writer {
@@ -497,6 +593,40 @@ impl DataTypeFunctions for Writer {
 /// when it began, and one that finds another number is stale. A frame
 /// that comes back while its call is still under way is told from the
 /// count of the returns from Ruby instead; see `returned`.
+///
+/// # What a frame of the writer may do around a call into Ruby
+///
+/// "Ruby code" is more than the methods the writer calls. Ruby looks at
+/// the interrupts of the thread whenever a call it makes returns, also
+/// a call of a method that is written in C: the `initialize` of an
+/// exception, the `to_s` of an Integer. A handler of a signal runs
+/// there, and a handler can capture a continuation. So every one of
+/// these may return twice: a method of a value, of a field or of an IO, a
+/// Hash that compares keys, the making of an exception, a look at the
+/// interrupts, and the look that follows a wait without the GVL. (That
+/// wait itself has none before it or in it: see `gvl::without_gvl`.)
+///
+/// A continuation copies the machine stack and nothing else. What a
+/// frame knows by its own variables, it knows again when it comes back;
+/// what is in the writer has gone on. Two rules follow, and every frame
+/// between a method of the writer and such a call keeps both:
+///
+/// - It owns nothing that has a destructor while the call is made. What
+///   it would have freed the first time it returns, it would free again
+///   the second. Vectors and strings that have to outlive a call into
+///   Ruby are the writer's: `Core::outgoing`, `Core::pairs`,
+///   `batch::Scratch`. What a message is made of is gone, and the
+///   message handed over, before the exception is made of it
+///   (`ffi::exception`, `ffi::row_exception`, `ffi::syserr`); an error
+///   that is a class and a message is made into its exception by the
+///   method of the writer itself, last of all, when its frames have
+///   nothing left (`ffi::raisable`). `Call` is the one exception: its
+///   destructor asks first.
+/// - When the call returns, the frame asks whether it is still the one
+///   under way, by `returned` (or by `cell::Trace::after`, inside a
+///   conversion), before it reads or writes anything of the writer. What
+///   says so is in the writer, where a continuation cannot put it back.
+///   A frame that is not raises, and its callers return what it raised.
 struct Call<'a> {
     writer: &'a Writer,
     epoch: u64,
@@ -547,6 +677,25 @@ impl Call<'_> {
         Err(Error::new(ruby.get_inner(&CLOSED_ERROR), message))
     }
 
+    /// What a continuation did to the writer while no call could act on
+    /// it is acted on by the first that can, here: a writer that was
+    /// breached (`broken`), or left in the middle of a write to its IO or
+    /// of a batch of buffers, has failed, if it was still open.
+    #[cold]
+    #[inline(never)]
+    fn left(&mut self, ruby: &Ruby, broken: bool) {
+        if !matches!(self.core.end, End::Open) {
+            return;
+        }
+        let text = match (broken, self.core.draining) {
+            (true, _) => BREACHED,
+            (false, true) => LEFT,
+            (false, false) => LEFT_BATCH,
+        };
+        self.core.discard(ruby, End::Failed(text.to_owned()));
+        self.writer.state.store(FAILED, Ordering::Release);
+    }
+
     /// Makes the rows accepted so far what `num_rows` answers.
     fn publish(&self) {
         self.writer.rows.store(self.core.rows, Ordering::Release);
@@ -554,9 +703,30 @@ impl Call<'_> {
 
     /// The exception for a value that was refused in the chunk whose
     /// first row is row `first` of the file.
-    fn refused(&self, ruby: &Ruby, bad: &Bad, first: u64) -> Error {
+    ///
+    /// An exception is made by a call into Ruby, like everything else of
+    /// Ruby's, and a call may return twice; see `Call`. So what is asked
+    /// of the value comes first, with nothing in hand, and what the
+    /// message is made of is gone again, but for the message, by the
+    /// time the exception is made of it.
+    #[cold]
+    #[inline(never)]
+    fn refused(&mut self, ruby: &Ruby, bad: &Bad, first: u64) -> Error {
         if matches!(bad.what, What::Keys | What::Identity) {
             return rows::keys_error(ruby, self, bad, first);
+        }
+        if let Some(error) = bad.plain(ruby) {
+            return error;
+        }
+        let reader = self
+            .core
+            .columns
+            .get(bad.column)
+            .map(|column| column.reader);
+        let before = self.core.returns;
+        let numeral = bad.numeral(ruby, reader);
+        if let Err(stale) = self.returned(ruby, before) {
+            return stale;
         }
         let columns = &self.core.columns;
         let column = columns
@@ -565,7 +735,8 @@ impl Call<'_> {
         let name = column
             .and_then(|_| self.writer.keys.get(bad.column))
             .map_or(ffi::NIL, |key| key.string.get());
-        bad.error(ruby, first, columns.len(), column, name)
+        let (class, message, row) = bad.message(ruby, numeral, first, columns.len(), column);
+        error::row_error(ruby, class, message, row, name)
     }
 
     /// To be called when a call that may have run Ruby code has returned,
@@ -600,15 +771,22 @@ impl Call<'_> {
     /// a conversion, with some of its columns converted and some not,
     /// whose rows are taken out again as its protect would have done; or
     /// it was a write to the IO, and then the file is lost: nobody knows
-    /// how much of it the IO was given.
+    /// how much of it the IO was given; or it was an append of buffers
+    /// with the GVL released, which was in the middle of its batch, and
+    /// the file is lost as well.
     fn stale(&mut self, ruby: &Ruby) -> Error {
         let error = Error::new(ruby.exception_runtime_error(), REENTERED);
         if self.writer.epoch.get() != self.epoch {
             self.writer.breach();
             return error;
         }
-        if self.core.draining {
-            self.core.discard(ruby, End::Failed(LEFT.to_owned()));
+        let left = match (self.core.draining, self.core.batch.under_way()) {
+            (true, _) => Some(LEFT),
+            (false, true) => Some(LEFT_BATCH),
+            (false, false) => None,
+        };
+        if let Some(left) = left {
+            self.core.discard(ruby, End::Failed(left.to_owned()));
             self.writer.state.store(FAILED, Ordering::Release);
             return error;
         }
@@ -639,7 +817,7 @@ impl Call<'_> {
             match outcome {
                 Ok(Ok(Waited::Met)) => return Ok(()),
                 Ok(Ok(Waited::Again)) => {}
-                Ok(Ok(Waited::Drain)) => self.drain(ruby)?,
+                Ok(Ok(Waited::Drain)) => self.drain(ruby, false)?,
                 Ok(Err(Halt::Raised(error))) => return Err(error),
                 Ok(Err(Halt::Failed(error))) => return Err(self.fail(ruby, error.into())),
                 Err(fault) => return Err(self.fail(ruby, fault)),
@@ -651,14 +829,16 @@ impl Call<'_> {
     /// of it to be worth a call; see `sink::Spill::due`.
     fn drain_due(&mut self, ruby: &Ruby) -> Result<(), Error> {
         match self.core.engine().map(|engine| engine.spilled()) {
-            Ok(true) => self.drain(ruby),
+            Ok(true) => self.drain(ruby, false),
             Ok(false) => Ok(()),
             Err(fault) => Err(self.fail(ruby, fault)),
         }
     }
 
-    /// Writes what the file has for its IO to the IO, all of it. Does
-    /// nothing for a file that goes to no IO.
+    /// Writes what the file has for its IO to the IO: all of it if
+    /// `whole`, which the close asks for, and else all but an end that
+    /// is not worth a call; see `sink::Spill::take`. Does nothing for a
+    /// file that goes to no IO.
     ///
     /// `write` is called here, on the thread that appends, with a String
     /// of its own for every call, and for as long as it returns fewer
@@ -673,8 +853,8 @@ impl Call<'_> {
     /// fails the writer, for how much of the bytes the IO then has
     /// nobody can tell: its own exception, which goes on to the caller
     /// as it is, an interrupt, a `throw`, a count that cannot be.
-    fn drain(&mut self, ruby: &Ruby) -> Result<(), Error> {
-        let piece = match self.core.take_spilled() {
+    fn drain(&mut self, ruby: &Ruby, whole: bool) -> Result<(), Error> {
+        let piece = match self.core.take_spilled(whole) {
             Ok(Some(piece)) => piece,
             Ok(None) => return Ok(()),
             Err(fault) => return Err(self.fail(ruby, fault)),
@@ -727,6 +907,91 @@ impl Call<'_> {
         Ok(())
     }
 
+    /// Runs `work` on this thread with the GVL released, and returns
+    /// what became of it, and what Ruby raised in the thread when it had
+    /// the GVL back, if it raised: an interrupt that is to be acted on
+    /// now. `work` is given the writer's state and the count behind
+    /// `Writer#num_rows`.
+    ///
+    /// What is held, and why this is sound:
+    ///
+    /// - `work` has `core` to itself. This call holds the borrow of it
+    ///   throughout, so whatever another Ruby thread asks of the writer
+    ///   meanwhile finds it in use and raises, as it does while this
+    ///   thread waits; the accessors and the hooks of the collector read
+    ///   what is outside of `core`. `breach` ends the file through the
+    ///   engine's own lock.
+    /// - `work` calls nothing of Ruby, reads no Ruby object and
+    ///   allocates none. Its own allocations are Rust's.
+    /// - It cannot be left behind, and it is not made twice. It is not
+    ///   Ruby code, and Ruby runs none from the moment it is asked to
+    ///   let go until `work` has returned: it looks at the interrupts of
+    ///   the thread after that, and not before. Ruby's unblock function
+    ///   tells `work` through the engine that it is wanted back, and it
+    ///   says where it stopped.
+    /// - A panic in it is caught before it reaches Ruby's frames, and
+    ///   shows as a stretch that is lost.
+    /// - A process forked meanwhile gets `core` in whatever state the
+    ///   fork found it: see `Drop for Writer`.
+    ///
+    /// When the GVL is back, Ruby may run a handler of a signal before
+    /// this returns, and that may capture a continuation, which brings
+    /// this frame back later. So the frame asks whether it is still the
+    /// one under way before it looks at anything, as after every other
+    /// return from Ruby; an `Err` is that it is not. And it has nothing
+    /// to free either time: the stretch is plain data, which is why what
+    /// it comes to has to be, and what it works on is the writer's.
+    fn unheld<T: Copy>(
+        &mut self,
+        ruby: &Ruby,
+        work: fn(&mut Core, &AtomicU64) -> T,
+    ) -> Result<(Stretched<T>, Option<Error>), Error> {
+        const { assert!(!mem::needs_drop::<Stretch<'static, T>>()) };
+        let stretch = Stretch {
+            switch: &self.writer.switch,
+            work,
+            core: &raw mut **self.core,
+            counted: &self.writer.rows,
+            outcome: Cell::new(Stretched::Skipped),
+        };
+        let before = self.core.returns;
+        self.writer.adrift.store(true, Ordering::Release);
+        let raised = gvl::without_gvl(ruby, &stretch).err();
+        self.returned(ruby, before)?;
+        self.writer.adrift.store(false, Ordering::Release);
+        Ok((stretch.outcome.get(), raised))
+    }
+
+    /// What a thread does that was wanted where it holds the GVL, in
+    /// the middle of an append it makes without: raises what an encoder
+    /// thread failed with, writes to the IO what is due, and lets Ruby
+    /// act on what it has for the thread. What `wait` and `hand_off` do
+    /// between them for an append that holds the GVL.
+    fn back(&mut self, ruby: &Ruby) -> Result<(), Error> {
+        match self.core.engine().map(Engine::failure) {
+            Ok(None) => {}
+            Ok(Some(error)) => return Err(self.fail(ruby, error.into())),
+            Err(fault) => return Err(self.fail(ruby, fault)),
+        }
+        self.drain_due(ruby)?;
+        let before = self.core.returns;
+        let looked = ruby.thread_check_ints();
+        self.returned(ruby, before)?;
+        if looked.is_err() {
+            // The append ends with what Ruby raised.
+            self.core.batch.over();
+        }
+        looked
+    }
+
+    /// Tells the engine what kind of rows the next hand-off has.
+    fn expect(&mut self) {
+        let long = self.core.long();
+        if let Some(engine) = self.core.engine.as_mut() {
+            engine.expect(long);
+        }
+    }
+
     /// Hands the converted rows off, and then lets Ruby act on what it
     /// has for this thread: a signal, a `Timeout`, a `Thread#kill`, or
     /// another thread's turn.
@@ -741,6 +1006,7 @@ impl Call<'_> {
     /// rows that were handed off are in the file whatever happens next.
     fn hand_off(&mut self, ruby: &Ruby) -> Result<(), Error> {
         self.core.owed = true;
+        self.expect();
         self.wait(ruby, Engine::make_room)?;
         if let Err(fault) = self.core.hand_off(false) {
             return Err(self.fail(ruby, fault));
@@ -774,6 +1040,7 @@ impl Call<'_> {
     /// writer, whatever the IO was given.
     fn finish(&mut self, ruby: &Ruby) -> Result<(), Error> {
         if self.core.pending > 0 {
+            self.expect();
             self.wait(ruby, Engine::make_room)?;
             if let Err(fault) = self.core.hand_off(true) {
                 return Err(self.fail(ruby, fault));
@@ -791,15 +1058,19 @@ impl Call<'_> {
             self.core.group_bytes = 0;
         }
         self.wait(ruby, Engine::await_groups)?;
-        // An IO gets what is left of the row groups, and then the
-        // footer, and the footer only once it was written whole: a file
-        // that fails here has none.
-        self.drain(ruby)?;
+        // An IO gets what is left of the row groups together with the
+        // footer, in one call if they are few: a file of less than a
+        // call's worth is one call. They go first only where they are a
+        // call's worth by themselves, so that the footer, which no
+        // encoder thread waits to write, comes on top of no more than
+        // that. And the footer is given only once it was written whole:
+        // a file that fails here has none.
+        self.drain_due(ruby)?;
         let pairs = mem::take(&mut self.core.pairs);
         if let Err(fault) = self.core.seal(ruby, pairs) {
             return Err(self.fail(ruby, fault));
         }
-        self.drain(ruby)?;
+        self.drain(ruby, true)?;
         let late = match self.core.publish() {
             Ok(late) => late,
             Err(fault) => return Err(self.fail(ruby, fault)),
@@ -849,17 +1120,38 @@ impl Call<'_> {
             }
             Fault::Failed(failure) => failure,
         };
-        let what = match &failure {
-            ScanError::Os { errno, .. } => std::io::Error::from_raw_os_error(*errno).to_string(),
-            ScanError::Format(message) | ScanError::Unsupported(message) => message.clone(),
-            ScanError::Io(message) => message.clone(),
-            ScanError::Closed | ScanError::Forked { .. } => String::new(),
-        };
         let failure = match &self.core.path {
             Some(path) => failure.with_path(path),
             None => failure,
         };
-        let error = to_rb(ruby, failure);
+        let (error, what) = match failure {
+            // The exception of a system error is made by a call into
+            // Ruby, here and now, and a call may return twice: what the
+            // failure holds is handed over, and nothing else is in hand
+            // yet. And this frame asks whether it is still the one under
+            // way before it does to the writer what follows.
+            ScanError::Os { errno, path } => {
+                let before = self.core.returns;
+                let error = ffi::syserr(ruby, errno, path);
+                if let Err(stale) = self.returned(ruby, before) {
+                    return stale;
+                }
+                let what = std::io::Error::from_raw_os_error(errno).to_string();
+                (error, what)
+            }
+            // Every other is a class and a message until it is raised.
+            failure => {
+                let what = match &failure {
+                    ScanError::Format(message)
+                    | ScanError::Unsupported(message)
+                    | ScanError::Io(message) => message.clone(),
+                    ScanError::Os { .. } | ScanError::Closed | ScanError::Forked { .. } => {
+                        String::new()
+                    }
+                };
+                (to_rb(ruby, failure), what)
+            }
+        };
         // SAFETY: the names are copied before any other call into Ruby.
         let class = match error.error_type() {
             ErrorType::Error(class, _) => unsafe { class.name() }.into_owned(),
@@ -892,9 +1184,37 @@ fn miscounted(ruby: &Ruby, io: VALUE, count: VALUE, length: usize) -> Error {
     )
 }
 
+/// Why a writer was not opened: an error that is a class and a message,
+/// or a failure that the exception is yet to be made of. Ruby makes the
+/// exception of a system error by a call, and a call may return twice,
+/// so it is made by the method that was called, once the frames that
+/// were opening the file have returned and have nothing left to free;
+/// see `Call`.
+enum Unopened {
+    Raised(Error),
+    Failed(ScanError),
+}
+
+impl From<Error> for Unopened {
+    fn from(error: Error) -> Self {
+        Self::Raised(error)
+    }
+}
+
+impl Unopened {
+    /// The exception, for the method that was called to raise. To be
+    /// called with nothing else in hand.
+    fn raise(self, ruby: &Ruby) -> Error {
+        match self {
+            Self::Raised(error) => ffi::raisable(ruby, error),
+            Self::Failed(failure) => ffi::raisable(ruby, to_rb(ruby, failure)),
+        }
+    }
+}
+
 /// What a File is refused as a destination with.
-fn refused(ruby: &Ruby, refused: Refused) -> Error {
-    match refused {
+fn refused(ruby: &Ruby, refused: Refused) -> Unopened {
+    Unopened::Raised(match refused {
         Refused::ReadOnly => Error::new(ruby.exception_io_error(), "not opened for writing"),
         Refused::Holds(bytes) => Error::new(
             ruby.exception_arg_error(),
@@ -910,8 +1230,8 @@ fn refused(ruby: &Ruby, refused: Refused) -> Error {
                  file: rewind and truncate it, or pass a path"
             ),
         ),
-        Refused::Os(error) => to_rb(ruby, error.into()),
-    }
+        Refused::Os(error) => return Unopened::Failed(error.into()),
+    })
 }
 
 impl Writer {
@@ -957,6 +1277,7 @@ impl Writer {
             (statistics, dictionary, delta),
             threads,
         )
+        .map_err(|unopened| unopened.raise(ruby))
     }
 
     /// `Parket::Writer._open_file`: starts a file in the File that the
@@ -988,6 +1309,7 @@ impl Writer {
             (statistics, dictionary, delta),
             threads,
         )
+        .map_err(|unopened| unopened.raise(ruby))
     }
 
     /// `Parket::Writer._open_io`: starts a file that is written to `io`
@@ -1018,7 +1340,8 @@ impl Writer {
             (row_group_rows, row_group_bytes),
             (statistics, dictionary, delta),
             threads,
-        );
+        )
+        .map_err(|unopened| unopened.raise(ruby));
         // Until the writer holds it, this frame does.
         ffi::keep_alive(&io.as_raw());
         writer
@@ -1039,7 +1362,7 @@ impl Writer {
         (row_group_rows, row_group_bytes): (usize, usize),
         (statistics, dictionary, delta): (bool, Option<bool>, bool),
         threads: usize,
-    ) -> Result<Obj<Self>, Error> {
+    ) -> Result<Obj<Self>, Unopened> {
         check_stack(ruby, STACK_HEADROOM)?;
         let specs = schema::columns(ruby, schema)?;
         // An Integer, as `lib/parket/writer.rb` has checked: read as one,
@@ -1054,7 +1377,7 @@ impl Writer {
         });
         let options = Options::new(&compression, level, statistics, dictionary, delta)
             .map_err(|message| Error::new(ruby.exception_arg_error(), message))?;
-        let plan = guard(|| schema::plan(&specs)).map_err(|error| to_rb(ruby, error))?;
+        let plan = guard(|| schema::plan(&specs)).map_err(Unopened::Failed)?;
         let mut limits = Limits::current(row_group_rows, row_group_bytes);
         // Every column gets its builder, and then its reader. A column
         // without one is of a type that has a place in a file, and that
@@ -1067,7 +1390,7 @@ impl Writer {
                 Some(reader) => reader,
                 None if limits.buffers_only && packed.is_some() => Reader::Unread,
                 None => {
-                    return Err(Error::new(
+                    return Err(Unopened::Raised(Error::new(
                         ruby.get_inner(&UNSUPPORTED_ERROR),
                         format!(
                             "column {:?}: {:?}: parket cannot write {} columns",
@@ -1075,7 +1398,7 @@ impl Writer {
                             spec.type_text(),
                             spec.kind.to_string().split('(').next().unwrap_or_default(),
                         ),
-                    ));
+                    )));
                 }
             };
             columns.push(Column {
@@ -1092,7 +1415,7 @@ impl Writer {
         let (sink, stage, path, io, consumes) = match destination {
             Destination::Path(path) => {
                 let (stage, file) = Stage::create(&path.bytes)
-                    .map_err(|error| to_rb(ruby, ScanError::from(error).with_path(&path)))?;
+                    .map_err(|error| Unopened::Failed(ScanError::from(error).with_path(&path)))?;
                 (Sink::stage(file), Some(stage), Some(path), ffi::NIL, false)
             }
             Destination::File(fd) => {
@@ -1104,8 +1427,15 @@ impl Writer {
                 (Sink::spill(most, due), None, None, io, consumes)
             }
         };
-        let engine = Engine::open(sink, &plan, &specs, &options, threads)
-            .map_err(|error| to_rb(ruby, error))?;
+        let engine = Engine::open(
+            sink,
+            &plan,
+            &specs,
+            &options,
+            threads,
+            limits.row_group_bytes,
+        )
+        .map_err(Unopened::Failed)?;
         let writer = ruby.obj_wrap(Self {
             keys: specs
                 .iter()
@@ -1121,7 +1451,8 @@ impl Writer {
             rows: AtomicU64::new(0),
             state: AtomicU8::new(OPEN),
             epoch: Cell::new(0),
-            core: RefCell::new(Core {
+            adrift: AtomicBool::new(false),
+            core: ManuallyDrop::new(RefCell::new(Core {
                 columns,
                 limits,
                 pending: 0,
@@ -1142,9 +1473,10 @@ impl Writer {
                 outgoing: Vec::new(),
                 draining: false,
                 pairs: Vec::new(),
+                batch: batch::Scratch::default(),
                 sealed: None,
                 end: End::Open,
-            }),
+            })),
         });
         if let Err(error) = writer.keep_keys(ruby, &specs) {
             // A writer that cannot be handed out is over, and gives up
@@ -1154,7 +1486,7 @@ impl Writer {
             }
             writer.state.store(ABORTED, Ordering::Release);
             ffi::keep_alive(&writer.as_raw());
-            return Err(error);
+            return Err(error.into());
         }
         Ok(writer)
     }
@@ -1172,30 +1504,38 @@ impl Writer {
     }
 
     /// The writer for the length of one call that changes it.
+    ///
+    /// Made where it is called, with what is rare out of line: `<<` goes
+    /// through here once for every row, and a `Call` that is returned
+    /// from a function of its own is copied on the way.
+    #[inline(always)]
     fn enter(&self, ruby: &Ruby) -> Result<Call<'_>, Error> {
         let broken = self.state.load(Ordering::Acquire) == BROKEN;
-        match self.core.try_borrow_mut() {
-            Ok(core) => {
-                let mut call = Call {
-                    writer: self,
-                    epoch: self.epoch.get(),
-                    core: ManuallyDrop::new(core),
-                };
-                // What a continuation did to the writer while no call
-                // could act on it is acted on by the first that can.
-                if (broken || call.core.draining) && matches!(call.core.end, End::Open) {
-                    let text = if broken { BREACHED } else { LEFT };
-                    call.core.discard(ruby, End::Failed(text.to_owned()));
-                    self.state.store(FAILED, Ordering::Release);
-                }
-                Ok(call)
-            }
-            Err(_) if broken => Err(Error::new(
+        let Ok(core) = self.core.try_borrow_mut() else {
+            return Err(Self::in_use(ruby, broken));
+        };
+        let mut call = Call {
+            writer: self,
+            epoch: self.epoch.get(),
+            core: ManuallyDrop::new(core),
+        };
+        if broken || call.core.draining || call.core.batch.under_way() {
+            call.left(ruby, broken);
+        }
+        Ok(call)
+    }
+
+    /// What a call fails with that finds another one under way.
+    #[cold]
+    #[inline(never)]
+    fn in_use(ruby: &Ruby, broken: bool) -> Error {
+        if broken {
+            return Error::new(
                 ruby.get_inner(&CLOSED_ERROR),
                 format!("writer failed: {BREACHED}"),
-            )),
-            Err(_) => Err(Error::new(ruby.get_inner(&ERROR), WRITER_IN_USE)),
+            );
         }
+        Error::new(ruby.get_inner(&ERROR), WRITER_IN_USE)
     }
 
     /// Gives the file up from a frame that has no right to the writer:
@@ -1239,6 +1579,7 @@ impl Writer {
     /// only, and an instance is only ever made around a writer. Whether
     /// that is what `rb_self` is is asked all the same, and anything else
     /// raises the TypeError it would raise from magnus.
+    #[inline(always)]
     fn of<'a>(ruby: &Ruby, rb_self: &'a Value) -> Result<&'a Self, Error> {
         // SAFETY: the GVL is held, and the receiver of the method that is
         // running is alive for as long as the method runs; the reference
@@ -1255,32 +1596,66 @@ impl Writer {
         }
     }
 
+    /// One append to the writer `rb_self` is, if it is open: `append`,
+    /// for the length of which the writer is in use.
+    ///
+    /// The call is over, and nothing of it left, when this returns: what
+    /// it returns is all that the method that was called has in hand
+    /// when it makes the exception of an error; see `Call`.
+    #[inline(always)]
+    fn appended(
+        ruby: &Ruby,
+        rb_self: &Value,
+        append: impl FnOnce(&mut Call<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut call = Self::of(ruby, rb_self)?.enter(ruby)?;
+        call.open(ruby)?;
+        append(&mut call)
+    }
+
+    /// What an append raises for `error`, as the exception itself; see
+    /// `ffi::raisable`. Out of line: an append that goes well, which
+    /// `<<` is a million times over, has none of this in its way.
+    #[cold]
+    #[inline(never)]
+    fn raised(ruby: &Ruby, error: Error) -> Error {
+        ffi::raisable(ruby, error)
+    }
+
     /// `writer << row`: one row, an Array of its values in the order of
     /// the schema or a Hash of them by the names of the columns. Either
     /// the row is appended or the writer is as it was.
     fn push(ruby: &Ruby, rb_self: Value, row: Value) -> Result<Value, Error> {
-        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
-        call.open(ruby)?;
-        rows::push(ruby, &mut call, row.as_raw())?;
-        Ok(rb_self)
+        match Self::appended(ruby, &rb_self, |call| rows::push(ruby, call, row.as_raw())) {
+            Ok(()) => Ok(rb_self),
+            Err(error) => Err(Self::raised(ruby, error)),
+        }
     }
 
     /// `writer.append_rows(rows)`: an Array of such rows.
     fn append_rows(ruby: &Ruby, rb_self: Value, rows: Value) -> Result<Value, Error> {
-        check_stack(ruby, STACK_HEADROOM)?;
-        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
-        call.open(ruby)?;
-        rows::append_rows(ruby, &mut call, rows.as_raw())?;
-        Ok(rb_self)
+        let appended = check_stack(ruby, STACK_HEADROOM).and_then(|()| {
+            Self::appended(ruby, &rb_self, |call| {
+                rows::append_rows(ruby, call, rows.as_raw())
+            })
+        });
+        match appended {
+            Ok(()) => Ok(rb_self),
+            Err(error) => Err(Self::raised(ruby, error)),
+        }
     }
 
     /// `writer.append_batch(columns)`: whole columns of one length.
     fn append_batch(ruby: &Ruby, rb_self: Value, columns: Value) -> Result<Value, Error> {
-        check_stack(ruby, STACK_HEADROOM)?;
-        let mut call = Self::of(ruby, &rb_self)?.enter(ruby)?;
-        call.open(ruby)?;
-        batch::append_batch(ruby, &mut call, columns.as_raw())?;
-        Ok(rb_self)
+        let appended = check_stack(ruby, STACK_HEADROOM).and_then(|()| {
+            Self::appended(ruby, &rb_self, |call| {
+                batch::append_batch(ruby, call, columns.as_raw())
+            })
+        });
+        match appended {
+            Ok(()) => Ok(rb_self),
+            Err(error) => Err(Self::raised(ruby, error)),
+        }
     }
 
     /// `Writer#_close`: completes the file and returns its rows, its row
@@ -1292,6 +1667,19 @@ impl Writer {
         rb_self: &Self,
         pairs: Vec<(String, String)>,
     ) -> Result<(u64, usize, u64), Error> {
+        // The pairs go with the call: this frame has nothing but the
+        // error by the time it makes the exception of it.
+        rb_self
+            .closed(ruby, pairs)
+            .map_err(|error| ffi::raisable(ruby, error))
+    }
+
+    fn closed(
+        &self,
+        ruby: &Ruby,
+        pairs: Vec<(String, String)>,
+    ) -> Result<(u64, usize, u64), Error> {
+        let rb_self = self;
         check_stack(ruby, STACK_HEADROOM)?;
         let mut call = rb_self.enter(ruby)?;
         if matches!(call.core.end, End::Open) {
@@ -1315,6 +1703,13 @@ impl Writer {
     /// destination, and what was there stays. On a writer that is not
     /// open any more this does nothing.
     fn abort(ruby: &Ruby, rb_self: &Self) -> Result<(), Error> {
+        rb_self
+            .aborted(ruby)
+            .map_err(|error| ffi::raisable(ruby, error))
+    }
+
+    fn aborted(&self, ruby: &Ruby) -> Result<(), Error> {
+        let rb_self = self;
         check_stack(ruby, STACK_HEADROOM)?;
         let mut call = match rb_self.enter(ruby) {
             Ok(call) => call,
@@ -1351,6 +1746,13 @@ impl Writer {
     /// as `Reader#_row_groups` returns those of a file it opened, made of
     /// what the footer was written from.
     fn row_groups(ruby: &Ruby, rb_self: &Self) -> Result<Value, Error> {
+        rb_self
+            .groups(ruby)
+            .map_err(|error| ffi::raisable(ruby, error))
+    }
+
+    fn groups(&self, ruby: &Ruby) -> Result<Value, Error> {
+        let rb_self = self;
         check_stack(ruby, STACK_HEADROOM)?;
         let Ok(core) = rb_self.core.try_borrow() else {
             return Err(Error::new(ruby.get_inner(&ERROR), WRITER_IN_USE));

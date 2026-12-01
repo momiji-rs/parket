@@ -1,22 +1,27 @@
 //! `Writer#append_batch`: whole columns, each an Array of values or a
 //! `Parket::Buffer` of them packed.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    ptr,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use magnus::{
     prelude::*,
     rb_sys::{protect, AsRawValue},
-    Error, RClass, RModule, Ruby,
+    Error, RClass, RHash, RModule, Ruby, TryConvert, Value,
 };
 
 use crate::ffi::{self, Bytes, Slots, VALUE};
 
+use crate::error::ScanError;
+
 use super::{
     cell::{Bad, Filled, Packed, Source, Trace, What},
-    column::{ColumnBuilder, Values},
-    rows::append,
+    column::{ColumnBuilder, NoMemory, Values},
+    rows::{append, no_memory, Converted},
     schema::{Kind, Unit},
-    Call,
+    Call, Column, Core, Fault, Stretched,
 };
 
 /// What the elements of a `Parket::Buffer` are: `Parket::Buffer#type`.
@@ -216,6 +221,55 @@ enum Given {
     Other,
 }
 
+/// What an append of a batch keeps for as long as it lasts: what its
+/// columns were given as, and, of a batch that is appended with the GVL
+/// released, where their bytes are and how far the append has got.
+///
+/// It is in the writer, and not in the frames of the append. Those
+/// frames call Ruby, and Ruby may return from a call twice: a
+/// continuation puts the frames it was captured in back on the stack as
+/// they were, and a frame that came back finds that the writer has gone
+/// on without it, raises, and is unwound. Had it owned a vector, the
+/// vector would be freed once for each time the frame returns. What is
+/// here is freed with the writer, and read by the frame that is under
+/// way and by no other; see `Call`.
+#[derive(Default)]
+pub(super) struct Scratch {
+    /// One for every column, by `gather`.
+    givens: Vec<Given>,
+    /// One for every column, by `pin`.
+    spans: Vec<Span>,
+    /// The rows of the batch, and how many of them are appended.
+    total: usize,
+    done: usize,
+    /// What the sink or the encoder failed with while the batch was
+    /// appended with the GVL released, until the thread that appends
+    /// has the GVL again and takes it to raise it.
+    fault: Option<Fault>,
+    /// Whether an append with the GVL released is under way: from when
+    /// it begins until it is over, by its last row, by an error or by an
+    /// interrupt. It still is when the frame that made it is gone, which
+    /// is how a frame that a continuation brought back, or the next
+    /// call, learns that it was left in the middle of its batch.
+    under_way: bool,
+}
+
+impl Scratch {
+    pub(super) fn under_way(&self) -> bool {
+        self.under_way
+    }
+
+    /// Says that the append with the GVL released is over; see
+    /// `under_way`.
+    pub(super) fn over(&mut self) {
+        self.under_way = false;
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.givens.capacity() * size_of::<Given>() + self.spans.capacity() * size_of::<Span>()
+    }
+}
+
 /// The slots a column takes in the Array `gather` makes: an Array of
 /// values or the String of packed ones, then the validity of a buffer,
 /// then its field.
@@ -258,17 +312,28 @@ pub(super) fn append_batch(ruby: &Ruby, call: &mut Call<'_>, columns: VALUE) -> 
     // Columns that are all Arrays are read from where they are. One
     // that is not is a buffer, or nothing the writer takes: what the
     // columns hold is then gathered in an Array of the writer's own.
-    let (source, stride, total) = if arrays {
-        (table, 1, lengths(ruby, call, table, None)?)
+    //
+    // What is found out about the columns on the way is kept in the
+    // writer (`Scratch`), and not here: this frame, like every frame of
+    // an append, owns nothing that would have to be freed.
+    let (source, stride, total, released) = if arrays {
+        (table, 1, lengths(ruby, call, table, false)?, false)
     } else {
-        let (gathered, givens) = gather(ruby, call, table)?;
-        (gathered, SLOTS, lengths(ruby, call, table, Some(&givens))?)
+        let gathered = gather(ruby, call, table)?;
+        let total = lengths(ruby, call, table, true)?;
+        // SAFETY: `gathered` is the Array `gather` made of these columns.
+        let released = unsafe { pin(call.core(), gathered) };
+        (gathered, SLOTS, total, released)
     };
-    let outcome = append(ruby, call, total, usize::MAX, |start| Columns {
-        columns: source,
-        stride,
-        start,
-    });
+    let outcome = if released {
+        append_pinned(ruby, call, total)
+    } else {
+        append(ruby, call, total, usize::MAX, |start| Columns {
+            columns: source,
+            stride,
+            start,
+        })
+    };
     // Of a Hash, and of a batch with a buffer, this frame is all that
     // holds the Array the columns are read from.
     ffi::keep_alive(&table);
@@ -277,15 +342,11 @@ pub(super) fn append_batch(ruby: &Ruby, call: &mut Call<'_>, columns: VALUE) -> 
 }
 
 /// How many rows the columns of `table` have: the same number each, or
-/// ArgumentError. `givens` says what each column was found to be, where
-/// that was looked at; without it every column is an Array.
-fn lengths(
-    ruby: &Ruby,
-    call: &Call<'_>,
-    table: VALUE,
-    givens: Option<&[Given]>,
-) -> Result<usize, Error> {
+/// ArgumentError. `gathered` says that `gather` has found out what each
+/// column was given as; otherwise every column is an Array.
+fn lengths(ruby: &Ruby, call: &Call<'_>, table: VALUE, gathered: bool) -> Result<usize, Error> {
     let width = call.core.width();
+    let givens = gathered.then_some(&call.core.batch.givens);
     let mut total = 0;
     for index in 0..width {
         let length = match givens.map(|givens| givens.get(index)) {
@@ -330,11 +391,14 @@ fn lengths(
 /// what is appended: the bytes of a buffer are looked at where they are
 /// copied, a chunk at a time, and found there whatever is done meanwhile
 /// to the buffer, or to the Array or the Hash it came in.
-fn gather(ruby: &Ruby, call: &Call<'_>, table: VALUE) -> Result<(VALUE, Vec<Given>), Error> {
+fn gather(ruby: &Ruby, call: &mut Call<'_>, table: VALUE) -> Result<VALUE, Error> {
     let width = call.core.width();
     let class = buffer_class(ruby)?;
     let gathered = ffi::hidden_ary(ruby)?;
-    let mut givens = vec![Given::Other; width];
+    // In the writer: see `Scratch`.
+    let givens = &mut call.core().batch.givens;
+    givens.clear();
+    givens.resize(width, Given::Other);
     let seen = givens.as_mut_ptr();
     // SAFETY: `ruby` proves the GVL is held and the calls run under
     // protect, in a closure that captures VALUEs, a number and a pointer
@@ -377,7 +441,7 @@ fn gather(ruby: &Ruby, call: &Call<'_>, table: VALUE) -> Result<(VALUE, Vec<Give
         }
         ffi::NIL
     })?;
-    for (index, given) in givens.iter().enumerate() {
+    for (index, given) in call.core.batch.givens.iter().enumerate() {
         let Some(column) = call.core.columns.get(index) else {
             continue;
         };
@@ -461,22 +525,28 @@ fn gather(ruby: &Ruby, call: &Call<'_>, table: VALUE) -> Result<(VALUE, Vec<Give
     // file it is of has to be of one of this column's type, by the text
     // its field prints. The buffers are those that were gathered, which
     // nothing done here can replace.
-    for (index, given) in givens.iter().enumerate() {
-        if !matches!(given, Given::Packed { field: true, .. }) {
+    for index in 0..width {
+        let given = call.core.batch.givens.get(index);
+        if !matches!(given, Some(Given::Packed { field: true, .. })) {
             continue;
         }
-        let Some(column) = call.core.columns.get(index) else {
-            continue;
-        };
         let slot = index.saturating_mul(SLOTS).saturating_add(2);
+        // A call into Ruby, which may return twice: this frame owns
+        // nothing while it is made, and asks whether it is still the one
+        // under way before it looks at the writer again.
+        let before = call.core.returns;
         // SAFETY: GVL held, under protect, and the closure captures a
         // VALUE and a number.
         let printed = protect(|| unsafe {
             let field = Slots::of(gathered).get(slot).unwrap_or(ffi::NIL);
             ffi::call0(field, "to_s")
-        })?;
+        });
+        call.returned(ruby, before)?;
+        let printed = ffi::name_text(printed?);
+        let Some(column) = call.core.columns.get(index) else {
+            continue;
+        };
         let wanted = column.spec.kind.to_string();
-        let printed = ffi::name_text(printed);
         if printed.as_deref() != Some(wanted.as_str()) {
             return Err(Error::new(
                 ruby.exception_arg_error(),
@@ -490,7 +560,57 @@ fn gather(ruby: &Ruby, call: &Call<'_>, table: VALUE) -> Result<(VALUE, Vec<Give
         }
     }
     ffi::keep_alive(&gathered);
-    Ok((gathered, givens))
+    Ok(gathered)
+}
+
+/// Where the bytes of a column that was given packed are at one moment:
+/// those of its values, and those of its validity if it has one.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    data: *const u8,
+    /// How many bytes of values there are.
+    bytes: usize,
+    /// Null for a column that has no validity.
+    bits: *const u8,
+    bit_bytes: usize,
+}
+
+// SAFETY: two addresses and two lengths, which the writer keeps for the
+// thread that appends, between the moment it has pinned what is there
+// and the end of that append; nothing else reads them.
+unsafe impl Send for Span {}
+
+impl Span {
+    /// Where the bytes of `data` and of `validity` are now; `None` if
+    /// they are not what a buffer has: a String of values, and a String
+    /// that is not empty or `nil` for the validity.
+    ///
+    /// SAFETY: GVL held; both are immediates or objects that are alive.
+    /// The span is as good as `ffi::Bytes`, until the next call into
+    /// Ruby, unless the Strings are such as `pinned` takes.
+    unsafe fn of(data: VALUE, validity: VALUE) -> Option<Self> {
+        if !ffi::is_string(data) {
+            return None;
+        }
+        let values = Bytes::of(data);
+        let (bits, bit_bytes) = if validity == ffi::NIL {
+            (ptr::null(), 0)
+        } else if ffi::is_string(validity) {
+            let marks = Bytes::of(validity);
+            if marks.as_ptr().is_null() {
+                return None;
+            }
+            (marks.as_ptr(), marks.len())
+        } else {
+            return None;
+        };
+        Some(Self {
+            data: values.as_ptr(),
+            bytes: values.len(),
+            bits,
+            bit_bytes,
+        })
+    }
 }
 
 /// Copies rows `packed.start` to `packed.start + rows` of a column that
@@ -513,14 +633,14 @@ pub(super) unsafe fn fill(
     column: usize,
     rows: usize,
 ) -> Result<Filled, Bad> {
-    let refuse = |row: usize, what: What| Bad {
-        row,
+    let refuse = |what: What| Bad {
+        row: 0,
         column,
         what,
         value: ffi::NIL,
     };
     let Some(element) = element else {
-        return Err(refuse(0, What::Mismatch));
+        return Err(refuse(What::Mismatch));
     };
     if rows == 0 {
         return Ok(Filled {
@@ -528,35 +648,54 @@ pub(super) unsafe fn fill(
             full: false,
         });
     }
-    let Some(end) = packed.start.checked_add(rows) else {
+    // Where the bytes are is read here, and they are copied before the
+    // next call into Ruby: there is none in `copy_span`.
+    let Some(span) = Span::of(packed.data, packed.validity) else {
+        return Err(refuse(What::Buffer));
+    };
+    copy_span(element, builder, &span, packed.start, column, rows)
+}
+
+/// What `fill` does, of the bytes at `span`: rows `start` to `start +
+/// rows` of them. It reads no Ruby object and calls nothing of Ruby, and
+/// so needs no GVL.
+///
+/// SAFETY: `span` is where the bytes are, and they stay there, alive and
+/// unchanged, for the length of the call; `ColumnBuilder::reserve` was
+/// called for `rows` rows since anything was appended.
+unsafe fn copy_span(
+    element: Element,
+    builder: &mut ColumnBuilder,
+    span: &Span,
+    start: usize,
+    column: usize,
+    rows: usize,
+) -> Result<Filled, Bad> {
+    let refuse = |row: usize, what: What| Bad {
+        row,
+        column,
+        what,
+        value: ffi::NIL,
+    };
+    let Some(end) = start.checked_add(rows) else {
         return Err(refuse(0, What::Buffer));
     };
-    // Where the bytes are is read here, and they are copied before the
-    // next call into Ruby: there is none in this function.
-    if !ffi::is_string(packed.data) {
-        return Err(refuse(0, What::Buffer));
-    }
-    let data = Bytes::of(packed.data);
     let width = element.width();
-    if data.len() / width < end || data.as_ptr().is_null() {
+    if span.bytes / width < end || span.data.is_null() {
         return Err(refuse(0, What::Buffer));
     }
-    let from = data.as_ptr().add(packed.start * width);
-    let bits = if packed.validity == ffi::NIL {
+    let from = span.data.add(start * width);
+    let bits = if span.bits.is_null() {
         None
-    } else if ffi::is_string(packed.validity) {
-        let validity = Bytes::of(packed.validity);
-        if validity.len() < end.div_ceil(8) || validity.as_ptr().is_null() {
-            return Err(refuse(0, What::Buffer));
-        }
-        Some(validity.as_ptr())
-    } else {
+    } else if span.bit_bytes < end.div_ceil(8) {
         return Err(refuse(0, What::Buffer));
+    } else {
+        Some(span.bits)
     };
     // Whether row `row` of the chunk has a value: the bits are in the
     // order of the rows, the first row in the lowest bit of a byte.
     let valid = |bits: *const u8, row: usize| {
-        let at = packed.start + row;
+        let at = start + row;
         (bits.add(at >> 3).read() >> (at & 7)) & 1
     };
     let held = match &builder.values {
@@ -694,6 +833,330 @@ unsafe fn widen<const N: usize>(
     Ok(())
 }
 
+/// The fewest bytes of a String whose bytes stay where they are for as
+/// long as the String is alive and unchanged.
+///
+/// The bytes of a short String are in its object, and move with it when
+/// the heap is compacted; those of a longer one are memory of their own,
+/// which no collection moves. A String can be in its object while it is
+/// no longer than the largest object Ruby makes room for (640 bytes in
+/// Ruby 3.4, its header included), and a collection that compacts may
+/// put the bytes of one that short back into its object. One that is
+/// longer cannot be.
+///
+/// Set when the extension is loaded, to four times that size as Ruby
+/// tells it, and to 4,096 at least. Until then, and where Ruby does not
+/// tell, it is the size of the page of the heap that an object is in:
+/// no object is larger than that.
+static PINNED_BYTES: AtomicUsize = AtomicUsize::new(HEAP_PAGE_BYTES);
+
+const HEAP_PAGE_BYTES: usize = 64 << 10;
+
+/// The least `PINNED_BYTES` is set to.
+const LEAST_PINNED_BYTES: usize = 4096;
+
+pub(crate) fn init(ruby: &Ruby) {
+    // `GC::INTERNAL_CONSTANTS[:RVARGC_MAX_ALLOCATE_SIZE]`: the slot of
+    // the largest object, in bytes. A Ruby that has no such constant, or
+    // another thing under it, leaves the page.
+    let largest = || -> Option<usize> {
+        let gc: RModule = ruby.class_object().const_get("GC").ok()?;
+        let constants: RHash = gc.const_get("INTERNAL_CONSTANTS").ok()?;
+        let slot: Value = constants.get(ruby.to_symbol("RVARGC_MAX_ALLOCATE_SIZE"))?;
+        usize::try_convert(slot).ok().filter(|bytes| *bytes > 0)
+    };
+    if let Some(slot) = largest() {
+        let pinned = slot.saturating_mul(4).max(LEAST_PINNED_BYTES);
+        PINNED_BYTES.store(pinned, Ordering::Relaxed);
+    }
+}
+
+/// Whether the columns of a batch can be copied with the GVL released:
+/// whether every column was given as a buffer, they hold as many bytes
+/// of values together as such an append is worth (`UNHELD_BYTES`), and
+/// the bytes of each stay where they are, alive and unchanged, until
+/// `gathered` is let go of, whatever any thread does meanwhile. If so,
+/// where they are is noted in the writer (`Scratch::spans`), for
+/// `Core::copy_apart`. `gathered` is what `gather` made of the batch.
+///
+/// What keeps the bytes of a String there, with no GVL to keep other
+/// Ruby threads from running:
+///
+/// - It is alive: it is in `gathered`, an Array that the frame of the
+///   append holds on its stack, and the collector scans the stack of a
+///   thread that has released the GVL like any other. Ruby code cannot
+///   get at the Array to take the String out of it, and it is the
+///   String itself that was gathered: a `Parket::Buffer` that is given
+///   other Strings meanwhile is not looked at again.
+/// - It is unchanged: it is frozen. Ruby refuses every method that
+///   would change a frozen String, on whatever thread, and nothing
+///   unfreezes one. `Column#to_buffer` freezes the Strings of its
+///   buffer.
+/// - It is not moved: it has `PINNED_BYTES` or more, and so is not one
+///   whose bytes are in its object.
+///
+/// A batch with a column that is an Array, or with a String that is
+/// none of this (one that is not frozen, or short), is appended with the
+/// GVL held, as before: the bytes of its buffers are looked up at each
+/// copy. An extension that writes into the memory of a frozen String
+/// behind Ruby's back changes what is written, as it would between two
+/// chunks with the GVL held; the copy reads the bytes that are there,
+/// and never past the length the String had.
+///
+/// SAFETY: GVL held; `gathered` is the Array `gather` made, and
+/// `Scratch::givens` what it found.
+unsafe fn pin(core: &mut Core, gathered: VALUE) -> bool {
+    let pinned = PINNED_BYTES.load(Ordering::Relaxed);
+    let still = |string: VALUE| {
+        ffi::is_string(string) && ffi::is_frozen(string) && Bytes::of(string).len() >= pinned
+    };
+    let least = core.limits.unheld_bytes;
+    let slots = Slots::of(gathered);
+    let Scratch { givens, spans, .. } = &mut core.batch;
+    spans.clear();
+    let mut bytes = 0usize;
+    for (index, given) in givens.iter().enumerate() {
+        if !matches!(given, Given::Packed { .. }) {
+            return false;
+        }
+        let data = slots.get(index.wrapping_mul(SLOTS)).unwrap_or(ffi::NIL);
+        let validity = slots
+            .get(index.wrapping_mul(SLOTS).wrapping_add(1))
+            .unwrap_or(ffi::NIL);
+        if !still(data) || !(validity == ffi::NIL || still(validity)) {
+            return false;
+        }
+        let Some(span) = Span::of(data, validity) else {
+            return false;
+        };
+        bytes = bytes.saturating_add(span.bytes);
+        spans.push(span);
+    }
+    bytes >= least
+}
+
+/// Copies rows `start` to `start + rows` of every column from `spans`,
+/// and leaves every builder with the same rows: all of them, or those
+/// before the first row that a column could not take. What
+/// `rows::convert_columns` does for columns that are all buffers.
+///
+/// SAFETY: as for `copy_span`, for every column.
+unsafe fn copy_columns(
+    columns: &mut [Column],
+    spans: &[Span],
+    start: usize,
+    rows: usize,
+    held: usize,
+) -> Converted {
+    let mut limit = rows;
+    let mut bad: Option<Bad> = None;
+    for (index, (column, span)) in columns.iter_mut().zip(spans).enumerate() {
+        let outcome = match column.packed {
+            Some(element) if limit > 0 => {
+                copy_span(element, &mut column.builder, span, start, index, limit)
+            }
+            Some(_) => Ok(Filled {
+                rows: 0,
+                full: false,
+            }),
+            None => Err(Bad {
+                row: 0,
+                column: index,
+                what: What::Mismatch,
+                value: ffi::NIL,
+            }),
+        };
+        match outcome {
+            Ok(done) => {
+                if done.rows < limit {
+                    limit = done.rows;
+                    bad = None;
+                }
+            }
+            Err(refused) => {
+                limit = refused.row;
+                bad = Some(refused);
+            }
+        }
+    }
+    if limit < rows {
+        // The columns before the one that stopped hold more.
+        for column in columns.iter_mut() {
+            column.builder.truncate(held.saturating_add(limit));
+        }
+    }
+    Converted {
+        rows: limit,
+        bad,
+        full: false,
+    }
+}
+
+/// How a stretch of an append ended that was made with the GVL released.
+/// Plain data: it is handed from the stretch to the frame that made it,
+/// which owns nothing that would have to be freed; see `Scratch`.
+#[derive(Clone, Copy)]
+pub(super) enum Apart {
+    /// Every row is appended.
+    Done,
+    /// The thread is wanted where it holds the GVL: Ruby has an
+    /// interrupt for it, the file has failed, or there are bytes to
+    /// write to an IO. The rows so far are appended.
+    Wanted,
+    /// A value was refused, in the chunk whose first row is this row of
+    /// the file. The rows before it are appended.
+    Refused(Bad, u64),
+    /// There was no memory for the rows: this many bytes.
+    NoMemory(usize),
+    /// The sink or the encoder failed, with what `Scratch::fault` holds.
+    Failed,
+}
+
+impl Core {
+    /// Appends the rows of the batch that `pin` took, from the first
+    /// that is not appended yet, as `rows::append` does: a chunk at a
+    /// time, with a hand-off wherever one is due, which is waited for.
+    /// It counts the rows it appends in `Scratch::done`, and in `counted`
+    /// for `Writer#num_rows`.
+    ///
+    /// It calls nothing of Ruby and reads no Ruby object, and runs with
+    /// the GVL released. Where the thread would look at Ruby, after a
+    /// hand-off and in a wait, it looks at what the engine says instead,
+    /// and returns to be given the GVL if it is wanted there; the
+    /// hand-off it was waiting to make is then owed, as after a wait
+    /// that an interrupt has ended. Called again, it goes on from there.
+    ///
+    /// SAFETY: `Scratch::spans` is what `pin` has noted in the append
+    /// under way, whose frame keeps the Array of the buffers alive, and
+    /// `Scratch::total` the rows each has; no other thread touches the
+    /// writer, which is so while the call that appends has it.
+    pub(super) unsafe fn copy_apart(&mut self, counted: &AtomicU64) -> Apart {
+        loop {
+            if self.owed {
+                let long = self.long();
+                let engine = match self.engine() {
+                    Ok(engine) => engine,
+                    Err(fault) => return self.faulted(fault),
+                };
+                engine.expect(long);
+                if !engine.make_room_unheld() {
+                    return Apart::Wanted;
+                }
+                if let Err(fault) = self.hand_off(false) {
+                    return self.faulted(fault);
+                }
+                match self.engine() {
+                    Ok(engine) if engine.wanted() => return Apart::Wanted,
+                    Ok(_) => {}
+                    Err(fault) => return self.faulted(fault),
+                }
+            }
+            let (done, total) = (self.batch.done, self.batch.total);
+            if done >= total {
+                return Apart::Done;
+            }
+            let chunk = self.room(total - done);
+            if let Err(missing) = self.reserve(chunk) {
+                return Apart::NoMemory(missing.0);
+            }
+            let first = self.rows;
+            let held = self.pending;
+            let converted = copy_columns(&mut self.columns, &self.batch.spans, done, chunk, held);
+            self.accept(converted.rows);
+            self.owed = self.due(converted.full);
+            counted.store(self.rows, Ordering::Release);
+            self.batch.done = done + converted.rows;
+            if let Some(bad) = converted.bad {
+                return Apart::Refused(bad, first);
+            }
+        }
+    }
+
+    /// Keeps `fault` for the thread that appends to raise once it has
+    /// the GVL.
+    fn faulted(&mut self, fault: Fault) -> Apart {
+        self.batch.fault = Some(fault);
+        Apart::Failed
+    }
+}
+
+/// What the file is said to have failed with when a stretch of an append
+/// that was made with the GVL released ended without a word.
+const LOST: &str = "an append stopped in the middle of its rows";
+
+/// The stretch `append_pinned` makes with the GVL released.
+fn stretch(core: &mut Core, counted: &AtomicU64) -> Apart {
+    // SAFETY: `append_pinned` is called for a batch that `pin` took, by
+    // the frame that keeps its buffers alive.
+    unsafe { core.copy_apart(counted) }
+}
+
+/// Appends the `total` rows of a batch of buffers that `pin` took, with
+/// the GVL released for all of it: the copies, the hand-offs and the
+/// waits for the encoder threads.
+///
+/// An append of buffers waits for its encoder threads again and again,
+/// for it copies faster than they encode. A wait lets go of the GVL, and
+/// to go on the thread has to take it back, which beside a busy Ruby
+/// thread costs a time slice each time. Here it lets go once. It comes
+/// back for what only a thread with the GVL can do, and lets go again
+/// after: to write to an IO, to raise what an encoder thread failed
+/// with, and to let Ruby act on an interrupt, which ends the append with
+/// the rows so far appended, as it ends one that waits.
+///
+/// Every time it comes back, Ruby may run code, and that code may call a
+/// continuation that brings this frame back at some later time. So the
+/// frame has nothing of its own: where the bytes are, how far the append
+/// has got and what it failed with are the writer's (`Scratch`), and
+/// `Call::unheld` asks whether the frame is still the one under way
+/// before it hands anything of that back.
+fn append_pinned(ruby: &Ruby, call: &mut Call<'_>, total: usize) -> Result<(), Error> {
+    let batch = &mut call.core().batch;
+    batch.total = total;
+    batch.done = 0;
+    batch.fault = None;
+    batch.under_way = true;
+    loop {
+        // An `Err` is a frame that came back: nothing is touched.
+        let (outcome, raised) = call.unheld(ruby, stretch)?;
+        let wanted = matches!(outcome, Stretched::Done(Apart::Wanted) | Stretched::Skipped);
+        if !wanted || raised.is_some() {
+            // The append ends here, one way or the other, and says so
+            // before it calls anything of Ruby again.
+            call.core().batch.over();
+        }
+        match (outcome, raised) {
+            // The file is lost whatever else there is to say.
+            (Stretched::Done(Apart::Failed), raised) => {
+                let fault = call.core().batch.fault.take();
+                let fault = fault.unwrap_or_else(|| ScanError::Format(LOST.to_owned()).into());
+                let failure = call.fail(ruby, fault);
+                return Err(raised.unwrap_or(failure));
+            }
+            (Stretched::Lost, raised) => {
+                let failure = call.fail(ruby, ScanError::Format(LOST.to_owned()).into());
+                return Err(raised.unwrap_or(failure));
+            }
+            // What Ruby has for the thread comes first: the rows so far
+            // are appended, and a hand-off that was due is owed.
+            (_, Some(raised)) => return Err(raised),
+            (Stretched::Done(Apart::Done), None) => return Ok(()),
+            (Stretched::Done(Apart::Refused(bad, first)), None) => {
+                return Err(call.refused(ruby, &bad, first))
+            }
+            (Stretched::Done(Apart::NoMemory(bytes)), None) => {
+                return Err(no_memory(ruby, NoMemory(bytes)))
+            }
+            // `back` says that the append is over if it ends there.
+            (Stretched::Done(Apart::Wanted), None) => call.back(ruby)?,
+            // Ruby had an interrupt for the thread when it was asked to
+            // let go, and looked at that instead: nothing was appended,
+            // and nothing raised. Once more.
+            (Stretched::Skipped, None) => {}
+        }
+    }
+}
+
 /// The columns of the Hash `batch` as an Array in the order of the
 /// schema. A column is found by its name as a String or as a Symbol; one
 /// that is missing or there under both, and a key that is no column,
@@ -702,18 +1165,23 @@ unsafe fn widen<const N: usize>(
 /// The Array is one that Ruby code cannot get at: the columns of the
 /// append are then read from where nothing can take them away, which
 /// the Hash is not.
-fn by_name(ruby: &Ruby, call: &Call<'_>, batch: VALUE) -> Result<VALUE, Error> {
+fn by_name(ruby: &Ruby, call: &mut Call<'_>, batch: VALUE) -> Result<VALUE, Error> {
     let table = ffi::hidden_ary(ruby)?;
     let keys = call.keys();
     let mut found = 0usize;
     // The first column that is not there, or that is there twice.
     let mut odd = None;
     let (seen, wrong) = (&raw mut found, &raw mut odd);
+    // A lookup compares keys, which is Ruby code if someone has
+    // redefined it for Strings, or made a key that answers as one: a
+    // call into Ruby, which may return twice. This frame owns nothing
+    // while it is made, and asks whether it is still the one under way
+    // before it looks at the writer again.
+    let before = call.core.returns;
     // SAFETY: `ruby` proves the GVL is held and the calls run under
     // protect, in a closure that captures a slice, two pointers to this
-    // frame and VALUEs. A lookup compares keys, which is Ruby code only
-    // if someone has redefined it for Strings.
-    protect(|| unsafe {
+    // frame and VALUEs.
+    let looked = protect(|| unsafe {
         for (index, key) in keys.iter().enumerate() {
             let by_string = ffi::hash_lookup(batch, key.string.get());
             let by_symbol = ffi::hash_lookup(batch, key.symbol.get());
@@ -729,7 +1197,9 @@ fn by_name(ruby: &Ruby, call: &Call<'_>, batch: VALUE) -> Result<VALUE, Error> {
             }
         }
         ffi::NIL
-    })?;
+    });
+    call.returned(ruby, before)?;
+    looked?;
     if let Some((index, twice)) = odd {
         let name = call.name(index);
         let message = if twice {

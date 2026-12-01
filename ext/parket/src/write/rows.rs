@@ -319,23 +319,20 @@ const BY_IDENTITY: &str = "a Hash that compares its keys by identity (compare_by
 /// the column that is there twice.
 ///
 /// `first` is the row of the file that row 0 of the chunk is.
-pub(super) fn keys_error(ruby: &Ruby, call: &Call<'_>, bad: &Bad, first: u64) -> Error {
+pub(super) fn keys_error(ruby: &Ruby, call: &mut Call<'_>, bad: &Bad, first: u64) -> Error {
     let row = first.saturating_add(bad.row as u64);
     let what = match bad.what {
         What::Identity => Ok(BY_IDENTITY.to_owned()),
         _ => keys_fault(ruby, call, bad.value),
     };
-    match what {
-        Ok(what) => error::row_error(
-            ruby,
-            ruby.exception_arg_error(),
-            &format!("row {row}: {what}"),
-            row,
-            ffi::NIL,
-        ),
+    let message = match what {
+        Ok(what) => format!("row {row}: {what}"),
         // What going through the Hash raised.
-        Err(error) => error,
-    }
+        Err(error) => return error,
+    };
+    // The message is all this frame has by now, and it is handed over:
+    // the exception is made by a call into Ruby.
+    error::row_error(ruby, ruby.exception_arg_error(), message, row, ffi::NIL)
 }
 
 /// What is wrong with the keys of `hash`, a row that was found to have
@@ -344,7 +341,7 @@ pub(super) fn keys_error(ruby: &Ruby, call: &Call<'_>, bad: &Bad, first: u64) ->
 /// It is looked through only now, after the conversion, and may have
 /// been changed since by what a value of a later column called: a Hash
 /// that nothing is wrong with any more says that instead.
-fn keys_fault(ruby: &Ruby, call: &Call<'_>, hash: VALUE) -> Result<String, Error> {
+fn keys_fault(ruby: &Ruby, call: &mut Call<'_>, hash: VALUE) -> Result<String, Error> {
     const CHANGED: &str = "the Hash it was read from was changed during the append";
     // SAFETY: the value of a `Bad`, alive on the stack of the caller.
     if !unsafe { ffi::is_hash(hash) } {
@@ -358,10 +355,14 @@ fn keys_fault(ruby: &Ruby, call: &Call<'_>, hash: VALUE) -> Result<String, Error
     let keys = call.keys();
     let mut twice = None;
     let seen = &raw mut twice;
+    // Lookups, which compare keys: calls into Ruby, which may return
+    // twice. Nothing is owned here yet, and the frame asks whether it is
+    // still the one under way before it looks at the writer again.
+    let before = call.core.returns;
     // SAFETY: `ruby` proves the GVL is held and the lookups run under
     // protect, in a closure that captures a slice, a pointer to this
     // frame and a VALUE.
-    protect(|| unsafe {
+    let looked = protect(|| unsafe {
         for (index, key) in keys.iter().enumerate() {
             if ffi::hash_lookup(hash, key.string.get()).is_some()
                 && ffi::hash_lookup(hash, key.symbol.get()).is_some()
@@ -371,7 +372,9 @@ fn keys_fault(ruby: &Ruby, call: &Call<'_>, hash: VALUE) -> Result<String, Error
             }
         }
         ffi::NIL
-    })?;
+    });
+    call.returned(ruby, before)?;
+    looked?;
     Ok(match twice {
         Some(index) => format!(
             "column {:?} twice, as a String and as a Symbol",
@@ -487,7 +490,7 @@ impl Core {
     /// further than the next hand-off or the end of the row group. What
     /// is written is then the same whether rows arrive one by one, in
     /// thousands or all at once.
-    fn room(&self, wanted: usize) -> usize {
+    pub(super) fn room(&self, wanted: usize) -> usize {
         let limits = &self.limits;
         let grid = limits.grid_rows - self.pending % limits.grid_rows;
         wanted
@@ -499,7 +502,7 @@ impl Core {
 
     /// Makes room in every builder for `rows` more rows, unless there is
     /// room already: a row that follows another finds it made.
-    fn reserve(&mut self, rows: usize) -> Result<(), NoMemory> {
+    pub(super) fn reserve(&mut self, rows: usize) -> Result<(), NoMemory> {
         // And a count for every row of the chunk, for the rows that are
         // Hashes: there before the conversion, which may not allocate.
         if self.found.len() < rows {
@@ -707,7 +710,7 @@ impl Core {
     }
 
     /// Counts `rows` rows that the builders now hold as rows of the file.
-    fn accept(&mut self, rows: usize) {
+    pub(super) fn accept(&mut self, rows: usize) {
         self.spare = self.spare.saturating_sub(rows);
         self.pending += rows;
         self.group_rows += rows;
@@ -729,7 +732,7 @@ impl Core {
     /// are as many as a hand-off has, the row group is complete, a column
     /// of strings is `full`, or, looked at on the grid only, their raw
     /// bytes are those of a hand-off.
-    fn due(&self, full: bool) -> bool {
+    pub(super) fn due(&self, full: bool) -> bool {
         let limits = &self.limits;
         full || self.pending >= limits.handoff_rows
             || self.group_rows >= limits.row_group_rows
@@ -777,7 +780,7 @@ impl Call<'_> {
     }
 }
 
-fn no_memory(ruby: &Ruby, missing: NoMemory) -> Error {
+pub(super) fn no_memory(ruby: &Ruby, missing: NoMemory) -> Error {
     Error::new(
         ruby.exception_no_mem_error(),
         format!(

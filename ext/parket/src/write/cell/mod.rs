@@ -9,12 +9,9 @@ mod temporal;
 
 use std::sync::OnceLock;
 
-use magnus::{prelude::*, rb_sys::AsRawValue, Error, RClass, RString, Ruby};
+use magnus::{prelude::*, rb_sys::AsRawValue, Error, ExceptionClass, RClass, RString, Ruby};
 
-use crate::{
-    error,
-    ffi::{self, ID, VALUE},
-};
+use crate::ffi::{self, ID, VALUE};
 
 use super::{
     column::{ColumnBuilder, Values},
@@ -973,36 +970,61 @@ fn quoted(number: &str) -> String {
 /// The most bytes a single value may have.
 pub(crate) const MOST_VALUE_BYTES: usize = 1 << 30;
 
+/// What the message of a value that was refused quotes of it where it
+/// is a `BigDecimal`; see `Bad::numeral`.
+pub(crate) struct Quoted(Option<decimal::Numeral>);
+
 impl Bad {
-    /// The exception for this value: a TypeError, RangeError,
-    /// EncodingError or ArgumentError that is also a `Parket::RowError`.
+    /// The error of what is not a fault of the value, and so no
+    /// `Parket::RowError`: no memory for it. `None` for every other.
+    pub(crate) fn plain(&self, ruby: &Ruby) -> Option<Error> {
+        match self.what {
+            What::NoMemory(bytes) => Some(Error::new(
+                ruby.exception_no_mem_error(),
+                format!("failed to allocate {bytes} bytes for a value"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// What the message of this value quotes of it if a decimal column,
+    /// which `reader` is then the reader of, refused it: the `to_s` of a
+    /// `BigDecimal`, which is how such a column reads one.
+    ///
+    /// This is the one call for a message that runs Ruby code, and it is
+    /// made first, by itself, with nothing in hand that would have to be
+    /// freed: a call into Ruby may return twice. The caller asks whether
+    /// it is still the frame under way when this returns.
+    pub(crate) fn numeral(&self, ruby: &Ruby, reader: Option<Reader>) -> Quoted {
+        Quoted(match reader {
+            Some(Reader::Decimal { .. }) => decimal::numeral(ruby, self.value),
+            _ => None,
+        })
+    }
+
+    /// What the exception for this value is to be: its class, a
+    /// TypeError, RangeError, EncodingError or ArgumentError, its
+    /// message, and the row of the file the value is in.
     ///
     /// `first` is the row of the file that row 0 of the chunk is, `width`
     /// the number of columns, `column` what is known of the column at
-    /// fault, and `name` its name as a String, or `nil` if the fault is
-    /// that of the row.
+    /// fault, and `numeral` what `numeral` said.
     ///
     /// The message is made of what Rust knows of the value: the name of
     /// its class, and its digits if it is a number. No method of the
-    /// value is called for it, but for the `to_s` of a `BigDecimal` that
-    /// a decimal column refused, which is how such a column reads one.
-    pub(crate) fn error(
+    /// value is called here, and nothing that is made here is left when
+    /// this returns but the message: the exception is made of it by
+    /// `error::row_error`, by a call into Ruby.
+    pub(crate) fn message(
         &self,
         ruby: &Ruby,
+        numeral: Quoted,
         first: u64,
         width: usize,
         column: Option<(&ColumnSpec, Reader)>,
-        name: VALUE,
-    ) -> Error {
+    ) -> (ExceptionClass, String, u64) {
         let row = first.saturating_add(self.row as u64);
-        // First, and before anything is held that would have to be
-        // freed: this is the one call here that may run Ruby code, the
-        // `to_s` of a BigDecimal, and code that returns twice must find
-        // nothing of this frame freed the first time.
-        let numeral = match column {
-            Some((_, Reader::Decimal { .. })) => decimal::numeral(ruby, self.value),
-            _ => None,
-        };
+        let numeral = numeral.0;
         let described = ffi::describe(ruby, self.value);
         // The value as what it is ("Integer 300", "String"), and as the
         // number it is ("300").
@@ -1045,8 +1067,7 @@ impl Bad {
                     "the Array it was read from was changed during the append".to_owned(),
                 ),
             };
-            let message = format!("row {row}: {what}");
-            return error::row_error(ruby, class, &message, row, ffi::NIL);
+            return (class, format!("row {row}: {what}"), row);
         };
         let kind = spec.kind;
         let (class, what) = match self.what {
@@ -1142,13 +1163,11 @@ impl Bad {
                     bytes::length(self.value)
                 ),
             ),
-            What::NoMemory(bytes) => {
-                // Not a fault of the value, and so no RowError.
-                return Error::new(
-                    ruby.exception_no_mem_error(),
-                    format!("failed to allocate {bytes} bytes for a value"),
-                );
-            }
+            // Not reached: `plain` has made the error of it.
+            What::NoMemory(bytes) => (
+                ruby.exception_no_mem_error(),
+                format!("failed to allocate {bytes} bytes for a value"),
+            ),
             What::BooleanByte(byte) => (
                 ruby.exception_range_error(),
                 format!("a byte of {byte} in a buffer of booleans, which holds 0 for false and 1 for true"),
@@ -1173,6 +1192,6 @@ impl Bad {
             spec.name,
             spec.type_text()
         );
-        error::row_error(ruby, class, &message, row, name)
+        (class, message, row)
     }
 }

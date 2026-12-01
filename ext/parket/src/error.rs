@@ -89,7 +89,7 @@ pub(crate) const WRITER_IN_USE: &str = "writer is in use";
 pub(crate) fn row_error(
     ruby: &Ruby,
     class: ExceptionClass,
-    message: &str,
+    message: String,
     row: u64,
     column: VALUE,
 ) -> Error {
@@ -188,12 +188,9 @@ pub(crate) fn to_rb(ruby: &Ruby, error: ScanError) -> Error {
         ScanError::Format(message) => Error::new(ruby.get_inner(&FORMAT_ERROR), message),
         ScanError::Unsupported(message) => Error::new(ruby.get_inner(&UNSUPPORTED_ERROR), message),
         ScanError::Closed => Error::new(ruby.get_inner(&CLOSED_ERROR), CLOSED_MESSAGE),
-        ScanError::Os { errno, path } => ffi::syserr(
-            ruby,
-            errno,
-            path.as_ref()
-                .map(|path| (path.bytes.as_slice(), path.encoding)),
-        ),
+        // By value: the exception is made by a call into Ruby, which
+        // may return twice, and the path is not to be freed twice.
+        ScanError::Os { errno, path } => ffi::syserr(ruby, errno, path),
         ScanError::Io(message) => Error::new(ruby.exception_io_error(), message),
         ScanError::Forked { pid } => Error::new(
             ruby.get_inner(&ERROR),

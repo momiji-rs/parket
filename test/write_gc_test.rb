@@ -362,7 +362,10 @@ class WriteGcTest < Minitest::Test
     chunks = []
     # Opened where nothing of it stays on a stack: all that is left of
     # the IO is what the writer holds.
-    writer = Thread.new { Parket.write(Taker.new(chunks), schema: MIXED, row_group_rows: 10, threads: 0) }.value
+    # It is called for every row group: for every byte there is.
+    writer = Thread.new do
+      with_tuning(drain_bytes: 1) { Parket.write(Taker.new(chunks), schema: MIXED, row_group_rows: 10, threads: 0) }
+    end.value
     with_tuning(handoff_rows: 5, grid_rows: 5) do
       rows.each_slice(15) do |slice|
         GC.verify_compaction_references(expand_heap: true, toward: :empty)
@@ -405,7 +408,10 @@ class WriteGcTest < Minitest::Test
     assert_operator io.string.bytesize, :>, 800_000
     assert_equal before, large.call(io.string)
     other = keeping.new
-    Parket.write(other, schema:, compression: :uncompressed, row_group_rows: 1000, threads: 0) { |w| w.append_rows(rows) }
+    # A call of `write` for every row group, as a longer file is several.
+    with_tuning(drain_bytes: 1) do
+      Parket.write(other, schema:, compression: :uncompressed, row_group_rows: 1000, threads: 0) { |w| w.append_rows(rows) }
+    end
 
     assert_equal io.string, other.string
     assert_equal io.string, kept.join
@@ -453,5 +459,65 @@ class WriteGcTest < Minitest::Test
     Parket.write(careless, schema: MIXED, row_group_rows: 100) { |w| w.append_rows(rows) }
 
     assert_equal expected, taken
+  end
+
+  # --- buffers that are copied with the GVL released ---------------------
+
+  NUMBERS = { id: "int64 not null", n: :int32, x: :float64, flag: :boolean }.freeze
+
+  # Forty thousand rows as the buffers a reader makes of them: Strings
+  # long enough to be copied with the GVL released, and the values they
+  # hold.
+  def packed_numbers
+    columns = [Array.new(40_000) { |index| index }, Array.new(40_000) { |index| (index % 7).zero? ? nil : index % 1000 },
+               Array.new(40_000) { |index| index * 0.25 }, Array.new(40_000) { |index| (index % 11).zero? ? nil : index.odd? }]
+    seed = File.join(@dir, "seed.parquet")
+    Parket.write(seed, schema: NUMBERS) { |w| w.append_batch(columns) }
+    [Parket.open(seed) { |f| f.schema.names.map { |name| f.column(name).to_buffer } }, columns]
+  end
+
+  # An append of buffers that has released the GVL reads their bytes
+  # while other threads run, and a collection is what they may run: here
+  # one collects and compacts the heap without pause, with objects made
+  # and dropped in between, while the append copies. The append is
+  # entered under GC.stress, where a collection comes at every
+  # allocation it makes itself before it lets go.
+  def test_buffers_are_copied_while_another_thread_collects_and_compacts
+    packed, columns = packed_numbers
+    [0, 2].each do |threads|
+      with_tuning(unheld_bytes: 0, handoff_rows: 2048, small_bytes: 0, sink_delay: 2) do
+        stop = false
+        collector = Thread.new do
+          until stop
+            Array.new(500) { |index| "filler-#{index}" * 20 }
+            GC.start
+            GC.compact if GC.respond_to?(:compact)
+          end
+        end
+        begin
+          compacting do
+            Parket.write(@out, schema: NUMBERS, threads:, row_group_rows: 4096) do |w|
+              stressed { w.append_batch(packed) }
+              # The buffers are let go of in the middle of the next: the
+              # append is all that keeps their Strings.
+              table = packed.dup
+              dropper = Thread.new do
+                Thread.pass until w.num_rows > 44_000
+                table.clear
+              end
+              stressed { w.append_batch(table) }
+              dropper.join
+            end
+          end
+        ensure
+          stop = true
+          collector.join
+        end
+      end
+
+      written = Parket.open(@out) { |f| f.schema.names.map { |name| f.column(name).to_a } }
+
+      assert_equal(columns.map { |values| values + values }, written)
+    end
   end
 end

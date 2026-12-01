@@ -18,9 +18,10 @@ use std::{
 };
 
 use magnus::{
+    error::ErrorType,
     gc::Marker,
     rb_sys::{protect, AsRawValue, FromRawValue},
-    Error, Exception, RModule, RString, Ruby, TypedData, Value,
+    Error, Exception, ExceptionClass, RModule, RString, Ruby, TypedData, Value,
 };
 use rb_sys::{
     rb_absint_size, rb_ary_cat, rb_ary_hidden_new, rb_ary_new_capa, rb_ary_new_from_values,
@@ -41,6 +42,8 @@ use rb_sys::{
 };
 
 pub(crate) use rb_sys::{ID, VALUE};
+
+use crate::source::SourcePath;
 
 /// `nil`, as the raw immediate.
 pub(crate) const NIL: VALUE = Qnil as VALUE;
@@ -565,27 +568,92 @@ unsafe fn new_encoded_str(bytes: &[u8], encoding: c_int) -> VALUE {
 
 /// The `Errno::*` exception for `errno`, with `subject` (the path, as bytes
 /// and an encoding index) appended to the message the way `File.open` does.
-pub(crate) fn syserr(ruby: &Ruby, errno: i32, subject: Option<(&[u8], c_int)>) -> Error {
+///
+/// Ruby makes the exception by a call of its `initialize`, and looks at
+/// the interrupts of the thread when a call returns: a handler of a signal
+/// may run here, and capture a continuation that returns from here a
+/// second time. So the path is taken by value, and is a Ruby String and
+/// no longer this frame's by the time the call is made: there is nothing
+/// here for a second return to free again.
+pub(crate) fn syserr(ruby: &Ruby, errno: i32, subject: Option<SourcePath>) -> Error {
     // SAFETY: GVL held, under protect, and the closure captures only Copy
-    // data and borrowed slices.
-    let raised = protect(|| unsafe {
-        let detail = match subject {
-            Some((bytes, encoding)) => new_encoded_str(bytes, encoding),
+    // data and a borrowed path; it allocates, and calls nothing.
+    let detail = protect(|| unsafe {
+        match &subject {
+            Some(path) => new_encoded_str(&path.bytes, path.encoding),
             None => Qnil.into(),
-        };
-        rb_syserr_new_str(errno, detail)
+        }
     });
+    drop(subject);
+    let detail = match detail {
+        Ok(detail) => detail,
+        Err(error) => return error,
+    };
+    // SAFETY: as above; the closure captures a number and a VALUE that is
+    // an argument of the call it makes.
+    let raised = protect(|| unsafe { rb_syserr_new_str(errno, detail) });
     match raised {
         Ok(raw) => match Exception::from_value(unsafe { Value::from_raw(raw) }) {
             Some(exception) => exception.into(),
-            None => Error::new(
-                ruby.exception_runtime_error(),
-                format!("system error {errno}"),
-            ),
+            None => Error::new(ruby.exception_runtime_error(), "a system error"),
         },
         // Building the exception itself failed (NoMemoryError); report that.
         Err(error) => error,
     }
+}
+
+/// The exception of `class` that says `message`, made here and not by
+/// magnus when it is raised.
+///
+/// An exception is made by a call of `initialize`, and Ruby looks at the
+/// interrupts of the thread when a call returns: a handler of a signal
+/// may run there, and capture a continuation that returns from the call
+/// a second time, long after. Whatever the frames of that call own is
+/// then freed twice. magnus makes the call with the message in its
+/// hands; here the message is a Ruby String, and freed, before the call
+/// is made.
+pub(crate) fn exception(ruby: &Ruby, class: ExceptionClass, message: String) -> Error {
+    // SAFETY: `ruby` proves the GVL is held; under protect, in a closure
+    // that captures a borrowed string. It allocates, and calls nothing.
+    let text =
+        protect(|| unsafe { rb_utf8_str_new(char_ptr(message.as_bytes()), c_len(message.len())) });
+    drop(message);
+    let text = match text {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    let class = class.as_raw();
+    // SAFETY: as above; the closure captures two VALUEs, the class, which
+    // is never freed, and the String, an argument of the call it makes.
+    match protect(|| unsafe { rb_exc_new_str(class, text) }) {
+        Ok(raw) => match Exception::from_value(unsafe { Value::from_raw(raw) }) {
+            Some(exception) => exception.into(),
+            // Not reached: an instance of an exception class is one.
+            None => Error::new(ruby.exception_runtime_error(), "an exception that is none"),
+        },
+        // What came of making it: no memory, or what an interrupt raised.
+        Err(error) => error,
+    }
+}
+
+/// `error` as what can be raised without anything being freed after a
+/// call into Ruby: an error that is a class and a message becomes the
+/// exception itself, by `exception`; one that is an exception already,
+/// or a jump, is as it was.
+///
+/// For the last thing a method of the writer does with an error, when
+/// nothing but the error is left in its frames.
+pub(crate) fn raisable(ruby: &Ruby, error: Error) -> Error {
+    let class = match error.error_type() {
+        ErrorType::Error(class, _) => *class,
+        ErrorType::Exception(_) | ErrorType::Jump(_) => return error,
+    };
+    let message = match error.error_type() {
+        ErrorType::Error(_, message) => String::from(message.as_ref()),
+        ErrorType::Exception(_) | ErrorType::Jump(_) => String::new(),
+    };
+    drop(error);
+    exception(ruby, class, message)
 }
 
 // What a Ruby value holds, for the write path. None of the readers below
@@ -613,6 +681,13 @@ pub(crate) unsafe fn is_hash(value: VALUE) -> bool {
 #[inline(always)]
 pub(crate) unsafe fn is_string(value: VALUE) -> bool {
     RB_TYPE_P(value, ruby_value_type::RUBY_T_STRING)
+}
+
+/// Whether `value` is frozen: an object that Ruby code cannot change
+/// any more, and never can again.
+#[inline(always)]
+pub(crate) unsafe fn is_frozen(value: VALUE) -> bool {
+    rb_obj_frozen_p(value) == TRUE
 }
 
 #[inline(always)]
@@ -1039,20 +1114,29 @@ unsafe fn text_of(made: Result<VALUE, Error>) -> Option<String> {
 ///
 /// The exception is built here rather than by magnus so that it can be
 /// given the module and the two values before anyone sees it. Extending
-/// an object calls no hook of the module.
+/// an object calls no hook of the module. But making it calls its
+/// `initialize`, and a call may return twice; see `exception`. So the
+/// message is taken by value, and is Ruby's before the call is made.
 pub(crate) fn row_exception(
     ruby: &Ruby,
     class: VALUE,
     module: VALUE,
-    message: &str,
+    message: String,
     row: u64,
     column: VALUE,
 ) -> Error {
+    // SAFETY: GVL held, under protect, and the closure captures a
+    // borrowed string. It allocates, and calls nothing.
+    let text =
+        protect(|| unsafe { rb_utf8_str_new(char_ptr(message.as_bytes()), c_len(message.len())) });
+    drop(message);
+    let text = match text {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
     // SAFETY: GVL held, under protect, and the closure captures only Copy
-    // data and a borrowed string. The exception is on this stack from the
-    // moment it exists.
+    // data. The exception is on this stack from the moment it exists.
     let made = protect(|| unsafe {
-        let text = rb_utf8_str_new(char_ptr(message.as_bytes()), c_len(message.len()));
         let exception = rb_exc_new_str(class, text);
         rb_extend_object(exception, module);
         rb_ivar_set(exception, rb_intern2(char_ptr(b"@row"), 4), uint(row));
@@ -1062,7 +1146,7 @@ pub(crate) fn row_exception(
     match made {
         Ok(raw) => match Exception::from_value(unsafe { Value::from_raw(raw) }) {
             Some(exception) => exception.into(),
-            None => Error::new(ruby.exception_runtime_error(), message.to_owned()),
+            None => Error::new(ruby.exception_runtime_error(), "a row error that is none"),
         },
         // Building the exception itself failed (NoMemoryError); report that.
         Err(error) => error,

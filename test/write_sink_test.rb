@@ -668,49 +668,108 @@ class WriteSinkTest < Minitest::Test
     Parket.open(StringIO.new(io.string.delete_prefix("before"))) { |f| assert_equal ROWS, f.each_row(as: :array).to_a }
   end
 
-  # `write` is called with a row group at a time where row groups are
-  # small: the first with the four bytes a file begins with, and the
-  # footer by itself at the end. Each call gets a String of its own, in
-  # binary, that is the caller's to keep.
-  def test_write_is_called_with_whole_row_groups
+  # A file of less than four megabytes is one call of `write`, however
+  # many row groups it has, with threads and without: every call lets go
+  # of the GVL, which beside a busy thread is a tenth of a second. The
+  # String is the call's own, in binary, and the caller's to keep.
+  def test_a_small_file_is_one_call_of_write
     expected = reference(row_group_rows: 500, compression: :uncompressed)
-    sizes = Parket.open(StringIO.new(expected)) { |f| f.row_groups.map(&:compressed_size) }
 
-    assert_equal 6, sizes.size
-    taker = Taker.new
-    Parket.write(taker, schema: SCHEMA, row_group_rows: 500, compression: :uncompressed, threads: 0) do |w|
-      w.append_rows(MANY)
+    assert_equal 6, Parket.open(StringIO.new(expected)) { |f| f.row_groups.size }
+    [[0, {}], [4, { handoff_rows: 100, inline_close: false }], [4, {}]].each do |threads, tuning|
+      with_tuning(**tuning) do
+        taker = Taker.new
+        Parket.write(taker, schema: SCHEMA, row_group_rows: 500, compression: :uncompressed, threads:) do |w|
+          MANY.each_slice(250) { |rows| w.append_rows(rows) }
+        end
+
+        assert_equal [expected], taker.chunks, [threads, tuning]
+        assert_equal Encoding::BINARY, taker.chunks[0].encoding
+        refute_predicate taker.chunks[0], :frozen?
+        # The encoder threads are not Ruby's, and call nothing of it: the
+        # call was made by the thread that appends.
+        assert_equal [Thread.current], taker.threads
+      end
     end
-
-    assert_equal [sizes[0] + 4] + sizes.drop(1), taker.chunks.map(&:bytesize)[0...-1]
-    assert_equal expected, taker.bytes
-    assert(taker.chunks.all? { |chunk| chunk.encoding == Encoding::BINARY && !chunk.frozen? })
-    assert_equal taker.chunks.size, taker.chunks.map(&:object_id).uniq.size
-    assert taker.chunks[0].start_with?("PAR1")
-    assert taker.chunks[-1].end_with?("PAR1")
   end
 
-  # On threads the row groups arrive as they are ready, one or several
-  # to a call, and always whole.
-  def test_write_is_called_with_whole_row_groups_from_threads
+  # A longer file is written whenever there is enough of it for a call:
+  # the bytes say when, and neither the end of a row group nor an encoder
+  # thread that waits for room. No call is for less, but the last, which
+  # is for what is left and the footer; each gets a String of its own.
+  def test_write_is_called_for_no_less_than_is_worth_a_call
     expected = reference(row_group_rows: 500, compression: :uncompressed)
-    ends = Parket.open(StringIO.new(expected)) { |f| f.row_groups.map(&:compressed_size) }.each_with_object([4]) do |size, sums|
-      sums << (sums.last + size)
-    end
-    with_tuning(handoff_rows: 100, inline_close: false) do
-      taker = Taker.new
-      Parket.write(taker, schema: SCHEMA, row_group_rows: 500, compression: :uncompressed, threads: 4) do |w|
-        MANY.each_slice(250) { |rows| w.append_rows(rows) }
-      end
-      seen = taker.chunks[0...-1].each_with_object([0]) { |chunk, sums| sums << (sums.last + chunk.bytesize) }
+    [[0, 2048, 4096], [2, 2048, 4096], [4, 3000, 3000], [4, 1500, 8192]].each do |threads, due, most|
+      with_tuning(spill_bytes: most, drain_bytes: due, handoff_rows: 100, inline_close: threads.zero?) do
+        taker = Taker.new
+        Parket.write(taker, schema: SCHEMA, row_group_rows: 500, compression: :uncompressed, threads:) do |w|
+          MANY.each_slice(250) { |rows| w.append_rows(rows) }
+        end
+        sizes = taker.chunks.map(&:bytesize)
 
-      assert_equal expected, taker.bytes
-      assert_empty seen.drop(1) - ends, "a call ended inside a row group"
-      assert_equal ends.last, seen.last
-      # The encoder threads are not Ruby's, and call nothing of it: every
-      # call was made by the thread that appends.
-      assert_equal [Thread.current], taker.threads
+        assert_equal expected, taker.bytes, [threads, due, most]
+        assert_operator sizes.size, :>, 2, [threads, due, most]
+        assert_operator sizes[0...-1].min, :>=, due, "#{[threads, due, most]}: #{sizes}"
+        assert_operator sizes.max, :<=, most, "#{[threads, due, most]}: #{sizes}"
+        assert_equal taker.chunks.size, taker.chunks.map(&:object_id).uniq.size
+        assert taker.chunks[0].start_with?("PAR1")
+        assert taker.chunks[-1].end_with?("PAR1")
+        assert_equal [Thread.current], taker.threads
+      end
     end
+  end
+
+  # With the sizes a writer has, a file of megabytes arrives in calls of
+  # four to eight of them, and its end with the footer.
+  def test_a_file_of_megabytes_is_a_call_for_every_few_of_them
+    random = Random.new(7)
+    blobs = Array.new(400) { [random.bytes(64 * 1024)] }
+    [0, 4].each do |threads|
+      taker = Taker.new
+      file = Parket.write(taker, schema: { blob: "binary not null" }, compression: :uncompressed, threads:,
+                                 row_group_bytes: 3 << 20) do |w|
+        blobs.each_slice(16) { |rows| w.append_rows(rows) }
+      end
+      sizes = taker.chunks.map(&:bytesize)
+
+      assert_equal file.bytesize, sizes.sum
+      assert_operator file.bytesize, :>, 25 << 20
+      assert_operator sizes[0...-1].min, :>=, 4 << 20, "#{threads}: #{sizes}"
+      assert_operator sizes.max, :<=, 8 << 20, "#{threads}: #{sizes}"
+      assert_includes 4..7, sizes.size, "#{threads}: #{sizes}"
+      Parket.open(StringIO.new(taker.bytes)) { |f| assert_equal blobs, f.each_row(as: :array).to_a }
+    end
+  end
+
+  # An encoder thread that finds no room for its bytes waits for the
+  # thread that appends, which is told whenever there is enough to write,
+  # also when that comes after a write during which the encoder thread
+  # was already waiting. Told, and not left to find out: the waits of a
+  # writer begin with the GVL held, for a time that is two seconds here
+  # where it is five milliseconds, and a wait that nothing ends takes all
+  # of it. One row group of megabytes, in pages that are no round size,
+  # to an IO that takes its time.
+  def test_the_thread_that_appends_is_told_of_every_write_that_is_due
+    gc_stress_off
+    previous = Parket.__send__(:_tuning, hold_us: 2_000_000)
+    random = Random.new(7)
+    blobs = Array.new(300) { [random.bytes(100_000)] }
+    taker = Taker.new do |bytes|
+      sleep 0.002
+      bytes.bytesize
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    file = Parket.write(taker, schema: { blob: "binary not null" }, compression: :uncompressed, threads: 2,
+                               row_group_bytes: 1 << 40) do |w|
+      blobs.each_slice(16) { |rows| w.append_rows(rows) }
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_equal 1, file.num_row_groups
+    assert_operator taker.chunks.size, :>=, 4
+    assert_operator elapsed, :<, 1.5, "#{taker.chunks.size} calls of write in #{(elapsed * 1000).round} ms"
+  ensure
+    Parket.__send__(:_tuning, **previous) if previous
   end
 
   # A row group larger than the writer keeps in memory for an IO arrives
@@ -847,11 +906,14 @@ class WriteSinkTest < Minitest::Test
   # What `write` raises is raised by the append or the close that made
   # the call: the very exception, whatever its class. The writer has
   # failed, and the IO is given nothing more, least of all a footer.
+  #
+  # A call of `write` is made for megabytes, and for every byte here, so
+  # that a file of ten rows is several: one for each of its row groups.
   def test_what_write_raises_is_raised_as_it_is
     [Full.new("no room"), Fatal.new("no disk"), Errno::EPIPE.new, IOError.new("closed stream")].each do |raised|
       [1, 2].each do |failing|
         taker = Taker.new { |bytes| taker.chunks.size == failing ? raise(raised) : bytes.bytesize }
-        writer = Parket.write(taker, schema: SCHEMA, row_group_rows: 5, threads: 0)
+        writer = with_tuning(drain_bytes: 1) { Parket.write(taker, schema: SCHEMA, row_group_rows: 5, threads: 0) }
         error = assert_raises(raised.class) do
           writer.append_rows(ROWS)
           writer.close
@@ -884,7 +946,8 @@ class WriteSinkTest < Minitest::Test
   # bytes that were lost.
   def test_an_io_whose_write_failed_is_given_nothing_more
     [0, 4].each do |threads|
-      with_tuning(handoff_rows: 5, inline_close: threads.zero?) do
+      # A call of `write` for every byte there is: one for each row group.
+      with_tuning(handoff_rows: 5, inline_close: threads.zero?, drain_bytes: 1) do
         taker = Taker.new { |bytes| taker.chunks.size == 2 ? raise(Full, "no room") : bytes.bytesize }
         writer = Parket.write(taker, schema: SCHEMA, row_group_rows: 5, threads:)
         calls = [-> { writer.append_rows(ROWS) }, -> { writer.close }, -> { writer << ROWS[0] }, -> { writer.append_rows(ROWS) },
@@ -910,7 +973,8 @@ class WriteSinkTest < Minitest::Test
   # nothing else: not from an abort, a block that was left, or a close
   # that is refused.
   def test_an_io_is_given_no_footer_unless_the_file_is_closed
-    with_tuning(handoff_rows: 4, grid_rows: 1) do
+    # A call of `write` for every byte there is: one for each row group.
+    with_tuning(handoff_rows: 4, grid_rows: 1, drain_bytes: 1) do
       leave = {
         "abort" => ->(w) { w.abort }, "raise" => ->(_w) { raise IOError, "left" }, "throw" => ->(_w) { throw :out },
         "bad metadata" => ->(w) { w.metadata["k"] = 5 }
@@ -957,7 +1021,13 @@ class WriteSinkTest < Minitest::Test
       end
       bytes.bytesize
     end
-    killed = Thread.new { Parket.write(taker, schema: SCHEMA, threads: 0) { |w| w.append_rows(ROWS) } }
+    # The rows are written when they are handed off, and the footer by a
+    # call of its own, where a call is made for every byte there is.
+    killed = Thread.new do
+      with_tuning(drain_bytes: 1, handoff_rows: ROWS.size) do
+        Parket.write(taker, schema: SCHEMA, threads: 0, row_group_rows: ROWS.size) { |w| w.append_rows(ROWS) }
+      end
+    end
     Thread.pass until (asleep && killed.status == "sleep") || !killed.alive?
 
     assert_equal "sleep", killed.status

@@ -148,7 +148,8 @@ class WriteReentrancyTest < Minitest::Test
       end
     end
 
-    Parket.__send__(:_write_tuning, handoff_rows: 4, grid_rows: 2)
+    # And a call of `write` for every row group: one for every byte there is.
+    Parket.__send__(:_write_tuning, handoff_rows: 4, grid_rows: 2, drain_bytes: 1)
     schema = { id: "int64 not null", c: type }
     key = ->(name) { callable == "eql?" ? Name.new(name) : name.to_sym }
     hash = lambda do |row|
@@ -974,10 +975,14 @@ class WriteReentrancyTest < Minitest::Test
     end
   end
 
-  # A writer of row groups of two rows, without threads: `write` is
-  # called at every second row, inside the append that completes it.
+  # A writer of row groups of two rows, without threads, that calls
+  # `write` for every byte it has, where a writer waits for megabytes:
+  # `write` is called at every second row, inside the append that
+  # completes it.
   def writer_to(io)
-    with_write_tuning(handoff_rows: 2, grid_rows: 2) { Parket.write(io, schema: NAMED, row_group_rows: 2, threads: 0) }
+    with_write_tuning(handoff_rows: 2, grid_rows: 2, drain_bytes: 1) do
+      Parket.write(io, schema: NAMED, row_group_rows: 2, threads: 0)
+    end
   end
 
   def assert_no_file(bytes, message = nil)
@@ -1112,7 +1117,7 @@ class WriteReentrancyTest < Minitest::Test
   def test_a_write_that_is_left_from_inside_the_block
     io = Meddler.new { |call| throw :out, :thrown if call == 2 }
     thrown = catch(:out) do
-      with_write_tuning(handoff_rows: 2, grid_rows: 2) do
+      with_write_tuning(handoff_rows: 2, grid_rows: 2, drain_bytes: 1) do
         Parket.write(io, schema: NAMED, row_group_rows: 2, threads: 0) { |w| w.append_rows(NAMES) }
       end
     end
@@ -1171,7 +1176,7 @@ class WriteReentrancyTest < Minitest::Test
 
     $capture, $call_at = { "same" => [[:write, 2], 4], "append" => [[:write, 2], 7], "after" => [[:write, 2], nil],
                            "value" => [[:utc, 3], 3] }.fetch(where)
-    Parket.__send__(:_write_tuning, handoff_rows: 2, grid_rows: 2)
+    Parket.__send__(:_write_tuning, handoff_rows: 2, grid_rows: 2, drain_bytes: 1)
     rows = Array.new(12) { |index| [index, Stamp.new(index)] }
     more = Array.new(4) { |index| [index + 12, Stamp.new(index + 12)] }
     sink = Sink.new

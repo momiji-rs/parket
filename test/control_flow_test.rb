@@ -733,6 +733,103 @@ class ControlFlowTest < Minitest::Test
                  continuation("hash", 3, "100")
   end
 
+  # ARGV: the file, the scan, and how many times the handler of a signal
+  # runs inside the scan before it captures a continuation. The scan is
+  # on decode threads, which take their time over every batch, so that
+  # it waits for them with the GVL released: the handler runs where Ruby
+  # looks at the interrupts of the thread around that wait, outside the
+  # block of the scan. The continuation is called when the scan is over
+  # and its threads are gone.
+  WAITED = <<~'RUBY'
+    require "continuation"
+    require "parket"
+
+    scan, skip = ARGV[1], Integer(ARGV[2])
+    $saved = nil
+    $called = false
+    $inside = false
+    $seen = 0
+    $rows = 0
+    $raised = []
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1, delay_ms: 2, hold_us: 300)
+    reader = Parket.open(ARGV[0], threads: 2)
+    Signal.trap("USR1") do
+      if $inside && $saved.nil? && caller_locations(1, 1).first.base_label.start_with?("_")
+        $seen += 1
+        callcc { |continuation| $saved = continuation } if $seen > skip
+      end
+    end
+    parent = Process.pid
+    storm = fork do
+      loop do
+        Process.kill("USR1", parent)
+        sleep 0.00003
+      end
+    rescue Errno::ESRCH
+      exit!(0)
+    end
+    begin
+      $inside = true
+      case scan
+      when "row"
+        reader.each_row(columns: ["id"]) do
+          $inside = false
+          $rows += 1 unless $called
+          $inside = true
+        end
+      when "batch"
+        reader.each_batch(columns: ["id"]) do |columns|
+          $inside = false
+          $rows += columns["id"].size unless $called
+          $inside = true
+        end
+      else $rows = reader.column("id").to_a.size
+      end
+    rescue RuntimeError, Parket::ClosedError => error
+      $raised << "#{error.class}: #{error.message}"
+    end
+    $inside = false
+    unless $called
+      $called = true
+      Signal.trap("USR1", "IGNORE")
+      Process.kill("KILL", storm)
+      Process.wait(storm)
+      abort "no continuation was captured: the handler ran #{$seen} times" unless $saved
+      sleep 0.01 while Parket.__send__(:_live_workers).positive?
+      GC.start
+      $saved.call
+    end
+    puts $raised, "#{$rows} rows", "then #{reader.each_row(columns: ["id"]).count} rows"
+  RUBY
+
+  # The frame that comes back has made its wait, and makes it no second
+  # time: Ruby looks at the interrupts of a thread after a wait without
+  # the GVL, and no longer before it, where a frame that came back used
+  # to go on to wait for the threads of a scan that had ended, by what
+  # that scan had freed. What it does instead depends on which look the
+  # handler ran in: it finds the scan over and returns, or it is told
+  # that the scan is closed, or that it came back.
+  def test_continuation_called_after_a_scan_that_waited_for_its_threads_waits_for_nothing
+    skip "no fork on this platform" unless Process.respond_to?(:fork)
+    skip "no signals to send on this platform" unless Signal.list.key?("USR1")
+
+    # Under an allocator that ends the process where it reads memory that
+    # was freed, where there is one.
+    guard = "/usr/lib/libgmalloc.dylib"
+    env = File.exist?(guard) ? { "DYLD_INSERT_LIBRARIES" => guard } : {}
+    # The first runs of the handler are in the looks a scan takes before
+    # it has anything to wait for.
+    %w[row batch column].product([11, 13, 15]).each do |scan, skip|
+      output, status = run_ruby_within(180, WAITED, fixture("gen", "rg8.parquet"), scan, skip, env:)
+
+      assert_predicate status, :success?, "#{scan}, #{skip}: #{status.inspect} #{output}"
+      lines = output.lines(chomp: true).grep_v(/\AGuardMalloc/)
+
+      assert_includes [[], [REENTERED.chomp], ["Parket::ClosedError: reader is closed"]], lines[0...-2], "#{scan}, #{skip}"
+      assert_equal ["1000 rows", "then 1000 rows"], lines.last(2), "#{scan}, #{skip}"
+    end
+  end
+
   # --- what a finished scan holds on to --------------------------------
 
   # The descriptors this process has open. With the GC off, so that only

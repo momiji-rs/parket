@@ -92,14 +92,15 @@ impl Sink {
             held: Mutex::new(Held {
                 bytes: Vec::new(),
                 out: 0,
-                ends: 0,
                 rung: false,
                 waiting: 0,
             }),
             room: Condvar::new(),
             bell: OnceLock::new(),
             most: most.max(1),
-            due: due.max(1),
+            // No later than an encoder thread would wait: it waits for
+            // nothing but this.
+            due: due.clamp(1, most.max(1)),
         })))
     }
 
@@ -271,6 +272,13 @@ pub(crate) fn adopt(fd: RawFd) -> Result<File, Refused> {
 /// else would make the room. So the bytes held here, those on their way
 /// to the IO included, are at most `most` and one write of arrow-rs,
 /// unless the thread that appends put them here itself.
+///
+/// The thread that appends writes them out once there are `due` of them,
+/// and what is left when the file is closed. How many bytes are here is
+/// all that says when: every call of `write` lets go of the GVL, and
+/// beside a Ruby thread that is busy each costs a time slice, a tenth of
+/// a second. A file of sixteen row groups in 2.6 MiB took 17 calls and
+/// 1.9 s there while a call was made for every row group, and takes one.
 pub(crate) struct Spill {
     held: Mutex<Held>,
     /// Signalled for the encoder thread that waits for room: bytes were
@@ -281,7 +289,7 @@ pub(crate) struct Spill {
     bell: OnceLock<Box<dyn Fn() + Send + Sync>>,
     most: usize,
     /// The bytes from which on the thread that appends is to write them
-    /// out, wherever it next looks.
+    /// out, wherever it next looks: no more than `most`.
     due: usize,
 }
 
@@ -290,9 +298,6 @@ struct Held {
     /// The bytes that the thread that appends has taken from here and
     /// not yet written to the IO.
     out: usize,
-    /// How many of `bytes` are whole row groups: where the last row
-    /// group that is complete ends, or 0 if none is.
-    ends: usize,
     /// Whether the bell was rung for what is here.
     rung: bool,
     /// The encoder threads that wait for room.
@@ -355,49 +360,48 @@ impl Spill {
         Ok(())
     }
 
-    /// Says that a row group ends with the bytes that are here.
-    pub(crate) fn group_done(&self) {
-        let mut held = self.lock();
-        held.ends = held.bytes.len();
-    }
-
     /// Whether the thread that appends is to write out what is here:
-    /// there are `due` bytes, or a row group is complete, or an encoder
-    /// thread waits for room.
+    /// there are `due` bytes of it.
+    ///
+    /// That an encoder thread waits is no reason by itself. One waits
+    /// while the bytes here and those on their way to the IO are `most`
+    /// together, and those on their way are being written already: a
+    /// call made for the few bytes that came in behind them would be a
+    /// call of `write`, and a time slice, for a kilobyte. The thread
+    /// that waits goes on when they are written; what it then puts here
+    /// is written once it is `due`, or with the footer.
     pub(crate) fn due(&self) -> bool {
-        let held = self.lock();
-        !held.bytes.is_empty()
-            && (held.bytes.len() >= self.due || held.ends > 0 || held.waiting > 0)
+        self.lock().bytes.len() >= self.due
     }
 
     /// Moves the bytes that are here into `into`, which is empty, and
     /// leaves its memory here to be filled next. Whether there were any.
     /// They count as held until `delivered` says they are written.
     ///
-    /// Where a row group has begun after the last that is complete, and
-    /// what is here is neither `due` nor in an encoder thread's way,
-    /// only the row groups that are complete are taken: an IO is given
-    /// whole row groups for as long as they are small.
-    pub(crate) fn take(&self, into: &mut Vec<u8>) -> bool {
+    /// They are written in pieces of `most` bytes, and what is here is
+    /// seldom a number of those: an encoder thread stops at `most` and
+    /// has by then put the write it was in the middle of on top. Unless
+    /// `whole` says that the file is closing, what would be left over
+    /// for a last piece stays here if it is less than `due`, to go with
+    /// what comes next: it is not worth a call of its own.
+    pub(crate) fn take(&self, into: &mut Vec<u8>, whole: bool) -> bool {
         let mut held = self.lock();
-        let len = held.bytes.len();
-        if len == 0 {
+        if held.bytes.is_empty() {
             return false;
         }
-        let ends = held.ends;
-        held.ends = 0;
         held.rung = false;
-        if ends > 0 && ends < len && len < self.due && held.waiting == 0 {
-            // Fewer than `due` bytes, so these two copies are small.
-            if into.try_reserve(ends).is_ok() {
-                into.extend_from_slice(held.bytes.get(..ends).unwrap_or_default());
-                held.bytes.drain(..ends);
-                held.out = into.len();
-                return true;
-            }
-        }
         mem::swap(&mut held.bytes, into);
         held.bytes.clear();
+        let over = into.len() % self.most;
+        if !whole && into.len() > self.most && over < self.due {
+            // A few kilobytes: less than `due`, which is copied back.
+            let pieces = into.len() - over;
+            if held.bytes.try_reserve(over).is_ok() {
+                held.bytes
+                    .extend_from_slice(into.get(pieces..).unwrap_or_default());
+                into.truncate(pieces);
+            }
+        }
         held.out = into.len();
         true
     }
@@ -407,6 +411,11 @@ impl Spill {
     pub(crate) fn delivered(&self) {
         let mut held = self.lock();
         held.out = 0;
+        // An encoder thread that found no room while they were written
+        // has rung the bell, for a thread that was busy writing. What
+        // comes in from here on is rung for anew: the thread that
+        // appends may be asleep by then, and wait for the bell.
+        held.rung = false;
         if held.waiting > 0 {
             self.room.notify_all();
         }

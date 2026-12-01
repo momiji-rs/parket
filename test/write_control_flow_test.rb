@@ -509,6 +509,47 @@ class WriteControlFlowTest < Minitest::Test
     end
   end
 
+  # Nor does a small file whose rows are handed off before its close:
+  # one whose last row fills a row group, or one of several row groups.
+  # It is small for its first 64 KiB of values, and gets its threads
+  # when it is no longer.
+  def test_a_small_file_of_full_row_groups_starts_no_thread
+    rows = Array.new(20_000) { |index| [index, "name-#{index}"] }
+    with_tuning(inline_close: true, queue_bytes: 8 << 20) do
+      [100, 10, 7].each do |group|
+        started = threads_started do
+          file = Parket.write(@out, schema: SCHEMA, threads: 4, row_group_rows: group) { |w| w.append_rows(rows.first(100)) }
+
+          assert_equal (100.0 / group).ceil, file.num_row_groups
+        end
+
+        assert_equal 0, started, "row groups of #{group} rows"
+        assert_equal rows.first(100), read_rows
+      end
+      # One row at a time, and the row group full at the last.
+      started = threads_started do
+        Parket.write(@out, schema: SCHEMA, threads: 4, row_group_rows: 50) { |w| rows.first(100).each { |row| w << row } }
+      end
+
+      assert_equal 0, started
+      # A file that goes on is given threads.
+      started = threads_started do
+        Parket.write(@out, schema: SCHEMA, threads: 4, row_group_rows: 100) { |w| w.append_rows(rows) }
+      end
+
+      assert_includes 1..4, started
+      assert_equal rows, read_rows
+      # And where no file counts as small, the first row group is.
+      with_tuning(small_bytes: 0) do
+        started = threads_started do
+          Parket.write(@out, schema: SCHEMA, threads: 4, row_group_rows: 100) { |w| w.append_rows(rows.first(100)) }
+        end
+
+        assert_includes 1..2, started
+      end
+    end
+  end
+
   # A hand-off that finds no thread idle starts one more, up to as many
   # as the writer may have, and never more than there can be column
   # chunks in the making: two columns in four row groups.
@@ -585,7 +626,7 @@ class WriteControlFlowTest < Minitest::Test
     # Which hand-off waits goes by the thread that appends being quicker
     # than the thread that encodes.
     gc_stress_off
-    with_tuning(handoff_rows: 4, sink_delay: 3000, queue_bytes: 1, inline_close: true) do
+    with_tuning(handoff_rows: 4, sink_delay: 3000, queue_bytes: 1, inline_close: true, small_bytes: 0) do
       writer = nil
       thread = Thread.new do
         Parket.write(@out, schema: SCHEMA, threads: 1, row_group_rows: 4) do |w|

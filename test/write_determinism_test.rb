@@ -202,20 +202,51 @@ class WriteDeterminismTest < Minitest::Test
   # with every wait a writer has forced on it: hand-offs of a few rows,
   # no room for rows that are not encoded yet, one row group at a time,
   # a sink that is slower than the encoders, threads for the smallest
-  # file, and no thread to be had at all.
+  # file, and no thread to be had at all. And with what a writer decides
+  # by the size of things decided the other way: no bytes that row
+  # groups may hold before another is opened, room without end for long
+  # values that wait, no file that is small enough to start no thread,
+  # and none that is not.
   def test_the_settings_of_a_test_run_change_no_byte
     schema = { id: "int64 not null", name: :string, x: :float64 }
     rows = Array.new(3000) { |index| [index, (index % 9).zero? ? nil : "name-#{index % 400}", index * 0.5] }
     shapes = SHAPES.slice("<<", "append_rows", "append_rows of Hashes with String keys", "<< of Hashes with Symbol keys",
                           "append_batch in slices of 13")
-    plain = { queue_bytes: 8 << 20, open_groups: 4, sink_delay: 0, inline_close: true, spawn: true }
+    plain = { queue_bytes: 8 << 20, open_groups: 4, sink_delay: 0, inline_close: true, spawn: true, open_bytes: 0,
+              long_queue_bytes: 0, small_bytes: 64 << 10 }
     reference = with_write_tuning(**plain) { one_file(schema, rows, shapes:, row_group_rows: 400) }
     [{ queue_bytes: 1 }, { open_groups: 1 }, { sink_delay: 1 }, { inline_close: false }, { spawn: false },
-     { queue_bytes: 1, open_groups: 1, inline_close: false }].each do |settings|
+     { queue_bytes: 1, open_groups: 1, inline_close: false }, { open_groups: 0 }, { open_bytes: 1 },
+     { open_bytes: 1, open_groups: 0, sink_delay: 1 }, { long_queue_bytes: 1 << 40, queue_bytes: 1 << 40 },
+     { small_bytes: 0 }, { small_bytes: 1 << 40 }].each do |settings|
       digest = with_write_tuning(**plain, **settings) { one_file(schema, rows, shapes:, row_group_rows: 400) }
 
       assert_equal reference, digest, settings.inspect
     end
+  end
+
+  # A table of many columns that are written with dictionaries, which a
+  # writer without threads encodes a column at a time once it has
+  # gathered some megabytes of rows, or here some kilobytes: the same
+  # bytes as a hand-off at a time, and as on threads.
+  def test_a_wide_table_gives_the_same_bytes_however_its_rows_are_gathered
+    schema = Array.new(80) { |column| ["c#{column}", column.even? ? :int32 : :string] }.to_h
+    rows = Array.new(2500) do |row|
+      Array.new(80) { |column| column.even? ? (row * (column + 1)) % 50 : "v#{(row + column) % 30}" }
+    end
+    shapes = SHAPES.slice("append_rows", "append_batch in slices of 13")
+    [{}, { dictionary: true }, { dictionary: false }].each do |options|
+      digests = [0, 20_000, 32 << 20, 1 << 40].map do |gather|
+        with_write_tuning(handoff_rows: 100, gather_bytes: gather) do
+          one_file(schema, rows, shapes:, row_group_rows: 1000, **options)
+        end
+      end
+
+      assert_equal [digests[0]], digests.uniq, options.inspect
+    end
+    Parket.write(@out, schema:, threads: 0, row_group_rows: 1000) { |w| w.append_rows(rows) }
+
+    assert_equal rows, read_rows
   end
 
   # A file of less than a hand-off is written by the thread that closes

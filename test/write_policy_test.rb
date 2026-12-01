@@ -605,8 +605,12 @@ class WritePolicyTest < Minitest::Test
   # waited for.
   # A BigDecimal is read by the route that is the cheaper one in the
   # bigdecimal that is loaded.
+  # The row groups that are not in the file yet and the bytes they hold
+  # go by the threads and the row groups of the file: 0 is that rule.
+  # And long values wait to be encoded in no more bytes than other rows.
   TUNING = { handoff_rows: 16_384, grid_rows: 1024, handoff_bytes: 4 << 20, column_bytes: 8 << 20, protect: false,
-             queue_bytes: 8 << 20, open_groups: 4, encode: true, sink_delay: 0, inline_close: true, spawn: true,
+             queue_bytes: 8 << 20, long_queue_bytes: 0, open_groups: 0, open_bytes: 0, small_bytes: 64 << 10,
+             gather_bytes: 32 << 20, unheld_bytes: 32 << 20, encode: true, sink_delay: 0, inline_close: true, spawn: true,
              buffers_only: false, decimal_route: BigDecimal::VERSION.to_i >= 4 ? :to_s : :exponent,
              spill_bytes: 8 << 20, drain_bytes: 4 << 20, encode_delay: 0, fault: 0 }.freeze
 
