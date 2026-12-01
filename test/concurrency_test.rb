@@ -291,7 +291,10 @@ class ConcurrencyTest < Minitest::Test
   # stands for a machine with a coarse clock, where 5 ms come out as that
   # much: a runner of CI on macOS, which is where this was seen.
   def test_a_scan_lets_go_of_the_gvl_although_ruby_noted_that_another_thread_wants_it
-    with_tuning(inline_bytes: 0, delay_ms: 25, hold_us: 15_000) do
+    # Batches of 100 ms: a scan holds the GVL for the first 15 ms of each
+    # of its waits, and with batches of 25 ms that alone left the ticker
+    # barely the third of the turns that is asked for here.
+    with_tuning(inline_bytes: 0, delay_ms: 100, hold_us: 15_000) do
       assert_ticked_freely(*ticks_during_a_scan)
     end
   end
