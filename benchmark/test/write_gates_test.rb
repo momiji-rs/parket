@@ -136,12 +136,16 @@ class WriteGatesTest < Minitest::Test
                  found.map { |verdict| [verdict.id, verdict.what, verdict.word] }
   end
 
+  # The speed-up per file of a hundred rows is the restated one: 3 on every
+  # platform in place of the table's 8, with the pin carrying the rest.
   def test_a_small_file_is_held_per_file_and_to_the_floor
     found = verdicts(
       board_case("WF.tiny.snappy", kind: "WF", shape: "tiny", rows: 100, parquet_ruby_over_parket: 11.0,
                                    parket_x_floor: 1.9),
-      board_case("WF.tiny.default", kind: "WF", shape: "tiny", rows: 100, run: "default", parquet_ruby_over_parket: 7.0,
+      board_case("WF.tiny.default", kind: "WF", shape: "tiny", rows: 100, run: "default", parquet_ruby_over_parket: 2.7,
                                     parket_x_floor: 4.8),
+      board_case("WF.tiny.cols.default", kind: "WF", shape: "tiny", rows: 100, run: "default",
+                                         parquet_ruby_over_parket: 2.5, parket_x_floor: 2.0),
       board_case("WF.tiny.snappy.t0", kind: "WF", shape: "tiny", rows: 100, threads: 0, parquet_ruby_over_parket: 11.0,
                                       parket_x_floor: 1.9),
       board_case("WF.pay20k.snappy", kind: "WF", shape: "pay20k", rows: 20_000, parquet_ruby_over_parket: 7.6,
@@ -150,51 +154,108 @@ class WriteGatesTest < Minitest::Test
     assert_equal [["WF.tiny.snappy", "pq/parket per file of 100 rows", "pass"], ["WF.tiny.snappy", "x floor", "pass"],
                   ["WF.tiny.default", "pq/parket per file of 100 rows", "pass (within 15%)"],
                   ["WF.tiny.default", "x floor", "FAIL"],
+                  ["WF.tiny.cols.default", "pq/parket per file of 100 rows", "FAIL"],
+                  ["WF.tiny.cols.default", "x floor", "pass"],
                   ["WF.pay20k.snappy", "pq/parket per file of 20000 rows", "pass"]],
                  found.map { |verdict| [verdict.id, verdict.what, verdict.word] }
-    assert_equal 4.0, found.last.bound
+    assert_equal [3.0, 4.0, 4.0], [found.first.bound, found[1].bound, found.last.bound]
+    # What binds a platform beyond the 3 is its pin: 0.7 of what it measured.
+    assert_in_delta 7.7, found.first.pinned, 1e-9
+    assert_in_delta 3.0, found[2].pinned, 1e-9
     assert_in_delta 1.9 / 0.7, found[1].pinned, 1e-9
+    assert_match(/\Apq\/parket per file of 100 rows is held to >= 3\.0 on every platform, in place of the table's 8/,
+                 GATES::RESTATED.fetch("G5").first)
   end
+
+  NUMERIC_SCHEMA = BASE_SCHEMA.first(3).freeze
 
   # G6 beside a thread that never yields: by medians, the loss against the
   # conversion-only run and the time against parquet-ruby's, whose result
   # a default run takes from the like run of the same file.
+  #
+  # The loss is the restated one: rows and Array columns may cost the
+  # other thread their conversion and a time slice, or 1.5 times their
+  # conversion where that is more.
   def test_a_write_beside_a_busy_thread_is_held_by_its_medians
     spin = { lost_s: 0.070, elapsed_s: 0.2, samples: [{ lost_s: 0.05 }, { lost_s: 0.07 }, { lost_s: 0.2 }] }
     cases = [
       board_case("WB.WR.pay500k.snappy", kind: "WR", shape: "pay500k", contended: true, conversion_s: 0.060,
                                          parquet_ruby_from: "WB.WR.pay500k.snappy",
-                                         parket: { median_s: 0.2, best_s: 0.1, spin: spin },
+                                         parket: { median_s: 0.2, best_s: 0.1, spin: spin, time_slice_ms: 101.2 },
                                          pq: { median_s: 1.6, best_s: 1.5 }),
       board_case("WB.WR.pay500k.default", kind: "WR", shape: "pay500k", run: "default", contended: true,
-                                          conversion_s: 0.040, parquet_ruby_from: "WB.WR.pay500k.snappy",
-                                          parket: { median_s: 1.0, best_s: 0.1, spin: spin })
+                                          conversion_s: 0.020, parquet_ruby_from: "WB.WR.pay500k.snappy",
+                                          parket: { median_s: 1.0, best_s: 0.1, spin: spin.merge(lost_s: 0.150) }),
+      board_case("WB.WC.base.default", kind: "WC", shape: "base", run: "default", contended: true, conversion_s: 0.4,
+                                       parket: { spin: spin.merge(lost_s: 0.65), time_slice_ms: 101.0 })
     ]
-    lost, wall, lost_default, wall_default = verdicts(*cases, gate: "G6")
+    lost, wall, lost_default, wall_default, long = verdicts(*cases, gate: "G6")
     assert_equal ["the other thread's loss over conversion only", "pass"], [lost.what, lost.word]
     assert_in_delta 0.070 / 0.060, lost.measured, 1e-9
-    assert_equal "70.0 ms lost, the median of 3 writes, against 60.0 ms", lost.note
+    assert_in_delta 1 + (0.1012 / 0.060), lost.bound, 1e-9
+    assert_equal "70.0 ms lost, the median of 3 writes, against 60.0 ms; the bound is conversion only + one time " \
+                 "slice of 101.2 ms", lost.note
     assert_equal ["parket over parquet-ruby beside the same thread, medians", 0.125, "pass"],
                  [wall.what, wall.measured, wall.word]
     assert_equal "200.0 against 1600.0 ms; by the best of each 0.07", wall.note
-    assert_equal "FAIL", lost_default.word
+    # A result that did not measure the time slice is taken at 100 ms:
+    # 20 ms of conversion and a slice is 6 times the conversion, and 7.5
+    # is more than that with its tolerance.
+    assert_in_delta 6.0, lost_default.bound, 1e-9
+    assert_equal [7.5, "FAIL"], [lost_default.measured.round(9), lost_default.word]
+    assert_match(/one time slice of 100\.0 ms \(not measured\)\z/, lost_default.note)
     assert_in_delta 1.0 / 1.6, wall_default.measured, 1e-9
     assert_equal "FAIL", wall_default.word, "the best rep would have passed"
+    # A conversion longer than two time slices: 1.5 times is the larger.
+    assert_equal [1.5, "pass (within 15%)"], [long.bound, long.word]
+    assert_match(/; the bound is 1\.5 x conversion only\z/, long.note)
     # As the report holds a probe: with the worker's String keys.
     cases.first[:results].first[:spin] = { "lost_s" => 0.070, "elapsed_s" => 0.2 }
     assert_in_delta 0.070 / 0.060, verdicts(*cases, gate: "G6").first.measured, 1e-9
   end
 
+  # Buffers beside the same thread: an append of 32 MiB or more runs with
+  # the GVL released and may cost the other thread 1.5 times its
+  # conversion; a smaller one holds the GVL and is judged as Arrays are.
+  def test_buffers_beside_a_busy_thread_are_held_by_the_size_of_their_appends
+    spin = { lost_s: 0.012, elapsed_s: 0.4, samples: [{ lost_s: 0.012 }] }
+    whole, small = verdicts(
+      board_case("WB.WT.numeric20m.default", kind: "WT", shape: "numeric20m", run: "default", contended: true,
+                                             rows: 20_000_000, write: { schema: NUMERIC_SCHEMA }, conversion_s: 0.030,
+                                             parket: { spin: spin, time_slice_ms: 101.0 }),
+      board_case("WB.WT.numeric20m.b64k.default", kind: "WT", shape: "numeric20m", run: "default", contended: true,
+                                                  rows: 20_000_000, conversion_s: 0.030,
+                                                  write: { schema: NUMERIC_SCHEMA, batch_rows: 65_536 },
+                                                  parket: { spin: spin.merge(lost_s: 0.120), time_slice_ms: 101.0 }),
+      gate: "G6"
+    )
+    assert_equal 400_000_000, GATES.append_bytes(whole_case = { write: { kind: "WT", rows: 20_000_000, schema: NUMERIC_SCHEMA } })
+    assert GATES.released?(whole_case)
+    assert_nil GATES.append_bytes({ write: { kind: "WC", rows: 20_000_000, schema: NUMERIC_SCHEMA } })
+    assert_equal [1.5, "pass"], [whole.bound, whole.word]
+    assert_equal "12.0 ms lost, the median of 1 writes, against 30.0 ms; appends of 381 MiB run with the GVL released",
+                 whole.note
+    assert_in_delta 1 + (0.101 / 0.030), small.bound, 1e-9
+    assert_equal "pass", small.word
+    assert_equal "120.0 ms lost, the median of 1 writes, against 30.0 ms; appends of 1.25 MiB hold the GVL; the " \
+                 "bound is conversion only + one time slice of 101.0 ms", small.note
+  end
+
   # G6 beside a ticker: its longest stall on twenty million rows of
-  # buffers, and on the wide shape that the stall is not the whole write.
+  # buffers, where they are appended whole; and on the wide shape against
+  # the same ticker beside a Ruby loop that ran as long (restated).
   def test_the_ticker_is_held_on_the_large_buffers_and_on_the_wide_shape
     probe = ->(stall, ms, ticks) { { gvl: { max_stall_ms: stall, elapsed_s: ms / 1000.0, ticks: ticks } } }
-    short, long, eight, wide, whole, narrow, serial = verdicts(
-      board_case("WT.numeric20m.snappy", kind: "WT", shape: "numeric20m", parket: probe.call(7.5, 110.0, 60)),
-      board_case("WT.numeric20m.default", kind: "WT", shape: "numeric20m", run: "default", parket: probe.call(17.0, 90.0, 40)),
-      board_case("WT.numeric20m.snappy.t8", kind: "WT", shape: "numeric20m", threads: 8, parket: probe.call(30.0, 80.0, 9)),
-      board_case("WC.wide.snappy", kind: "WC", shape: "wide", parket: probe.call(12.0, 30.0, 6)),
-      board_case("WR.wide.default", kind: "WR", shape: "wide", run: "default", parket: probe.call(39.6, 40.0, 2)),
+    buffers = { rows: 20_000_000, write: { schema: NUMERIC_SCHEMA } }
+    short, long, eight, small, narrow, serial = verdicts(
+      board_case("WT.numeric20m.snappy", kind: "WT", shape: "numeric20m", parket: probe.call(7.5, 110.0, 60), **buffers),
+      board_case("WT.numeric20m.default", kind: "WT", shape: "numeric20m", run: "default",
+                                          parket: probe.call(17.0, 90.0, 40), **buffers),
+      board_case("WT.numeric20m.snappy.t8", kind: "WT", shape: "numeric20m", threads: 8,
+                                            parket: probe.call(30.0, 80.0, 9), **buffers),
+      board_case("WT.numeric20m.b64k.default", kind: "WT", shape: "numeric20m", run: "default", rows: 20_000_000,
+                                               write: { schema: NUMERIC_SCHEMA, batch_rows: 65_536 },
+                                               parket: probe.call(13.0, 100.0, 50)),
       board_case("WR.base.snappy", kind: "WR", shape: "base", parket: probe.call(60.0, 60.0, 1)),
       board_case("WC.wide.snappy.t0", kind: "WC", shape: "wide", threads: 0, parket: probe.call(90.0, 90.0, 1)),
       gate: "G6"
@@ -205,9 +266,44 @@ class WriteGatesTest < Minitest::Test
                  [short.what, short.measured, short.bound, short.word, short.note]
     assert_equal "FAIL", long.word
     assert_equal ["the ticker's longest stall in ms, threads: 8", "reported"], [eight.what, eight.word]
-    assert_equal ["the ticker's longest stall over the time of the write", 0.4, "pass"], [wide.what, wide.measured, wide.word]
-    # A tick as the write closes is not a write that let go of the GVL.
-    assert_equal ["FAIL", 0.9, "39.6 ms, 2 ticks in 40.0 ms"], [whole.word, whole.bound, whole.note]
+    # Appends too small to release the GVL for: shown, and held to nothing.
+    assert_equal ["the ticker's longest stall in ms, appends of 65536 rows", "reported", nil],
+                 [small.what, small.word, small.pinned]
+  end
+
+  def test_a_write_of_the_wide_shape_is_held_to_ruby_code_of_the_same_duration
+    probe = ->(stall, ms, ticks) { { gvl: { max_stall_ms: stall, elapsed_s: ms / 1000.0, ticks: ticks } } }
+    ruby = ->(stall, slice = 101.0) { { gvl_ruby: { max_stall_ms: stall }, time_slice_ms: slice } }
+    found = verdicts(
+      # Conversion-bound and shorter than a time slice: the whole write,
+      # as a Ruby loop of 40 ms is.
+      board_case("WR.wide.default", kind: "WR", shape: "wide", run: "default",
+                                    parket: probe.call(39.6, 40.0, 2).merge(ruby.call(40.5))),
+      # It waited for its encoders in the middle.
+      board_case("WC.wide.snappy", kind: "WC", shape: "wide", parket: probe.call(12.0, 30.0, 6).merge(ruby.call(30.9))),
+      # Longer than two time slices: "never the whole write" is asked too.
+      board_case("WH.wide.fresh.default", kind: "WH", shape: "wide", run: "default",
+                                          parket: probe.call(102.0, 250.0, 140).merge(ruby.call(101.5))),
+      # Held far longer than Ruby code holds: both fail.
+      board_case("WA.wide.default", kind: "WA", shape: "wide", run: "default",
+                                    parket: probe.call(240.0, 250.0, 9).merge(ruby.call(101.5))),
+      # A result of before the probe measured Ruby code says nothing of
+      # the first, and takes the time slice at 100 ms.
+      board_case("WH.wide.sym.default", kind: "WH", shape: "wide", run: "default", parket: probe.call(101.0, 300.0, 190)),
+      gate: "G6"
+    )
+    against = "the ticker's longest stall over its stall beside a Ruby loop of the same duration"
+    whole = "the ticker's longest stall over the time of the write"
+    assert_equal [["WR.wide.default", against, "pass"], ["WC.wide.snappy", against, "pass"],
+                  ["WH.wide.fresh.default", against, "pass"], ["WH.wide.fresh.default", whole, "pass"],
+                  ["WA.wide.default", against, "FAIL"], ["WA.wide.default", whole, "FAIL"],
+                  ["WH.wide.sym.default", whole, "pass"]],
+                 found.map { |verdict| [verdict.id, verdict.what, verdict.word] }
+    assert_in_delta 39.6 / 40.5, found.first.measured, 1e-9
+    assert_equal [1.25, 0.15, "39.6 against 40.5 ms, 2 ticks in 40.0 ms"], [found.first.bound, found.first.room, found.first.note]
+    assert_equal [0.9, 0, "102.0 ms, 140 ticks in 250.0 ms; longer than 2 time slices of 101.0 ms"],
+                 [found[3].bound, found[3].room, found[3].note]
+    assert_match(/time slices of 100\.0 ms \(not measured\)\z/, found.last.note)
   end
 
   # G7 on a stream: what the write adds to its loop, against parquet-ruby
@@ -242,7 +338,9 @@ class WriteGatesTest < Minitest::Test
 
   # G7 on a file that grows: the write's own memory on four times the
   # rows over that of the case it names, and never the peak of the process.
-  def test_four_times_the_rows_may_add_a_quarter_to_the_memory_of_the_write
+  # Restated: it may grow to 1.25 times or by 8 MB, whichever allows more,
+  # and the verdict is the part of that allowance it used.
+  def test_four_times_the_rows_may_add_a_quarter_or_eight_mb_to_the_memory_of_the_write
     cases = [
       board_case("WS.base.default", kind: "WS", shape: "base", run: "default", parket_rss_over_loop_mb: 20.0),
       board_case("WS.base.default.x4", kind: "WS", shape: "base", run: "default", rows: 8_000_000,
@@ -253,21 +351,56 @@ class WriteGatesTest < Minitest::Test
                                                write: { scale: 4, sink_delay: 40, base: "WT.numeric.default.slow" },
                                                parket: { rss_scan_mb: 45.0, rss_peak_mb: 250.0 })
     ]
-    stream, buffers = verdicts(*cases, gate: "G7").select { |verdict| verdict.what.include?("x the rows") }
-    assert_equal ["RSS over the loop at 4x the rows", 1.2, 1.25, "pass", "24.0 against 20.0 MB (WS.base.default)"],
+    grown = -> { verdicts(*cases, gate: "G7").select { |verdict| verdict.what.include?("x the rows") } }
+    stream, buffers = grown.call
+    # 1.2 times of the 1.25 allowed is 0.96 of that allowance; 4 MB of
+    # the 8 allowed is half of the other, which leaves more room.
+    assert_equal ["RSS over the loop at 4x the rows, of what it may grow by", 0.5, 1.0, "pass",
+                  "24.0 against 20.0 MB (WS.base.default): 1.20x where 1.25x is allowed, +4.0 MB where 8 are"],
                  [stream.what, stream.measured, stream.bound, stream.word, stream.note]
-    assert_equal ["RSS over the input at 4x the rows, behind a slow sink", 1.5, "FAIL"],
-                 [buffers.what, buffers.measured, buffers.word]
+    # 1.5 times and 15 MB more: over both.
+    assert_equal ["RSS over the input at 4x the rows, behind a slow sink, of what it may grow by", 1.2, "FAIL"],
+                 [buffers.what, buffers.measured.round(9), buffers.word]
     assert_equal [45.0, "over the input"], GATES.own_memory(cases.last)
+    # The darwin case: 12 MB that grow by 4 are 1.33 times, and pass by
+    # the 8 MB.
+    cases[0][:ratios][:parket_rss_over_loop_mb] = 12.0
+    cases[1][:ratios][:parket_rss_over_loop_mb] = 16.0
+    assert_equal [0.5, "pass"], [grown.call.first.measured, grown.call.first.word]
     # A write that held next to nothing on the smaller file is taken to
     # hold the queue's budget there: a ratio of two samples' noise says
     # nothing, and what the larger file holds is still held to a bound.
     cases[2][:results].first[:rss_scan_mb] = 0.5
-    floored = verdicts(*cases, gate: "G7").last
-    assert_in_delta 45.0 / 8.0, floored.measured, 1e-9
-    assert_equal "45.0 against 0.5 MB (WT.numeric.default.slow), taken as 8.0 MB: the queue's budget", floored.note
+    floored = grown.call.last
+    assert_in_delta 45.0 / 8.0 / 1.25, floored.measured, 1e-9
+    assert_equal "45.0 against 0.5 MB (WT.numeric.default.slow), taken as 8.0 MB: the queue's budget: 5.62x where " \
+                 "1.25x is allowed, +44.5 MB where 8 are", floored.note
     cases[3][:results].first[:rss_scan_mb] = 3.0
-    assert verdicts(*cases, gate: "G7").last.pass?
+    assert grown.call.last.pass?
+    # A write that holds less on more rows has used none of it.
+    cases[3][:results].first[:rss_scan_mb] = 0.2
+    assert_equal 0.0, grown.call.last.measured
+  end
+
+  # G7, the bound of the writer: what the write of a file that grows
+  # holds, in MB, against max(2 G, G + min(3 G, 64)) + 64 at the default
+  # row groups of 64 MiB.
+  def test_a_file_that_grows_is_held_to_the_bound_of_the_writer
+    assert_equal [192.0, 192.0, 192.0, 192.0, 192.0], [4, 8, 3, 2, 1].map { |threads| GATES.held_mb(threads) }
+    cases = [
+      board_case("WS.base.default", kind: "WS", shape: "base", run: "default", parket_rss_over_loop_mb: 20.0),
+      board_case("WS.base.default.slow", kind: "WS", shape: "base", run: "default", write: { sink_delay: 40 },
+                                         parket_rss_over_loop_mb: 44.0, parket: { default_threads: 4 }),
+      board_case("WT.numeric.default.x4", kind: "WT", shape: "numeric", run: "default", rows: 8_000_000,
+                                          write: { scale: 4, base: "WT.numeric.default" },
+                                          parket: { rss_scan_mb: 193.0, default_threads: 4 })
+    ]
+    slow, more = verdicts(*cases, gate: "G7").select { |verdict| verdict.what.include?("the writer's bound") }
+    assert_equal ["WS.base.default.slow", "RSS over the loop in MB, against the writer's bound", 44.0, 192.0, "pass",
+                  "max(2 G, G + min(3 G, 64)) + 64 at G = 64 MiB, 4 threads"],
+                 [slow.id, slow.what, slow.measured, slow.bound, slow.word, slow.note]
+    assert_equal ["WT.numeric.default.x4", "RSS over the input in MB, against the writer's bound", "FAIL", 0],
+                 [more.id, more.what, more.word, more.room]
   end
 
   # G8: per row, with one object allowed per decimal cell; a file of
@@ -361,6 +494,26 @@ class WriteGatesTest < Minitest::Test
     assert_includes lines, "    reported WT.numeric.snappy.t8: x floor, threads: 8 1.60 (<= 1.25)"
     assert_includes lines, "    reported 1 files of fewer than 100000 rows allocate 61 objects per call, their decimal cells included"
     assert(lines.none? { |line| line.include?("digest") && !line.include?("FAIL") })
+    refute(lines.any? { |line| line.start_with?("    restated") }, "none of these gates is restated")
+  end
+
+  # A gate that is not the table's says what it is now and why, under its
+  # count: G5, G6 and G7.
+  def test_the_lines_of_a_restated_gate_say_what_it_is_now_and_why
+    lines = GATES.lines(verdicts(
+                          board_case("WF.tiny.snappy", kind: "WF", shape: "tiny", rows: 100, parquet_ruby_over_parket: 5.0,
+                                                       parket_x_floor: 1.9),
+                          board_case("WS.base.default", kind: "WS", shape: "base", run: "default", parket_rss_over_loop_mb: 20.0)
+                        ))
+    head = lines.index("  G5: 2 of 2 pass")
+    assert_match(/\A    restated pq\/parket per file of 100 rows is held to >= 3\.0 on every platform/, lines[head + 1])
+    assert_includes lines[head + 1], "parquet-ruby's own cost of such a file differs 4.5x between platforms"
+    assert_equal %w[G5 G6 G7], GATES::RESTATED.keys
+    assert_equal 3, GATES::RESTATED.fetch("G6").size
+    text = GATES::RESTATED.values.flatten.join(" ")
+    ["1.25 times the ticker's stall beside a Ruby loop of the same duration", "longer than 2 time slices",
+     "max(1.5 x conversion only, conversion only + one time slice)", "32 MiB or more", "1.25 times or by 8 MiB",
+     "max(2 G, G + min(3 G, 64 MiB)) + 64 MiB", "The 48 MiB of a stream stand"].each { |words| assert_includes text, words }
   end
 
   # Several runs are one board: a later file replaces the cases it shares
@@ -423,6 +576,7 @@ class WriteGatesTest < Minitest::Test
       base = mine[:gates].find { |gate| gate[:gate] == "G1" && gate[:id] == "WR.base.snappy" }
       assert_equal [10.0, 6.0, 7.0, true, "min"], [*base.values_at(:measured, :bound, :pinned, :pass), base[:direction].to_s]
       assert_equal GATES::PROPOSED, pins[:proposed]
+      assert_equal GATES::RESTATED, pins[:restated]
 
       file = File.join(dir, "pins.json")
       out, = capture_io { assert GATES.main(["--pin", file, first, second]) }

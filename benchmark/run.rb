@@ -562,6 +562,12 @@ module Bench
       found = { "gvl" => worst && worst["gvl"], "rss_loaded_kb" => middle["rss_loaded_kb"], "rss_kb" => middle["rss_kb"] }
       # Of a write beside a busy thread: what that thread lost to it.
       found["spin"] = middle["spin"] if middle["spin"]
+      # Of a write a gate holds to Ruby code: the ticker beside a Ruby loop
+      # as long as the write, from the process of the stall it is compared
+      # with, and the time slice, the least any of the processes read.
+      found["gvl_ruby"] = worst["gvl_ruby"] if worst && worst["gvl_ruby"]
+      slices = samples.filter_map { |sample| sample["time_slice_ms"] }
+      found["time_slice_ms"] = slices.min unless slices.empty?
       if count > 1
         found["rss_kb_seen"] = samples.map { |sample| sample["rss_kb"] }
         found["stalls_ms_seen"] = samples.filter_map { |sample| sample.dig("gvl", "max_stall_ms") }

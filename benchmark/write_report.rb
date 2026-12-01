@@ -28,7 +28,7 @@ module Bench
       { kind: write.kind, shape: write.shape, data: write.data, run: write.run, codec: write.codec,
         rg_rows: write.rg_rows, flush: write.flush, conversion: write.conversion ? true : false, conv: write.conv,
         enum: write.enum, loop: write.loop, scale: write.scale, sink_delay: write.sink_delay, base: write.base,
-        bundle: kase.bundle, schema: write.shape_of.columns, rows: write.shape_of.rows,
+        batch_rows: write.batch_rows, bundle: kase.bundle, schema: write.shape_of.columns, rows: write.shape_of.rows,
         floor_layout_from: from }.compact
     end
 
@@ -40,7 +40,7 @@ module Bench
         bigdecimal: rounds.first["bigdecimal"], row_group_rows: check["row_group_rows"], schema: check["schema"],
         compression: check["compression"], dictionary_groups: check["dictionary_groups"],
         encodings: check["encodings"], chunks: check["chunks"], created_by: check["created_by"],
-        spin: check["spin"] }.compact
+        spin: check["spin"], gvl_ruby: check["gvl_ruby"], time_slice_ms: check["time_slice_ms"] }.compact
     end
 
     # +threads+ is the `threads:` of parket the floor stands for: 0 and 1
@@ -512,10 +512,12 @@ module Bench
 
       ["== Writing: the gates (specification section 5), from the ratios of this run ==",
        *WriteGates.lines(verdicts),
-       "A gate is judged where both sides of its ratio ran. `pin` is the threshold proposed for later runs: " \
-       "#{WriteGates::PIN} of the measured ratio,",
-       "and never looser than the table's. G1 to G6 are judged with #{(WriteGates::TOLERANCE * 100).round}% of " \
-       "room. `ruby benchmark/write_gates.rb --pin FILE RESULT.json` writes them out."]
+       "A gate is judged where both sides of its ratio ran. `pin` is the threshold a later run of the platform is " \
+       "held to: #{WriteGates::PIN} of the measured ratio,",
+       "and never looser than the table's or, of a gate that is restated, than what is said under it. G1 to G6 are " \
+       "judged with #{(WriteGates::TOLERANCE * 100).round}% of room.",
+       "`bundle exec rake bench:baseline` pins the gates of a run in benchmark/write_gates.json, and `bench:guard` " \
+       "holds a run to them."]
     end
 
     # What `threads:` buys a write, per call and run.

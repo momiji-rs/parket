@@ -125,7 +125,11 @@ module Bench
       reset_peak
       written = nil
       gvl = Bench.gvl_probe { written = write_once }
-      { rss_loaded_kb: before_kb, gvl: gvl, bytes: written[:bytes] }
+      found = { rss_loaded_kb: before_kb, gvl: gvl, bytes: written[:bytes] }
+      # After the write, and of no case whose memory a gate holds: the
+      # loops allocate nothing, but they are not the write.
+      found.merge!(Bench.ruby_probe(gvl[:elapsed_s])) if Bench.against_ruby?(@case, @impl)
+      found
     end
 
     # What the write costs a Ruby thread that only counts, write by write
@@ -139,7 +143,10 @@ module Bench
       middle = ->(key) { samples.map { |sample| sample[key] }.sort[samples.size / 2] }
       spin = { elapsed_s: middle.call(:elapsed_s), lost_s: middle.call(:lost_s), spins: middle.call(:spins),
                spins_per_s_alone: middle.call(:spins_per_s_alone), samples: samples }
-      { rss_loaded_kb: before_kb, spin: spin, bytes: written[:bytes] }
+      found = { rss_loaded_kb: before_kb, spin: spin, bytes: written[:bytes] }
+      # Once the writes are over and their busy thread has ended.
+      found[:time_slice_ms] = Bench.time_slice_ms if Bench.against_ruby?(@case, @impl)
+      found.compact
     end
   end
 end

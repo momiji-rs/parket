@@ -181,6 +181,47 @@ class WriteWorkerTest < Minitest::Test
     # that thread.
     contended = Bench.find_case("WB.WR.pay500k.snappy")
     assert contended.contended
+    # Neither measured Ruby code: no gate holds parquet-ruby to it.
+    refute probe.key?("gvl_ruby")
+    refute probe.key?("time_slice_ms")
+  end
+
+  # The gates that are stated against Ruby code (G6) read it from the
+  # probe of the case itself: the ticker beside a Ruby loop that runs as
+  # long as the write did, and the time slice of the platform.
+  def test_the_probe_of_a_case_held_to_ruby_code_measures_ruby_code_too
+    wide = Bench.find_case("WR.wide.default")
+    assert Bench.against_ruby?(wide, "parket")
+    refute Bench.against_ruby?(wide, "parquet-ruby")
+    refute Bench.against_ruby?(Bench.find_case("WR.wide.default.t0"), "parket"), "threads: 0 holds the GVL by design"
+    refute Bench.against_ruby?(Bench.find_case("WR.wide.conv"), "parket")
+    refute Bench.against_ruby?(Bench.find_case("WR.base.default"), "parket")
+    refute Bench.against_ruby?(Bench.find_case("R1"), "parket")
+    %w[WB.WR.pay500k.snappy WB.WC.base.default WB.WT.numeric20m.default WB.WT.numeric20m.b64k.default].each do |id|
+      assert Bench.against_ruby?(Bench.find_case(id), "parket"), id
+    end
+
+    probe = worker("parket", "WR.wide.default", "--probe")
+    write, ruby = probe.values_at("gvl", "gvl_ruby")
+    # The loop ran as long as the write, and never waits: the ticker saw
+    # all of it, or a time slice of it.
+    assert_in_delta write["elapsed_s"], ruby["elapsed_s"], 0.005
+    assert_operator ruby["max_stall_ms"], :>=, [ruby["elapsed_s"] * 1000, 90].min * 0.9
+    # 100 ms on x86_64-linux, some 118 ms on arm64-darwin.
+    assert_includes 95.0..150.0, probe["time_slice_ms"]
+    spin = worker("parket", "WF.tiny.snappy", "--spin")
+    refute spin.key?("time_slice_ms"), "only a case beside a busy thread"
+  end
+
+  def test_the_time_slice_is_the_shortest_whole_slice_the_ticker_waited
+    gaps = Bench.ticker_gaps { Bench.busy(0.25) }
+    assert_operator gaps.size, :>=, 2
+    assert_in_delta 250, gaps.sum, 30
+    slice = Bench.time_slice_ms
+    assert_includes 95.0..150.0, slice
+    started = Bench.now
+    Bench.busy(0.02)
+    assert_in_delta 0.02, Bench.now - started, 0.01
   end
 
   # `--digest` reads any file back as the check does. A file of other rows
@@ -541,6 +582,46 @@ class WriteRunTest < Minitest::Test
     %w[WS.base.snappy WS.base.pq8m WS.pay500k.default WS.base.default.x4 WT.numeric.default WT.numeric.default.slow.x4
        WT.numeric20m.default.t8].each { |id| assert_includes gated, id }
     %w[WR.base.snappy WS.base.conv WB.WT.numeric20m.snappy WT.numeric.snappy WT.numeric20m.conv].each { |id| refute_includes gated, id }
+    # The small batches of buffers: their stall is shown beside that of
+    # the whole columns, from as many processes.
+    %w[WT.numeric20m.b64k.snappy WT.numeric20m.b64k.default].each { |id| assert_includes gated, id }
+    refute_includes gated, "WB.WT.numeric20m.b64k.default"
+  end
+
+  # A launcher whose probe passes print the lines it is given.
+  class Lines
+    def initialize(lines)
+      @lines = lines.each
+    end
+
+    def worker(*) = [{}, %w[probe]]
+
+    def measure(_env, _command) = [JSON.generate(@lines.next), "", true, 900]
+  end
+
+  # What a probe measured of Ruby code goes with the stall it is compared
+  # with: the loop of the process with the longest stall, and the least
+  # time slice any of them read, which is the one nothing else lengthened.
+  def test_a_probe_keeps_what_it_measured_of_ruby_code
+    probed = lambda do |id, lines|
+      options = Bench::Run::Options.new(suite: :"write-full", only: [id], data_dir: Bench::DATA_DIR, out_dir: Dir.tmpdir)
+      Bench::Run.new(options, Lines.new(lines)).send(:probed, Bench.find_case(id), "parket", ["parket", id])
+    end
+    line = ->(stall, ruby, slice) { { "gvl" => { "max_stall_ms" => stall }, "gvl_ruby" => { "max_stall_ms" => ruby }, "time_slice_ms" => slice } }
+    found = probed.call("WR.wide.default", [line.call(40.0, 41.0, 100.6)])
+    assert_equal [40.0, 41.0, 100.6], [found["gvl"]["max_stall_ms"], found["gvl_ruby"]["max_stall_ms"], found["time_slice_ms"]]
+    lines = [line.call(5.0, 50.0, 119.0), line.call(17.0, 51.0, 117.2), line.call(6.0, 52.0, 131.0),
+             line.call(9.0, 53.0, 118.0), line.call(8.0, 54.0, 117.9)]
+    found = probed.call("WT.numeric20m.snappy", lines)
+    assert_equal [17.0, 51.0, 117.2], [found["gvl"]["max_stall_ms"], found["gvl_ruby"]["max_stall_ms"], found["time_slice_ms"]]
+    # Beside a busy thread there is no ticker, and the slice all the same.
+    found = probed.call("WB.WC.base.snappy", [{ "spin" => { "lost_s" => 0.1 }, "time_slice_ms" => 100.4 }])
+    assert_equal [nil, { "lost_s" => 0.1 }, 100.4], found.values_at("gvl", "spin", "time_slice_ms")
+    refute found.key?("gvl_ruby")
+    # A case no gate holds to Ruby code has neither.
+    found = probed.call("WR.base.snappy", [{ "gvl" => { "max_stall_ms" => 60.0 } }])
+    refute found.key?("gvl_ruby")
+    refute found.key?("time_slice_ms")
   end
 
   # `--own-layout`: the floor keeps to its own reading of the rules, so
@@ -900,14 +981,21 @@ class WriteReportTest < Minitest::Test
     report = report(ids: ids, floors: floors,
                     timed: { %w[parket WB.WC.base.snappy] => timed(0.3), %w[parquet-ruby WB.WC.base.snappy] => timed(2.0),
                              %w[parket WC.base.conv] => timed(0.05) },
-                    checks: { %w[parket WB.WC.base.snappy] => check(bytes: 25_900_000, spin: spin.call(0.06), gvl: nil),
+                    checks: { %w[parket WB.WC.base.snappy] => check(bytes: 25_900_000, spin: spin.call(0.06), gvl: nil,
+                                                                    time_slice_ms: 100.5),
                               %w[parquet-ruby WB.WC.base.snappy] => check(spin: spin.call(1.9), gvl: nil) })
     text = printed(report)
     assert_includes text, "== Writing beside a busy thread (WB) =="
     assert_match(/^WB\.WC\.base\.snappy +parket +300\.0 +300\.0 +60\.00 +30\.00 to 120\.0 +20% +50\.00 +1\.20$/, text)
     assert_match(/^WB\.WC\.base\.snappy +parquet-ruby +2000\.0 +2000\.0 +1900\.0 +950\.0 to 3800\.0 +633%$/, text)
-    assert_includes text, "    closest  WB.WC.base.snappy: the other thread's loss over conversion only 1.20 (<= 1.30; pin 1.30) " \
-                          "[60.0 ms lost, the median of 2 writes, against 50.0 ms]"
+    # Held to its conversion and one time slice, which the probe of the
+    # case measured (the restated G6), and the report says so.
+    assert_in_delta 100.5, report.instance_variable_get(:@summary).first[:results].first[:time_slice_ms], 1e-9
+    assert_includes text, "    closest  WB.WC.base.snappy: the other thread's loss over conversion only 1.20 (<= 3.01; pin 1.71) " \
+                          "[60.0 ms lost, the median of 2 writes, against 50.0 ms; the bound is conversion only + one " \
+                          "time slice of 100.5 ms]"
+    assert_includes text, "    restated (b) beside a busy thread, rows and Array columns: that thread may lose " \
+                          "max(1.5 x conversion only, conversion only + one time slice)"
     assert_includes text, "    closest  WB.WC.base.snappy: parket over parquet-ruby beside the same thread, medians 0.15 " \
                           "(<= 0.50; pin 0.21) [300.0 against 2000.0 ms; by the best of each 0.15]"
   end
@@ -937,8 +1025,13 @@ class WriteReportTest < Minitest::Test
     assert_includes text, "== Writing: the memory of a file that grows (G7) =="
     assert_match(/^WS\.base\.default +2000000 +60\.0 +20\.0 +over the loop$/, text)
     assert_match(/^WS\.base\.default\.x4 +8000000 +70\.0 +25\.0 +over the loop +1\.25 +1\.17$/, text)
-    assert_includes text, "WS.base.default.x4: RSS over the loop at 4x the rows 1.25 (<= 1.25; pin 1.25) " \
-                          "[25.0 against 20.0 MB (WS.base.default)]"
+    # A quarter more, which is all of one allowance, and 5 MB of the 8
+    # the other allows (the restated G7); and far under the writer's bound.
+    assert_includes text, "WS.base.default.x4: RSS over the loop at 4x the rows, of what it may grow by 0.62 (<= 1.00; " \
+                          "pin 0.89) [25.0 against 20.0 MB (WS.base.default): 1.25x where 1.25x is allowed, +5.0 MB " \
+                          "where 8 are]"
+    assert_includes text, "WS.base.default.x4: RSS over the loop in MB, against the writer's bound 25.00 (<= 192; " \
+                          "pin 35.71) [max(2 G, G + min(3 G, 64)) + 64 at G = 64 MiB, 4 threads]"
     # Against parquet-ruby told nothing, whose stream is the like run's.
     assert_includes text, "WS.base.default: RSS over the loop, over parquet-ruby's told nothing 0.0446 (<= 0.50; " \
                           "pin 0.0637) [20.0 against 448.3 MB]"

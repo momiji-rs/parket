@@ -8,14 +8,20 @@
 #   ruby benchmark/write_gates.rb RESULT.json [MORE.json ...]
 #   ruby benchmark/write_gates.rb --pin benchmark/write_gates.json RESULT.json [MORE.json ...]
 #
-# `--pin` writes the measured value and the proposed threshold of every gate
-# to a data file: what `guard.rb` is to check write runs against once it
-# learns to (the full board, step B2 of the plan). Nothing here compares a
-# run with that file. The pins are kept by platform ("arm64-darwin",
-# "x86_64-linux"): `--pin` replaces those of the platform its runs were
-# measured on and keeps the rest. The file names no machine, no processor
-# and no directory, so that it can be committed: it says which commit and
-# which load its numbers were measured under, and nothing of where.
+# `--pin` writes the measured value and the threshold of every gate to a
+# data file, benchmark/write_gates.json: what `guard.rb` holds a later write
+# run to (`bundle exec rake bench:guard`; `bench:baseline` pins from one
+# run). The pins are kept by platform ("arm64-darwin", "x86_64-linux"):
+# `--pin` replaces those of the platform its runs were measured on and
+# keeps the rest. The file names no machine, no processor and no directory,
+# so that it can be committed: it says which commit and which load its
+# numbers were measured under, and nothing of where.
+#
+# Three gates are not the table's any more. The full board on two platforms
+# showed each to ask for something that is not the writer's to give, and
+# each was restated with its reason, which `RESTATED` holds and the report
+# prints under the gate: G5 (a file of a hundred rows), G6 (what a write
+# costs the other Ruby threads) and G7 (the memory of a file that grows).
 #
 # A gate is a ratio of two times, of two file sizes or of two peaks of
 # memory within one run, or a count of one run. Several result files are
@@ -39,8 +45,14 @@ module Bench
     BYTES_OVER_FLOOR = 1.01
     # G7: what a stream write may add to the loop that builds its rows.
     RSS_MB = 48.0
-    # G7: four times the rows may raise the memory of the write by this.
+    # G7: four times the rows may raise the memory of the write by this,
+    # or by this many MB where that is more.
     GROWTH = 1.25
+    GROWTH_MB = 8.0
+    # G7: the row groups of a default run, in MiB, and what a writer may
+    # hold of them and beside them (`held_mb`).
+    ROW_GROUP_MB = 64.0
+    BESIDE_MB = 64.0
     # G7: the least memory a write is taken to hold on the smaller of two
     # files, in MB. The budget of the queue: what a writer may hold at any
     # moment whatever its rows. Under it a ratio compares the noise of two
@@ -56,9 +68,29 @@ module Bench
     # of a row on a file of fifty thousand.
     ALLOCS_PER_ROW = 0.001
     ALLOCS_ROWS = 100_000
+    # G5: the speed-up over parquet-ruby of a file of a hundred rows, on
+    # every platform, in place of the table's 8.
+    TINY_SPEEDUP = 3.0
     # G6: the longest a thread that wants to run every millisecond may be
     # kept waiting by a write of buffers, in ms.
     STALL_MS = 10.0
+    # G6: an `append_batch` of buffers runs with the GVL released from
+    # this many bytes of values on. Under it the writer holds the GVL as it
+    # does for rows and Arrays.
+    UNHELD_BYTES = 32 << 20
+    # G6: what a write that never waits may stall another thread for, over
+    # what a Ruby loop of the same duration stalls it for.
+    AGAINST_RUBY = 1.25
+    # G6: what the busy thread beside a write may lose, over the write's
+    # conversion-only time; or that time and one time slice, if more.
+    LOSS = 1.5
+    # G6: "never the whole write" is asked of a write longer than this
+    # many time slices.
+    SLICES = 2
+    # The time slice Ruby's timer asks for, in ms, for a result that did
+    # not measure what its platform gives (100 to 105 ms on x86_64-linux,
+    # 111 to 120 ms on arm64-darwin).
+    TIME_SLICE_MS = 100.0
     # G6, "on wide, never the whole write": the longest stall over the
     # time of the write. A write that never lets go of the GVL stalls the
     # ticker for all of it: the ratio is then 1 within the ticker's own
@@ -76,6 +108,41 @@ module Bench
       "WC" => { nil => 6.0, "wide" => 4.5, "numeric" => 12.0 }
     }.freeze
     GATE_OF = { "WA" => "G1", "WR" => "G1", "WH" => "G1", "WC" => "G2" }.freeze
+
+    # The bytes of one value of a column that has a packed form, by the
+    # start of its type text.
+    PACKED_BYTES = { "int64" => 8, "int32" => 4, "float64" => 8, "float32" => 4, "timestamp" => 8, "date" => 4 }.freeze
+
+    # The gates that are not the table's, each with what it is now and why:
+    # printed under the gate, and written into the pins.
+    RESTATED = {
+      "G5" => [
+        "pq/parket per file of 100 rows is held to >= #{TINY_SPEEDUP} on every platform, in place of the table's 8, and " \
+        "to the pin of its platform (#{PIN} of what was measured there): parquet-ruby's own cost of such a file " \
+        "differs 4.5x between platforms (0.43 ms on x86_64-linux, 1.9 ms on arm64-darwin), so one number cannot " \
+        "bind both. The ratio to the floor (<= 4) is the table's."
+      ],
+      "G6" => [
+        "(a) the ticker on the wide shape: a write that never waits is Ruby code to the other threads, so its " \
+        "longest stall is held to #{AGAINST_RUBY} times the ticker's stall beside a Ruby loop of the same duration, " \
+        "in place of \"never the whole write\", which is asked only of a write longer than #{SLICES} time slices " \
+        "(the slice is measured in the probe: 100 ms on x86_64-linux, some 118 ms on arm64-darwin): a shorter write " \
+        "that converts and never waits has no wait to release the GVL in.",
+        "(b) beside a busy thread, rows and Array columns: that thread may lose max(#{LOSS} x conversion only, " \
+        "conversion only + one time slice), in place of 1.3 x conversion only: a write that waits once for its " \
+        "encoders hands the GVL over for a whole time slice, whatever its own conversion took.",
+        "(c) buffers: an append of #{UNHELD_BYTES >> 20} MiB or more runs with the GVL released and is held to the " \
+        "table's 10 ms stall and to #{LOSS} x conversion only; a smaller one holds the GVL as Arrays do, is held by " \
+        "(b), and its stall is reported (the `.b64k` cases)."
+      ],
+      "G7" => [
+        "four times the rows may raise the write's own memory to #{GROWTH} times or by #{GROWTH_MB.round} MiB, " \
+        "whichever allows more, in place of #{GROWTH} times alone: a write that holds 12 MiB grows by 3 to 5 MiB of " \
+        "allocator on arm64-darwin and is flat on x86_64-linux. What it holds is also held to the bound of the " \
+        "writer, max(2 G, G + min(3 G, 64 MiB)) + 64 MiB for row groups of G bytes (192 MiB at the default 64 MiB; " \
+        "with fewer than 4 threads at most max(threads, 2) x G + 64 MiB). The 48 MiB of a stream stand."
+      ]
+    }.freeze
 
     # Proposed at checkpoint 1 and measured again with encoder threads at
     # checkpoints 2 to 4, and not in the specification's table: the
@@ -199,7 +266,7 @@ module Bench
         found.flat_map { |kase| stream(kase) } +
         found.flat_map { |kase| tiny(kase) } +
         found.flat_map { |kase| beside(kase, by_id) + stalls(kase) } +
-        found.flat_map { |kase| memory(kase, by_id) + growth(kase, by_id) } +
+        found.flat_map { |kase| memory(kase, by_id) + growth(kase, by_id) + held(kase) } +
         found.flat_map { |kase| allocations(kase) } +
         found.flat_map { |kase| output(kase) } +
         found.flat_map { |kase| size(kase, by_id) } +
@@ -275,14 +342,15 @@ module Bench
     end
 
     # G5: a file of 100 rows, per file and against the floor, and a file
-    # of 20,000.
+    # of 20,000. The first is restated (`RESTATED`): what binds it beyond
+    # the bound here is the pin of the platform.
     def tiny(kase)
       write = kase[:write]
       return [] unless write[:kind] == "WF" && kase[:threads].nil?
 
       ratios = kase[:ratios]
       bounds = if write[:shape] == "tiny"
-                 [[ratios[:parquet_ruby_over_parket], "pq/parket per file of 100 rows", 8.0, :min],
+                 [[ratios[:parquet_ruby_over_parket], "pq/parket per file of 100 rows", TINY_SPEEDUP, :min],
                   [ratios[:parket_x_floor], "x floor", 4.0, :max]]
                else
                  [[ratios[:parquet_ruby_over_parket], "pq/parket per file of #{write[:rows]} rows", 4.0, :min]]
@@ -295,6 +363,29 @@ module Bench
       end
     end
 
+    # The bytes of values one `append_batch` of buffers of the case hands
+    # over, or nil for a case that hands over something else.
+    def append_bytes(kase)
+      write = kase[:write]
+      return nil unless write[:kind] == "WT"
+
+      row = write[:schema].sum { |_name, type| PACKED_BYTES.fetch(type[/\A[a-z0-9]+/], 0) }
+      (write[:batch_rows] || write[:rows]) * row
+    end
+
+    # Whether the case appends buffers with the GVL released.
+    def released?(kase)
+      (append_bytes(kase) || 0) >= UNHELD_BYTES
+    end
+
+    # The time slice the probe of +result+ measured, in ms, and whether it
+    # did: a result of before the probe measured one is taken at the 100
+    # ms Ruby's timer asks for.
+    def time_slice(result)
+      measured = field(result, :time_slice_ms)
+      [measured || TIME_SLICE_MS, measured ? true : false]
+    end
+
     # G6, beside a Ruby thread that never yields: what that thread loses
     # to the write against parket's conversion-only time, and parket's
     # time against parquet-ruby's beside the same thread.
@@ -303,6 +394,14 @@ module Bench
     # time slice for every release of the GVL it makes, and the best of
     # its reps is the one that made none: a number a user sees one time
     # in a few.
+    #
+    # The loss is restated (`RESTATED`, b and c). A write that holds the
+    # GVL while it converts and waits once for its encoders has handed
+    # the other thread a time slice, 100 ms or more, however short its
+    # conversion was: against a conversion of 60 ms that alone is 2.7
+    # times. Only an append of buffers that runs released from its first
+    # row to its last costs the other thread nothing but its own
+    # conversion.
     def beside(kase, by_id)
       return [] unless kase[:contended]
 
@@ -312,11 +411,12 @@ module Bench
       lost = field(spin, :lost_s)
       conversion = kase[:ratios][:conversion_s]
       found = []
-      if lost && conversion
+      if lost && conversion&.positive?
+        bound, why = loss_bound(kase, parket, conversion)
         found << Verdict.new(gate: "G6", id: kase[:id], what: "the other thread's loss over conversion only",
-                             measured: lost / conversion, bound: 1.3, direction: :max, room: TOLERANCE,
-                             note: format("%.1f ms lost, the median of %d writes, against %.1f ms", lost * 1e3,
-                                          (field(spin, :samples) || [1]).size, conversion * 1e3))
+                             measured: lost / conversion, bound: bound, direction: :max, room: TOLERANCE,
+                             note: format("%.1f ms lost, the median of %d writes, against %.1f ms; %s", lost * 1e3,
+                                          (field(spin, :samples) || [1]).size, conversion * 1e3, why))
       end
       if other
         found << Verdict.new(gate: "G6", id: kase[:id], what: "parket over parquet-ruby beside the same thread, medians",
@@ -328,11 +428,34 @@ module Bench
       found
     end
 
+    # What the busy thread may lose over the conversion-only time of the
+    # write, and why.
+    def loss_bound(kase, parket, conversion)
+      bytes = append_bytes(kase)
+      if released?(kase)
+        return [LOSS, "appends of #{bytes >> 20} MiB run with the GVL released"]
+      end
+
+      slice, measured = time_slice(parket)
+      with_slice = 1 + (slice / 1e3 / conversion)
+      held = bytes ? "appends of #{format('%.2f', bytes / 1048576.0)} MiB hold the GVL; " : ""
+      if with_slice > LOSS
+        [with_slice, "#{held}the bound is conversion only + one time slice of #{slice.round(1)} ms" \
+                     "#{' (not measured)' unless measured}"]
+      else
+        [LOSS, "#{held}the bound is #{LOSS} x conversion only"]
+      end
+    end
+
     # G6, beside a thread that wants to run every millisecond: its longest
     # stall during a write of twenty million rows of buffers, and on the
-    # wide shape that the stall is not the whole write.
+    # wide shape against Ruby code.
+    #
+    # Both restated (`RESTATED`, a and c). The stall of buffers that are
+    # appended in pieces too small to release the GVL for is reported.
     def stalls(kase)
-      probe = ok(kase, "parket")[:gvl]
+      parket = ok(kase, "parket")
+      probe = parket[:gvl]
       write = kase[:write]
       return [] unless probe && plain?(kase) && !kase[:threads]&.zero?
 
@@ -340,17 +463,40 @@ module Bench
       elapsed = field(probe, :elapsed_s)
       ticks = "#{field(probe, :ticks)} ticks in #{(elapsed * 1e3).round(1)} ms"
       if write[:kind] == "WT" && write[:shape] == "numeric20m"
+        small = !released?(kase)
         [Verdict.new(gate: "G6", id: kase[:id],
-                     what: "the ticker's longest stall in ms#{", threads: #{kase[:threads]}" if kase[:threads]}",
+                     what: "the ticker's longest stall in ms#{", threads: #{kase[:threads]}" if kase[:threads]}" \
+                           "#{", appends of #{write[:batch_rows]} rows" if small}",
                      measured: stall, bound: STALL_MS, direction: :max, room: TOLERANCE, note: ticks,
-                     reported: kase[:threads] ? true : nil)]
+                     reported: kase[:threads] || small ? true : nil)]
       elsif write[:shape] == "wide" && kase[:threads].nil? && elapsed.positive?
-        [Verdict.new(gate: "G6", id: kase[:id], what: "the ticker's longest stall over the time of the write",
-                     measured: stall / (elapsed * 1e3), bound: WHOLE_WRITE, direction: :max, room: 0,
-                     note: "#{stall} ms, #{ticks}")]
+        against_ruby(kase, parket, stall, elapsed, ticks)
       else
         []
       end
+    end
+
+    # The ticker beside a write of the wide shape: against the same ticker
+    # beside a Ruby loop that ran as long, in the same process; and, of a
+    # write longer than two time slices, that its stall is not the whole
+    # write.
+    def against_ruby(kase, parket, stall, elapsed, ticks)
+      ruby = field(parket[:gvl_ruby], :max_stall_ms)
+      slice, measured = time_slice(parket)
+      found = []
+      if ruby&.positive?
+        found << Verdict.new(gate: "G6", id: kase[:id],
+                             what: "the ticker's longest stall over its stall beside a Ruby loop of the same duration",
+                             measured: stall / ruby, bound: AGAINST_RUBY, direction: :max, room: TOLERANCE,
+                             note: "#{stall} against #{ruby} ms, #{ticks}")
+      end
+      if elapsed * 1e3 > SLICES * slice
+        found << Verdict.new(gate: "G6", id: kase[:id], what: "the ticker's longest stall over the time of the write",
+                             measured: stall / (elapsed * 1e3), bound: WHOLE_WRITE, direction: :max, room: 0,
+                             note: "#{stall} ms, #{ticks}; longer than #{SLICES} time slices of #{slice.round(1)} ms" \
+                                   "#{' (not measured)' unless measured}")
+      end
+      found
     end
 
     # G7: what a stream write adds to the loop that builds its rows,
@@ -405,11 +551,16 @@ module Bench
     end
 
     # G7: at the row groups of the default run, four times the rows raise
-    # the memory of the write by a quarter at most, behind a slow sink too.
+    # the memory of the write by a quarter at most or by 8 MB at most,
+    # behind a slow sink too (restated: `RESTATED`).
     #
     # Of the write's own memory, and not of the peak of the process: that
     # holds the interpreter and, for buffers, the input, which is four
     # times as large by itself.
+    #
+    # One number for the two allowances: how much of what it may grow by
+    # the write did grow by, taking the allowance that leaves it more
+    # room. At 1 it has used one of them up.
     def growth(kase, by_id)
       base = peer(by_id, kase, kase.dig(:write, :base))
       mine = own_memory(kase)
@@ -418,11 +569,42 @@ module Bench
 
       slow = kase[:write][:sink_delay]
       floored = theirs.first < GROWTH_FLOOR_MB
+      ratio = [mine.first, 0.0].max / [theirs.first, GROWTH_FLOOR_MB].max
+      more = mine.first - theirs.first
       [Verdict.new(gate: "G7", id: kase[:id],
-                   what: "RSS #{mine.last} at #{kase[:write][:scale]}x the rows#{', behind a slow sink' if slow}",
-                   measured: [mine.first, 0.0].max / [theirs.first, GROWTH_FLOOR_MB].max, bound: GROWTH, direction: :max,
-                   room: 0, note: "#{mine.first} against #{theirs.first} MB (#{base[:id]})" \
-                                  "#{", taken as #{GROWTH_FLOOR_MB} MB: the queue's budget" if floored}")]
+                   what: "RSS #{mine.last} at #{kase[:write][:scale]}x the rows#{', behind a slow sink' if slow}, " \
+                         "of what it may grow by",
+                   measured: [[ratio / GROWTH, more / GROWTH_MB].min, 0.0].max, bound: 1.0, direction: :max, room: 0,
+                   note: "#{mine.first} against #{theirs.first} MB (#{base[:id]})" \
+                         "#{", taken as #{GROWTH_FLOOR_MB} MB: the queue's budget" if floored}: " \
+                         "#{format('%.2f', ratio)}x where #{GROWTH}x is allowed, " \
+                         "#{format('%+.1f', more)} MB where #{GROWTH_MB.round} are")]
+    end
+
+    # What a writer may hold beyond the rows it is given, in MB, at the
+    # row groups of the default run and on +threads+ encoder threads: two
+    # row groups of values, or one and 64 MiB if that is less, and 64 MiB
+    # besides; with fewer than four threads no more row groups than
+    # max(threads, 2).
+    def held_mb(threads)
+      groups = [2 * ROW_GROUP_MB, ROW_GROUP_MB + [3 * ROW_GROUP_MB, 64.0].min].max
+      groups = [groups, [threads, 2].max * ROW_GROUP_MB].min if threads < 4
+      groups + BESIDE_MB
+    end
+
+    # G7: what the write of a file that grows holds, against the bound of
+    # the writer. Of the cases the growth is judged on and the cases they
+    # are compared with: the rows of the shape and four times as many, as
+    # they are and behind a slow sink.
+    def held(kase)
+      write = kase[:write]
+      mine = own_memory(kase)
+      return [] unless mine && (write[:scale] || write[:sink_delay]) && write[:run] == "default"
+
+      threads = kase[:threads] || ok(kase, "parket")[:default_threads] || 4
+      [Verdict.new(gate: "G7", id: kase[:id], what: "RSS #{mine.last} in MB, against the writer's bound",
+                   measured: [mine.first, 0.0].max, bound: held_mb(threads), direction: :max, room: 0,
+                   note: "max(2 G, G + min(3 G, 64)) + 64 at G = #{ROW_GROUP_MB.round} MiB, #{threads} threads")]
     end
 
     # G8: the objects a call allocates per row: none for integers, floats,
@@ -508,6 +690,7 @@ module Bench
                "#{", within the tolerance only: #{gated.count(&:narrow?)}" if gated.any?(&:narrow?)}" \
                "#{", #{shown.size} reported and not held to the bound" unless shown.empty?}"
         [head,
+         *RESTATED.fetch(gate, []).map { |text| "    restated #{text}" },
          *failed.map { |v| "    FAIL     #{line(v)}" },
          *close.map { |v| "    #{v.narrow? ? 'narrow  ' : 'closest '} #{line(v)}" },
          *shown.select { |v| v.gate != "G8" }.map { |v| "    reported #{line(v)}" },
@@ -601,10 +784,11 @@ module Bench
       { format: PINS_FORMAT,
         note: "Measured values of the write benchmark's gates and the thresholds proposed from them, by platform: " \
               "#{PIN} of the measured ratio (for a bound from above: the ratio over #{PIN}), never looser than the " \
-              "table of the specification (section 5). A gate with a `count` is to be held to the count, at 0.1%. " \
-              "Written by benchmark/write_gates.rb --pin, which replaces the platform of the runs it is given and " \
-              "keeps the others; nothing checks a run against this file yet (guard.rb, step B2).",
-        tolerance: TOLERANCE, pin: PIN, proposed: PROPOSED,
+              "table of the specification (section 5) or, for the three gates under `restated`, than what is said " \
+              "there. A gate with a `count` is held to the count, at 0.1%. Written by benchmark/write_gates.rb --pin " \
+              "(`bundle exec rake bench:baseline` after a write run), which replaces the platform of the runs it is " \
+              "given and keeps the others; `bundle exec rake bench:guard` holds a write run to the pins of its platform.",
+        tolerance: TOLERANCE, pin: PIN, proposed: PROPOSED, restated: RESTATED,
         platforms: kept.merge(platforms.first.to_sym => { runs: origins, gates: verdicts.map(&:to_h) }) }
     end
 

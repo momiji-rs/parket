@@ -50,6 +50,20 @@ class RakeTest < Minitest::Test
     %w[bench:guard bench:baseline].each { |name| assert Rake::Task.task_defined?(name), name }
   end
 
+  # `rake bench:write bench:guard` is a run of the write cases and then its
+  # comparison: the guard tells what a run is of by the run, so one pair
+  # of tasks serves the read suites and the write suites, and the files
+  # they read and write are the ones the guard names.
+  def test_the_guard_tasks_serve_the_write_suites_too
+    %w[bench:write bench:write:full].each { |name| assert Rake::Task.task_defined?(name), name }
+    require_relative "../guard"
+    assert_equal File.join(Bench::ROOT, "benchmark", "baseline.json"), Bench::Guard::BASELINE
+    assert_equal File.join(Bench::ROOT, "benchmark", "write_gates.json"), Bench::Guard::PINS
+    text = File.read(File.join(RAKELIB, "bench.rake"))
+    assert_includes text, "benchmark/write_gates.json"
+    assert_includes text, "bench:write:full"
+  end
+
   def test_the_floor_the_harness_runs_is_the_one_the_tools_are_built_into
     assert_equal File.join(Bench::ROOT, ParketBench::TARGET, "release", "floor"), Bench::FLOOR
   end

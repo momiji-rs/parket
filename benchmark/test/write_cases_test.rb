@@ -85,13 +85,66 @@ class WriteCasesTest < Minitest::Test
     %w[WR WC].each do |kind|
       %w[snappy default].each { |run| [0, 1, 4, 8].each { |n| assert_includes ids, "WP.#{kind}.base.#{run}.t#{n}" } }
     end
-    %w[WR.pay500k WC.base WT.numeric20m].each { |name| assert_includes ids, "WB.#{name}.snappy" }
+    %w[WR.pay500k WC.base WT.numeric20m WT.numeric20m.b64k].each do |name|
+      %w[snappy default].each { |run| assert_includes ids, "WB.#{name}.#{run}" }
+    end
     %w[WR WC WA WS].each { |kind| assert_includes ids, "#{kind}.pay500k.snappy.bd3" }
     # The conversion-only run of every call the gates name one for.
     %w[WR.base WC.wide WA.pay100k WH.base.str WS.pay500k WT.numeric20m WF.tiny.cols WF.pay20k].each do |name|
       assert kase("#{name}.conv").write.conversion, name
     end
     assert_empty ids.grep(/aconv|\AWO\./), "the estimate of checkpoint 1 is gone: the hook is measured"
+  end
+
+  # Buffers in batches of 65,536 rows: an append too small for the writer
+  # to release the GVL for. Alone, beside a busy thread, and with the
+  # encoders off, on the twenty million rows of the whole columns, so that
+  # the board shows the two side by side.
+  def test_the_small_batches_of_buffers_have_their_cases
+    ids = %w[WT.numeric20m.b64k.snappy WT.numeric20m.b64k.default WB.WT.numeric20m.b64k.snappy
+             WB.WT.numeric20m.b64k.default WT.numeric20m.b64k.conv]
+    found = ids.map { |id| kase(id) }
+    assert_equal [65_536], found.map { |c| c.write.batch_rows }.uniq
+    assert_equal %w[numeric20m], found.map { |c| c.write.shape }.uniq
+    assert_equal [nil, nil, true, true, nil], found.map(&:contended)
+    assert_equal %w[like default like default like], found.map { |c| c.write.run }
+    assert_equal [13_333_320, nil, 13_333_320, nil], found.first(4).map { |c| c.write.rg_rows }
+    # parquet-ruby is handed batches of 65,536 either way: its time is
+    # that of the whole columns, alone and beside the same busy thread.
+    assert_equal %w[WT.numeric20m.snappy WT.numeric20m.snappy WB.WT.numeric20m.snappy WB.WT.numeric20m.snappy],
+                 found.first(4).map(&:pq_from)
+    assert_equal [%w[parket]] * 5, found.map { |c| c.scans.keys }
+    assert_equal ["WT.numeric20m.b64k.conv"] * 4, found.first(4).map { |c| c.write.conv }
+    assert found.last.write.conversion
+    assert_equal "write { batches.each { |buffers| w.append_batch(buffers) } }", found[1].scans["parket"].call
+    assert_equal "Parket::Buffer columns in batches of 65536 rows", found[1].scans["parket"].given
+    assert_equal [["default", 4], ["default", 0]], found[1].floors if Bench.default_threads == 4
+    assert_equal found[1].floors, found[3].floors
+    # The whole columns name no size: one append of all their rows.
+    assert_nil kase("WT.numeric20m.default").write.batch_rows
+    assert_nil kase("WB.WT.numeric20m.default").write.batch_rows
+    refute_includes Bench.cases_for(:write).map(&:id), "WT.numeric20m.b64k.default"
+  end
+
+  # The batches are the whole columns cut every so many rows, each a
+  # buffer of its own bytes, and a writer makes the same file of them.
+  def test_the_batches_of_buffers_are_the_columns_in_pieces
+    shape = DATA::Shape.new("pieces", :numeric3, 150_000, 0, DATA.shape("numeric").columns).freeze
+    Dir.mktmpdir do |dir|
+      whole = Bench::ParketWrites.packed(shape, dir)
+      batches = Bench::ParketWrites.packed_batches(shape, dir, 65_536)
+      assert_equal [65_536, 65_536, 18_928], batches.map { |buffers| buffers.first.size }
+      assert_equal [%i[int64 int32 float64]] * 3, batches.map { |buffers| buffers.map(&:type) }
+      assert_equal whole.map(&:to_s), batches.transpose.map { |pieces| pieces.map(&:to_s).join }
+      assert(batches.flatten.all? { |buffer| buffer.frozen? && buffer.field.nil? && buffer.null_count.zero? })
+      files = [->(w) { w.append_batch(whole) }, ->(w) { batches.each { |buffers| w.append_batch(buffers) } }].map do |append|
+        path = File.join(dir, "out.parquet")
+        Parket.write(path, schema: DATA.schema(shape), &append)
+        File.binread(path)
+      end
+      assert_equal files.first, files.last
+      assert_empty Dir.children(dir) - %w[out.parquet]
+    end
   end
 
   # Every comparison runs twice, and each run again without threads.
@@ -229,6 +282,7 @@ class WriteCasesTest < Minitest::Test
     assert_equal "Array rows from hashes.lazy.map(&:values)", given.call("WH.base.sym.snappy")["parquet-ruby"]
     assert_equal "Hash rows, String keys", given.call("WH.base.str.snappy")["parket"]
     assert_equal "Parket::Buffer columns", given.call("WT.numeric20m.snappy")["parket"]
+    assert_equal({ "parket" => "Parket::Buffer columns in batches of 65536 rows" }, given.call("WT.numeric20m.b64k.snappy"))
     assert_equal "Array columns", given.call("WT.numeric20m.snappy")["parquet-ruby"]
     assert_match(/parquet-ruby refuses a TimeWithZone/, given.call("WR.payrails.snappy")["parquet-ruby"])
     assert_match(/parquet-ruby refuses a Date/, given.call("WT.temporal.snappy")["parquet-ruby"])

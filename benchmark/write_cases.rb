@@ -15,7 +15,8 @@
 #   WH  w.append_rows(hashes), Symbol or String keys
 #   WS  n.times { |i| w << row(i) }: the rows are built inside the clock
 #   WC  w.append_batch(columns), Arrays of 65,536 values
-#   WT  w.append_batch(buffers), packed Parket::Buffers
+#   WT  w.append_batch(buffers), packed Parket::Buffers: the columns whole,
+#       and (`.b64k`) in batches of 65,536 rows
 #   WF  a file of 100 or of 20,000 rows, over and over
 #   WI  a StringIO or a File as the destination
 #   WP  threads: 0, 1, 4 and 8
@@ -343,8 +344,13 @@ module Bench
   # +probes+ is how many processes the probe pass of the case is run in,
   # where it is more than one: the cases whose peak memory or whose
   # longest stall is held by a gate, which one process is one sample of.
+  #
+  # +batch_rows+ is the rows of one `append_batch` of buffers where the
+  # columns are not handed over whole: a writer lets go of the GVL for an
+  # append of 32 MiB or more and holds it through a smaller one, and the
+  # gates of the two differ (G6).
   WriteSpec = Struct.new(:kind, :shape, :data, :run, :codec, :rg_rows, :flush, :conversion, :conv, :enum, :loop,
-                         :scale, :sink_delay, :base, :probes, keyword_init: true) do
+                         :scale, :sink_delay, :base, :probes, :batch_rows, keyword_init: true) do
     def shape_of
       found = WriteData.shape(shape)
       return found unless scale
@@ -488,6 +494,13 @@ module Bench
       end
     end
 
+    def buffer_batches(spec, threads = nil)
+      scan(spec, threads, "Parket::Buffer columns in batches of #{spec.batch_rows} rows",
+           "batches.each { |buffers| w.append_batch(buffers) }") do |writer, batches|
+        batches.each { |buffers| writer.append_batch(buffers) }
+      end
+    end
+
     # The whole file goes to a StringIO, which the call returns: the check
     # pass reads the file from there.
     def to_stringio(spec, threads = nil)
@@ -559,6 +572,20 @@ module Bench
       Parket.open(path) { |file| shape.names.map { |name| file.column(name).to_buffer } }
     ensure
       File.delete(path) if path && File.exist?(path)
+    end
+
+    # The same columns as batches of +rows+ rows, each a buffer of its own
+    # bytes (`Parket::Buffer.for`): what a caller has who packs the values
+    # as they arrive, and what a writer is handed in pieces too small to
+    # let go of the GVL for.
+    def packed_batches(shape, directory, rows)
+      whole = packed(shape, directory)
+      (0...shape.rows).step(rows).map do |from|
+        whole.map do |buffer|
+          width = buffer.item_size
+          Parket::Buffer.for(buffer.type, buffer.to_s.byteslice(from * width, rows * width))
+        end
+      end
     end
   end
 
@@ -799,6 +826,75 @@ module Bench
     spinner&.join
   end
 
+  # Ruby code that runs for +seconds+ and never waits: what a write that
+  # converts on the calling thread and never waits for its encoders is to
+  # another thread.
+  def self.busy(seconds)
+    deadline = now + seconds
+    nil while now < deadline
+  end
+
+  # The gaps, in ms, between the wake-ups of a thread that wants to run
+  # every millisecond, while the block runs: `gvl_probe` with every gap
+  # kept, and not the longest alone.
+  def self.ticker_gaps
+    gaps = []
+    stop = false
+    ticker = Thread.new do
+      last = now
+      loop do
+        sleep 0.001
+        woke = now
+        gaps << ((woke - last) * 1000)
+        last = woke
+        break if stop
+      end
+    end
+    # As in `gvl_probe`: the ticker reaches its sleep before the block.
+    sleep 0.01
+    gaps.clear
+    yield
+    stop = true
+    ticker.join
+    gaps
+  end
+
+  # How long the loop of `time_slice_ms` runs: four time slices and a
+  # half, so that the ticker is kept waiting a whole one four times.
+  SLICE_PROBE_S = 0.45
+
+  # The time slice of this Ruby on this platform, in ms: how long a
+  # thread that wants to run every millisecond is kept waiting by Ruby
+  # code that never waits. 100 to 105 ms on x86_64-linux and 111 to 120
+  # ms on arm64-darwin, in the probes of one board on each. The shortest
+  # of the whole slices it waited: a wait is too long by whatever
+  # else the machine did meanwhile and never too short. The last wait is
+  # not one of them: it ends with the loop, and is the part of a slice
+  # that was left.
+  def self.time_slice_ms
+    whole = ticker_gaps { busy(SLICE_PROBE_S) }[0...-1]
+    return nil if whole.empty?
+
+    whole.select { |gap| gap >= 0.75 * whole.max }.min.round(2)
+  end
+
+  # What a write that took +seconds+ is judged against where the gate
+  # holds it to Ruby code (G6): the ticker beside a Ruby loop of the same
+  # duration, and the time slice.
+  def self.ruby_probe(seconds)
+    { gvl_ruby: gvl_probe { busy(seconds) }, time_slice_ms: time_slice_ms }.compact
+  end
+
+  # Whether the probe pass of +impl+ in +kase+ also measures Ruby code: a
+  # gate that is stated against it reads it from the same process. The
+  # wide shape at its default threads (the ticker, G6) and every write
+  # beside a busy thread (what that thread may lose, G6), parket's side.
+  def self.against_ruby?(kase, impl)
+    return false unless impl == "parket" && kase.writes && !kase.write.conversion
+
+    kase.contended || (kase.write.shape == "wide" && kase.threads.nil?)
+  end
+
   # The writes of a `--spin` pass, each measured alone. One write is one
   # sample of a scheduler: beside a thread that never yields, each release
   # of the GVL costs the writer up to a time slice, and how many it makes
@@ -843,16 +939,17 @@ module Bench
   # The report lists every case that runs and is still listed here (NOT
   # PENDING), so that the list cannot fall behind unnoticed.
   #
-  # Nothing is listed. The writer runs every case of the plan: a path, a
-  # File and an IO as destinations, Array and Hash rows, Array and
-  # `Parket::Buffer` columns, decimals and timestamps, encoder threads and
-  # the conversion-only hook. What it has not got is `Parket::Buffer.for`
-  # and the `time`, `uuid` and `fixed_binary` columns (step A7 of the plan,
-  # which may be cut), and no case here needs them: the buffers of the WT
-  # cases come from `Column#to_buffer`, and the temporal shape holds two
-  # timestamps and a date. A case that is added for one of them is listed
-  # here until the step lands, as ["WT.*.for.*", "Parket::Buffer.for (step
-  # A7)"].
+  # Nothing is listed: the writer is finished and runs every case of the
+  # plan. A case for something a later build is to bring is listed here
+  # until it lands, as ["WT.*.nested.*", "nested columns"].
+  #
+  # The `time`, `uuid` and `fixed_binary` columns and the per-column
+  # `dictionary:` (the last step of the writer, the set the plan allowed
+  # to be cut) have no case on the board: the case list of the plan
+  # (section 5 of the specification) names none and states no gate for
+  # them, so the board says nothing of what such a cell costs.
+  # `Parket::Buffer.for` is on it through the `.b64k` cases, whose batches
+  # it makes.
   PENDING = [].freeze
 
   # Why the parket side of case +id+ is not expected to run, or nil.
@@ -887,11 +984,11 @@ module Bench
                            when :sym, :str, :fresh then -> { data.hashes(shape, form) }
                            end
     end
-    spec = lambda do |kind, name, run, codec = nil, flush: nil, scale: nil|
+    spec = lambda do |kind, name, run, codec = nil, flush: nil, scale: nil, batch_rows: nil|
       shape = name == "payrails" ? "pay500k" : name
       groups = run == "like" && !flush ? LIKE_ROW_GROUPS[shape] : nil
       WriteSpec.new(kind: kind, shape: shape, data: (:payrails if name == "payrails"), run: run, codec: codec,
-                    rg_rows: groups, flush: flush, scale: scale)
+                    rg_rows: groups, flush: flush, scale: scale, batch_rows: batch_rows)
     end
     # The floors of a case: under the encoder threads parket is given, and
     # then on one thread.
@@ -1058,6 +1155,29 @@ module Bench
                  floors: floors.call(write, 8))
       end
     end
+
+    # WT in small batches: the twenty million rows again, handed over
+    # 65,536 rows at a time. An append of buffers runs with the GVL
+    # released from 32 MiB on; a batch of this shape is 1.25 MiB, so the
+    # writer holds the GVL as it does for Arrays, and lets go of it only
+    # where it has waited 5 ms for its encoders. Alone that costs nothing;
+    # beside a busy thread (the WB cases below) every such release is a
+    # time slice, and the board is to show it. parquet-ruby's side is its
+    # side of the whole columns: it is handed batches of 65,536 either way.
+    small = data.shape("numeric20m")
+    pieces = { "parket" => ->(directory) { pk.packed_batches(small, directory, data::BATCH_ROWS) },
+               "parquet-ruby" => inputs[[:batches, "numeric20m"]] }
+    [%w[like snappy], %w[default default]].each do |run, tag|
+      write = spec.call("WT", "numeric20m", run, (tag if run == "like"), batch_rows: data::BATCH_ROWS)
+      what = "append_batch(buffers) in batches of 65,536 rows, #{run == 'like' ? 'snappy' : "each gem's defaults"}"
+      add.call("WT.numeric20m.b64k.#{tag}", write, what, parket: pk.buffer_batches(write),
+               pq_from: "WT.numeric20m.snappy", input: pieces, floors: floors.call(write))
+      add.call("WB.WT.numeric20m.b64k.#{tag}", write, "#{what}, beside a busy thread", parket: pk.buffer_batches(write),
+               pq_from: "WB.WT.numeric20m.snappy", input: pieces, contended: true, floors: floors.call(write))
+    end
+    like = spec.call("WT", "numeric20m", "like", "snappy", batch_rows: data::BATCH_ROWS)
+    conversion.call("WT.numeric20m.b64k.conv", like, "append_batch(buffers) in batches of 65,536 rows",
+                    pk.buffer_batches(like), pieces)
 
     # What the memory gate (G7) asks of a file that grows: at the row
     # groups of the default run, four times the rows may raise what the

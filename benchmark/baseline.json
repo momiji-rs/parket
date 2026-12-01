@@ -1,0 +1,4615 @@
+{
+  "format": 2,
+  "about": "Written by `bundle exec rake bench:baseline` and read by `bundle exec rake bench:guard`; see benchmark/guard.rb. By platform, and by read and write cases. Per case: the objects parket allocates per call, its time over the arrow-rs floor, parquet-ruby's time over parket's, and for a read the longest GVL stall in ms, for a write the bytes of the file. No seconds, and nothing that names a machine.",
+  "platforms": {
+    "arm64-darwin": {
+      "read": {
+        "from": {
+          "platform": "arm64-darwin",
+          "started_at": "2026-12-01T13:04:05Z",
+          "cores": {
+            "logical": 12,
+            "performance_cores": 8
+          },
+          "ruby": "ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +YJIT +PRISM [arm64-darwin25]",
+          "git": {
+            "sha": "e9dd16c",
+            "dirty": true
+          },
+          "parket": "0.1.1",
+          "parket_default_threads": 4,
+          "parquet_ruby": "0.9.0",
+          "crates": {
+            "parquet": "60.2.0",
+            "arrow-array": "60.2.0",
+            "arrow-buffer": "60.2.0",
+            "arrow-schema": "60.2.0",
+            "magnus": "0.9.4",
+            "rb-sys": "0.9.130",
+            "snap": "1.1.2",
+            "zstd": "0.14.5"
+          },
+          "params": {
+            "suite": "quick",
+            "rounds": 3,
+            "reps": 5,
+            "warmup": 1,
+            "only": null,
+            "impls": [
+              "parket",
+              "parquet-ruby",
+              "ruby",
+              "floor"
+            ]
+          },
+          "loadavg_before": [
+            5.09,
+            3.23,
+            2.76
+          ],
+          "loadavg_after": [
+            4.69,
+            4.53,
+            3.6
+          ]
+        },
+        "cases": {
+          "R1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 16.1014,
+            "parquet_ruby_over_parket": 2.9019,
+            "stall_ms": 120.8
+          },
+          "R2": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 10.95,
+            "parquet_ruby_over_parket": 4.2877,
+            "stall_ms": 119.41
+          },
+          "R1c": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 19.3655,
+            "parquet_ruby_over_parket": 2.9426,
+            "stall_ms": 120.36
+          },
+          "B1": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "B1c": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "B2": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.1395,
+            "parquet_ruby_over_parket": 19.3062,
+            "stall_ms": 10.25
+          },
+          "B3": {
+            "allocs": 547.0,
+            "parket_x_floor": 1.8759,
+            "parquet_ruby_over_parket": 25.1622,
+            "stall_ms": 5.55
+          },
+          "B4": {
+            "allocs": 2000547.0,
+            "unpinned": "GC BOUND: 45% of its time was garbage collection"
+          },
+          "T1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.1951,
+            "parquet_ruby_over_parket": 16.3972,
+            "stall_ms": 7.01
+          },
+          "T2": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.2783,
+            "parquet_ruby_over_parket": 17.7982,
+            "stall_ms": 6.68
+          },
+          "T3": {
+            "allocs": 66.0,
+            "parket_x_floor": 1.2567,
+            "parquet_ruby_over_parket": 18.1062,
+            "stall_ms": 14.15
+          },
+          "O1": {
+            "allocs": 1.0,
+            "parket_x_floor": 1.1805,
+            "parquet_ruby_over_parket": 2.1841,
+            "stall_ms": 1.65
+          },
+          "L1": {
+            "allocs": 2009.0,
+            "parket_x_floor": 1.08,
+            "parquet_ruby_over_parket": 1.3071,
+            "stall_ms": 4.18
+          },
+          "L2": {
+            "allocs": 2009.0,
+            "parket_x_floor": 1.2087,
+            "parquet_ruby_over_parket": 468.6937,
+            "stall_ms": 2.0
+          },
+          "L2.rg16": {
+            "allocs": 2009.0,
+            "parket_x_floor": 1.0811,
+            "parquet_ruby_over_parket": 205.5815,
+            "stall_ms": 2.87
+          },
+          "L3": {
+            "allocs": 250015.0,
+            "parket_x_floor": 5.8154,
+            "parquet_ruby_over_parket": 45.549,
+            "stall_ms": 21.43
+          },
+          "B1.rg16": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.R1.t0": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 7.0506,
+            "parquet_ruby_over_parket": 2.4775,
+            "stall_ms": 119.87
+          },
+          "P1.B1.t0": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t0": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.2241,
+            "parquet_ruby_over_parket": 6.8973,
+            "stall_ms": 29.67
+          },
+          "P1.T1.t0": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.1149,
+            "parquet_ruby_over_parket": 5.9679,
+            "stall_ms": 7.13
+          },
+          "P1.R1.t1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 6.0404,
+            "parquet_ruby_over_parket": 2.8615,
+            "stall_ms": 121.22
+          },
+          "P1.B1.t1": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t1": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.0799,
+            "parquet_ruby_over_parket": 7.8524,
+            "stall_ms": 25.59
+          },
+          "P1.T1.t1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.0764,
+            "parquet_ruby_over_parket": 6.1157,
+            "stall_ms": 6.76
+          },
+          "P1.R1.t4": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 15.9263,
+            "parquet_ruby_over_parket": 2.9338,
+            "stall_ms": 120.41
+          },
+          "P1.B1.t4": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t4": {
+            "allocs": 1037.0,
+            "unpinned": "GC BOUND: 34% of its time was garbage collection"
+          },
+          "P1.T1.t4": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.2101,
+            "parquet_ruby_over_parket": 16.1934,
+            "stall_ms": 8.27
+          },
+          "P1.R1.t8": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 25.3767,
+            "parquet_ruby_over_parket": 2.9301,
+            "stall_ms": 118.69
+          },
+          "P1.B1.t8": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t8": {
+            "allocs": 1037.0,
+            "unpinned": "GC BOUND: 44% of its time was garbage collection"
+          },
+          "P1.T1.t8": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.3878,
+            "parquet_ruby_over_parket": 21.31,
+            "stall_ms": 8.02
+          },
+          "P1.R1.rg16.t0": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 5.851,
+            "stall_ms": 120.83
+          },
+          "P1.B1.rg16.t0": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t0": {
+            "allocs": 1081.0,
+            "parket_x_floor": 1.1568,
+            "stall_ms": 33.01
+          },
+          "P1.T1.rg16.t0": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.0805,
+            "stall_ms": 7.55
+          },
+          "P1.R1.rg16.t1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 5.1178,
+            "stall_ms": 120.66
+          },
+          "P1.B1.rg16.t1": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t1": {
+            "allocs": 1081.0,
+            "parket_x_floor": 1.0828,
+            "stall_ms": 27.12
+          },
+          "P1.T1.rg16.t1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.0747,
+            "stall_ms": 6.98
+          },
+          "P1.R1.rg16.t4": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 17.781,
+            "stall_ms": 121.68
+          },
+          "P1.B1.rg16.t4": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t4": {
+            "allocs": 1081.0,
+            "unpinned": "GC BOUND: 35% of its time was garbage collection"
+          },
+          "P1.T1.rg16.t4": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.1989,
+            "stall_ms": 8.66
+          },
+          "P1.R1.rg16.t8": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 31.8279,
+            "stall_ms": 119.84
+          },
+          "P1.B1.rg16.t8": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t8": {
+            "allocs": 1081.0,
+            "unpinned": "GC BOUND: 36% of its time was garbage collection"
+          },
+          "P1.T1.rg16.t8": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.4792,
+            "stall_ms": 7.42
+          },
+          "C1.R1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 31.4046
+          },
+          "C1.B2": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.144
+          },
+          "R1.null20": {
+            "allocs": 3600887.0,
+            "parket_x_floor": 15.36,
+            "parquet_ruby_over_parket": 3.1053,
+            "stall_ms": 118.67
+          },
+          "B1.null20": {
+            "allocs": 1602423.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "R1.zstd": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 12.4321,
+            "parquet_ruby_over_parket": 3.2683,
+            "stall_ms": 119.3
+          },
+          "B1.zstd": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          }
+        }
+      },
+      "write": {
+        "from": {
+          "platform": "arm64-darwin",
+          "started_at": "2026-12-01T10:38:56Z",
+          "cores": {
+            "logical": 12,
+            "performance_cores": 8
+          },
+          "ruby": "ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +YJIT +PRISM [arm64-darwin25]",
+          "git": {
+            "sha": "58b3170",
+            "dirty": true
+          },
+          "parket": "0.1.1",
+          "parket_default_threads": 4,
+          "parquet_ruby": "0.9.0",
+          "crates": {
+            "parquet": "60.2.0",
+            "arrow-array": "60.2.0",
+            "arrow-buffer": "60.2.0",
+            "arrow-schema": "60.2.0",
+            "magnus": "0.9.4",
+            "rb-sys": "0.9.130",
+            "snap": "1.1.2",
+            "zstd": "0.14.5"
+          },
+          "params": {
+            "suite": "write-full",
+            "rounds": 2,
+            "reps": 5,
+            "warmup": 1,
+            "only": null,
+            "impls": [
+              "parket",
+              "parquet-ruby",
+              "ruby",
+              "floor"
+            ],
+            "own_layout": false
+          },
+          "loadavg_before": [
+            2.58,
+            4.11,
+            5.29
+          ],
+          "loadavg_after": [
+            1.99,
+            2.62,
+            3.01
+          ]
+        },
+        "cases": {
+          "WR.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.7721,
+            "parquet_ruby_over_parket": 8.7063,
+            "bytes": 2528475
+          },
+          "WR.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.2201,
+            "parquet_ruby_over_parket": 5.6722,
+            "bytes": 2528475
+          },
+          "WR.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 7.6195,
+            "parquet_ruby_over_parket": 9.4329,
+            "bytes": 788614
+          },
+          "WR.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 4.2351,
+            "parquet_ruby_over_parket": 7.4938,
+            "bytes": 788614
+          },
+          "WC.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.7158,
+            "parquet_ruby_over_parket": 8.555,
+            "bytes": 2528475
+          },
+          "WC.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.3139,
+            "parquet_ruby_over_parket": 5.2889,
+            "bytes": 2528475
+          },
+          "WC.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 7.2154,
+            "parquet_ruby_over_parket": 9.4606,
+            "bytes": 788614
+          },
+          "WC.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.9398,
+            "parquet_ruby_over_parket": 7.3392,
+            "bytes": 788614
+          },
+          "WR.pay100k.s10k.snappy": {
+            "allocs": 100089.0,
+            "parket_x_floor": 4.308,
+            "parquet_ruby_over_parket": 7.6008,
+            "bytes": 2528475
+          },
+          "WR.pay100k.conv": {
+            "allocs": 100133.0,
+            "bytes": 606
+          },
+          "WC.pay100k.conv": {
+            "allocs": 100151.0,
+            "bytes": 606
+          },
+          "WR.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.7997,
+            "parquet_ruby_over_parket": 8.8352,
+            "bytes": 9759492
+          },
+          "WR.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.8354,
+            "parquet_ruby_over_parket": 5.9951,
+            "bytes": 9759492
+          },
+          "WR.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.9969,
+            "parquet_ruby_over_parket": 7.5443,
+            "bytes": 7023572
+          },
+          "WR.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.6895,
+            "parquet_ruby_over_parket": 5.2149,
+            "bytes": 7023572
+          },
+          "WR.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.4559,
+            "parquet_ruby_over_parket": 8.1433,
+            "bytes": 14317127
+          },
+          "WR.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.5506,
+            "parquet_ruby_over_parket": 6.0474,
+            "bytes": 14317127
+          },
+          "WR.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 10.8662,
+            "parquet_ruby_over_parket": 9.1801,
+            "bytes": 3939972
+          },
+          "WR.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.3619,
+            "parquet_ruby_over_parket": 7.0601,
+            "bytes": 3939972
+          },
+          "WC.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.0295,
+            "parquet_ruby_over_parket": 9.15,
+            "bytes": 9759492
+          },
+          "WC.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.7142,
+            "parquet_ruby_over_parket": 5.7262,
+            "bytes": 9759492
+          },
+          "WC.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.9436,
+            "parquet_ruby_over_parket": 9.0774,
+            "bytes": 7023572
+          },
+          "WC.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.4508,
+            "parquet_ruby_over_parket": 5.4351,
+            "bytes": 7023572
+          },
+          "WC.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.0399,
+            "parquet_ruby_over_parket": 8.3553,
+            "bytes": 14317127
+          },
+          "WC.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.0936,
+            "parquet_ruby_over_parket": 6.2735,
+            "bytes": 14317127
+          },
+          "WC.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 9.7783,
+            "parquet_ruby_over_parket": 8.9126,
+            "bytes": 3939972
+          },
+          "WC.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.0062,
+            "parquet_ruby_over_parket": 6.9191,
+            "bytes": 3939972
+          },
+          "WR.pay500k.s10k.snappy": {
+            "allocs": 500129.0,
+            "parket_x_floor": 5.4347,
+            "parquet_ruby_over_parket": 7.8803,
+            "bytes": 9759492
+          },
+          "WR.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WR.payrails.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.9678,
+            "parquet_ruby_over_parket": 6.718,
+            "bytes": 9759492
+          },
+          "WR.payrails.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.618,
+            "parquet_ruby_over_parket": 5.0353,
+            "bytes": 9759492
+          },
+          "WR.payrails.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 15.5815,
+            "parquet_ruby_over_parket": 6.991,
+            "bytes": 3939972
+          },
+          "WR.payrails.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.0889,
+            "parquet_ruby_over_parket": 5.6388,
+            "bytes": 3939972
+          },
+          "WC.payrails.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.5348,
+            "parquet_ruby_over_parket": 5.7751,
+            "bytes": 9759492
+          },
+          "WC.payrails.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.5632,
+            "parquet_ruby_over_parket": 4.1934,
+            "bytes": 9759492
+          },
+          "WC.payrails.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 14.8257,
+            "parquet_ruby_over_parket": 6.0103,
+            "bytes": 3939972
+          },
+          "WC.payrails.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.7122,
+            "parquet_ruby_over_parket": 4.8713,
+            "bytes": 3939972
+          },
+          "WR.payrails.s10k.snappy": {
+            "allocs": 500129.0,
+            "parket_x_floor": 7.1772,
+            "parquet_ruby_over_parket": 6.4918,
+            "bytes": 9759492
+          },
+          "WR.payrails.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.payrails.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WR.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3087,
+            "parquet_ruby_over_parket": 25.7924,
+            "bytes": 26678563
+          },
+          "WR.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.49,
+            "parquet_ruby_over_parket": 9.6126,
+            "bytes": 26678563
+          },
+          "WR.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.1362,
+            "parquet_ruby_over_parket": 26.8506,
+            "bytes": 5446477
+          },
+          "WR.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4319,
+            "parquet_ruby_over_parket": 8.1226,
+            "bytes": 5446477
+          },
+          "WR.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5425,
+            "parquet_ruby_over_parket": 20.9869,
+            "bytes": 66101842
+          },
+          "WR.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.6748,
+            "parquet_ruby_over_parket": 11.3547,
+            "bytes": 66101842
+          },
+          "WR.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.914,
+            "parquet_ruby_over_parket": 30.3742,
+            "bytes": 2767160
+          },
+          "WR.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5559,
+            "parquet_ruby_over_parket": 10.0007,
+            "bytes": 2767160
+          },
+          "WC.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3351,
+            "parquet_ruby_over_parket": 19.4942,
+            "bytes": 26678563
+          },
+          "WC.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4937,
+            "parquet_ruby_over_parket": 7.0898,
+            "bytes": 26678563
+          },
+          "WC.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.1279,
+            "parquet_ruby_over_parket": 21.9244,
+            "bytes": 5446477
+          },
+          "WC.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4278,
+            "parquet_ruby_over_parket": 6.4281,
+            "bytes": 5446477
+          },
+          "WC.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5005,
+            "parquet_ruby_over_parket": 17.3043,
+            "bytes": 66101842
+          },
+          "WC.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.715,
+            "parquet_ruby_over_parket": 9.159,
+            "bytes": 66101842
+          },
+          "WC.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9149,
+            "parquet_ruby_over_parket": 22.6135,
+            "bytes": 2767160
+          },
+          "WC.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.571,
+            "parquet_ruby_over_parket": 7.3416,
+            "bytes": 2767160
+          },
+          "WR.base.s10k.snappy": {
+            "allocs": 263.0,
+            "parket_x_floor": 1.6836,
+            "parquet_ruby_over_parket": 19.7569,
+            "bytes": 26678563
+          },
+          "WR.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WC.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WR.numeric.snappy": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.0424,
+            "parquet_ruby_over_parket": 35.1642,
+            "bytes": 16631842
+          },
+          "WR.numeric.snappy.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.3042,
+            "parquet_ruby_over_parket": 14.8222,
+            "bytes": 16631842
+          },
+          "WR.numeric.default": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.5739,
+            "parquet_ruby_over_parket": 58.2181,
+            "bytes": 1943161
+          },
+          "WR.numeric.default.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.4549,
+            "parquet_ruby_over_parket": 17.7872,
+            "bytes": 1943161
+          },
+          "WC.numeric.snappy": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.045,
+            "parquet_ruby_over_parket": 21.3117,
+            "bytes": 16631842
+          },
+          "WC.numeric.snappy.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.3101,
+            "parquet_ruby_over_parket": 8.5983,
+            "bytes": 16631842
+          },
+          "WC.numeric.default": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.5715,
+            "parquet_ruby_over_parket": 34.4857,
+            "bytes": 1943161
+          },
+          "WC.numeric.default.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.4593,
+            "parquet_ruby_over_parket": 10.6027,
+            "bytes": 1943161
+          },
+          "WR.numeric.s10k.snappy": {
+            "allocs": 250.0,
+            "parket_x_floor": 1.6538,
+            "parquet_ruby_over_parket": 22.8292,
+            "bytes": 16631842
+          },
+          "WR.numeric.conv": {
+            "allocs": 104.0,
+            "bytes": 321
+          },
+          "WC.numeric.conv": {
+            "allocs": 104.0,
+            "bytes": 321
+          },
+          "WR.strhigh.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1139,
+            "parquet_ruby_over_parket": 19.2874,
+            "bytes": 10004384
+          },
+          "WR.strhigh.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.009,
+            "parquet_ruby_over_parket": 10.9179,
+            "bytes": 10004384
+          },
+          "WR.strhigh.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 3.5283,
+            "parquet_ruby_over_parket": 21.2795,
+            "bytes": 812659
+          },
+          "WR.strhigh.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.9584,
+            "parquet_ruby_over_parket": 10.6326,
+            "bytes": 812659
+          },
+          "WC.strhigh.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0722,
+            "parquet_ruby_over_parket": 10.9294,
+            "bytes": 10004384
+          },
+          "WC.strhigh.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6181,
+            "parquet_ruby_over_parket": 7.2993,
+            "bytes": 10004384
+          },
+          "WC.strhigh.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.9337,
+            "parquet_ruby_over_parket": 21.1408,
+            "bytes": 812659
+          },
+          "WC.strhigh.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6057,
+            "parquet_ruby_over_parket": 7.0185,
+            "bytes": 812659
+          },
+          "WR.strhigh.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.5127,
+            "parquet_ruby_over_parket": 14.4745,
+            "bytes": 10004384
+          },
+          "WR.strhigh.conv": {
+            "allocs": 116.0,
+            "bytes": 179
+          },
+          "WC.strhigh.conv": {
+            "allocs": 98.0,
+            "bytes": 179
+          },
+          "WR.strmid.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.8957,
+            "parquet_ruby_over_parket": 10.8923,
+            "bytes": 3861308
+          },
+          "WR.strmid.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 3.8988,
+            "parquet_ruby_over_parket": 8.1554,
+            "bytes": 3861308
+          },
+          "WR.strmid.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 7.0979,
+            "parquet_ruby_over_parket": 10.8747,
+            "bytes": 4636932
+          },
+          "WR.strmid.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 3.0572,
+            "parquet_ruby_over_parket": 7.397,
+            "bytes": 4636932
+          },
+          "WC.strmid.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1372,
+            "parquet_ruby_over_parket": 13.2413,
+            "bytes": 3861308
+          },
+          "WC.strmid.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5806,
+            "parquet_ruby_over_parket": 9.4643,
+            "bytes": 3861308
+          },
+          "WC.strmid.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4499,
+            "parquet_ruby_over_parket": 25.0661,
+            "bytes": 4636932
+          },
+          "WC.strmid.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4408,
+            "parquet_ruby_over_parket": 7.224,
+            "bytes": 4636932
+          },
+          "WR.strmid.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 3.5022,
+            "parquet_ruby_over_parket": 9.1313,
+            "bytes": 3861308
+          },
+          "WR.strmid.conv": {
+            "allocs": 116.0,
+            "bytes": 177
+          },
+          "WC.strmid.conv": {
+            "allocs": 116.0,
+            "bytes": 177
+          },
+          "WR.strlow.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1222,
+            "parquet_ruby_over_parket": 27.7058,
+            "bytes": 42458
+          },
+          "WR.strlow.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6197,
+            "parquet_ruby_over_parket": 19.0315,
+            "bytes": 42458
+          },
+          "WR.strlow.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.2615,
+            "parquet_ruby_over_parket": 49.3685,
+            "bytes": 11848
+          },
+          "WR.strlow.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6469,
+            "parquet_ruby_over_parket": 18.679,
+            "bytes": 11848
+          },
+          "WC.strlow.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1234,
+            "parquet_ruby_over_parket": 16.0737,
+            "bytes": 42458
+          },
+          "WC.strlow.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6227,
+            "parquet_ruby_over_parket": 10.9719,
+            "bytes": 42458
+          },
+          "WC.strlow.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.2045,
+            "parquet_ruby_over_parket": 29.1143,
+            "bytes": 11848
+          },
+          "WC.strlow.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5889,
+            "parquet_ruby_over_parket": 11.1188,
+            "bytes": 11848
+          },
+          "WR.strlow.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.3667,
+            "parquet_ruby_over_parket": 22.7782,
+            "bytes": 42458
+          },
+          "WR.strlow.conv": {
+            "allocs": 92.0,
+            "bytes": 177
+          },
+          "WC.strlow.conv": {
+            "allocs": 92.0,
+            "bytes": 177
+          },
+          "WR.drift.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.2244,
+            "parquet_ruby_over_parket": 17.1271,
+            "bytes": 9927771
+          },
+          "WR.drift.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.1589,
+            "parquet_ruby_over_parket": 9.5934,
+            "bytes": 9927771
+          },
+          "WR.drift.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 3.7917,
+            "parquet_ruby_over_parket": 18.1681,
+            "bytes": 951863
+          },
+          "WR.drift.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.1012,
+            "parquet_ruby_over_parket": 9.0934,
+            "bytes": 951863
+          },
+          "WC.drift.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1,
+            "parquet_ruby_over_parket": 10.805,
+            "bytes": 9927771
+          },
+          "WC.drift.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6027,
+            "parquet_ruby_over_parket": 7.5272,
+            "bytes": 9927771
+          },
+          "WC.drift.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.894,
+            "parquet_ruby_over_parket": 20.8104,
+            "bytes": 951863
+          },
+          "WC.drift.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5677,
+            "parquet_ruby_over_parket": 7.0117,
+            "bytes": 951863
+          },
+          "WR.drift.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.5532,
+            "parquet_ruby_over_parket": 13.371,
+            "bytes": 9927771
+          },
+          "WR.drift.conv": {
+            "allocs": 116.0,
+            "bytes": 173
+          },
+          "WC.drift.conv": {
+            "allocs": 98.0,
+            "bytes": 173
+          },
+          "WR.fatrow.snappy": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0055,
+            "parquet_ruby_over_parket": 1.5807,
+            "bytes": 157700277
+          },
+          "WR.fatrow.snappy.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0417,
+            "parquet_ruby_over_parket": 1.4482,
+            "bytes": 157700277
+          },
+          "WR.fatrow.default": {
+            "allocs": 54.0,
+            "parket_x_floor": 2.4126,
+            "parquet_ruby_over_parket": 2.8045,
+            "bytes": 77918492
+          },
+          "WR.fatrow.default.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0717,
+            "parquet_ruby_over_parket": 2.4047,
+            "bytes": 77918492
+          },
+          "WC.fatrow.snappy": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0135,
+            "parquet_ruby_over_parket": 1.5267,
+            "bytes": 157700277
+          },
+          "WC.fatrow.snappy.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0327,
+            "parquet_ruby_over_parket": 1.3973,
+            "bytes": 157700277
+          },
+          "WC.fatrow.default": {
+            "allocs": 54.0,
+            "parket_x_floor": 2.4279,
+            "parquet_ruby_over_parket": 2.6776,
+            "bytes": 77918492
+          },
+          "WC.fatrow.default.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0466,
+            "parquet_ruby_over_parket": 2.3557,
+            "bytes": 77918492
+          },
+          "WR.fatrow.s10k.snappy": {
+            "allocs": 62.0,
+            "parket_x_floor": 1.0083,
+            "parquet_ruby_over_parket": 1.5742,
+            "bytes": 157700277
+          },
+          "WR.fatrow.conv": {
+            "allocs": 108.0,
+            "bytes": 690
+          },
+          "WC.fatrow.conv": {
+            "allocs": 108.0,
+            "bytes": 690
+          },
+          "WR.str1k.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0257,
+            "parquet_ruby_over_parket": 1.5533,
+            "bytes": 77834230
+          },
+          "WR.str1k.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0621,
+            "parquet_ruby_over_parket": 1.4983,
+            "bytes": 77834230
+          },
+          "WR.str1k.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.3887,
+            "parquet_ruby_over_parket": 2.7108,
+            "bytes": 40084791
+          },
+          "WR.str1k.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0936,
+            "parquet_ruby_over_parket": 2.3666,
+            "bytes": 40084791
+          },
+          "WC.str1k.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0408,
+            "parquet_ruby_over_parket": 1.4513,
+            "bytes": 77834230
+          },
+          "WC.str1k.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.053,
+            "parquet_ruby_over_parket": 1.3984,
+            "bytes": 77834230
+          },
+          "WC.str1k.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.3951,
+            "parquet_ruby_over_parket": 2.5072,
+            "bytes": 40084791
+          },
+          "WC.str1k.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.1047,
+            "parquet_ruby_over_parket": 2.2216,
+            "bytes": 40084791
+          },
+          "WR.str1k.s10k.snappy": {
+            "allocs": 48.0,
+            "parket_x_floor": 1.0031,
+            "parquet_ruby_over_parket": 1.5846,
+            "bytes": 77834230
+          },
+          "WR.str1k.conv": {
+            "allocs": 87.2,
+            "bytes": 179
+          },
+          "WC.str1k.conv": {
+            "allocs": 86.0,
+            "bytes": 179
+          },
+          "WR.blob.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.008,
+            "parquet_ruby_over_parket": 1.4297,
+            "bytes": 80473926
+          },
+          "WR.blob.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0136,
+            "parquet_ruby_over_parket": 1.4224,
+            "bytes": 80473926
+          },
+          "WR.blob.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.3984,
+            "parquet_ruby_over_parket": 2.5858,
+            "bytes": 39939682
+          },
+          "WR.blob.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0163,
+            "parquet_ruby_over_parket": 2.4498,
+            "bytes": 39939682
+          },
+          "WC.blob.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0063,
+            "parquet_ruby_over_parket": 1.4002,
+            "bytes": 80473926
+          },
+          "WC.blob.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9968,
+            "parquet_ruby_over_parket": 1.4018,
+            "bytes": 80473926
+          },
+          "WC.blob.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4156,
+            "parquet_ruby_over_parket": 2.4281,
+            "bytes": 39939682
+          },
+          "WC.blob.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0248,
+            "parquet_ruby_over_parket": 2.3602,
+            "bytes": 39939682
+          },
+          "WR.blob.s10k.snappy": {
+            "allocs": 39.0,
+            "parket_x_floor": 1.0108,
+            "parquet_ruby_over_parket": 1.4359,
+            "bytes": 80473926
+          },
+          "WR.blob.conv": {
+            "allocs": 82.1,
+            "bytes": 173
+          },
+          "WC.blob.conv": {
+            "allocs": 82.1,
+            "bytes": 173
+          },
+          "WR.wide.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.1589,
+            "parquet_ruby_over_parket": 13.5828,
+            "bytes": 57611245
+          },
+          "WR.wide.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.1608,
+            "parquet_ruby_over_parket": 3.8334,
+            "bytes": 57611245
+          },
+          "WR.wide.default": {
+            "allocs": 1330.0,
+            "parket_x_floor": 4.7748,
+            "parquet_ruby_over_parket": 29.193,
+            "bytes": 106453
+          },
+          "WR.wide.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 2.7403,
+            "parquet_ruby_over_parket": 17.7263,
+            "bytes": 106453
+          },
+          "WC.wide.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.1465,
+            "parquet_ruby_over_parket": 14.2008,
+            "bytes": 57611245
+          },
+          "WC.wide.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.1537,
+            "parquet_ruby_over_parket": 3.9225,
+            "bytes": 57611245
+          },
+          "WC.wide.default": {
+            "allocs": 1330.0,
+            "parket_x_floor": 3.6925,
+            "parquet_ruby_over_parket": 38.2133,
+            "bytes": 106453
+          },
+          "WC.wide.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 2.4171,
+            "parquet_ruby_over_parket": 20.8166,
+            "bytes": 106453
+          },
+          "WR.wide.s10k.snappy": {
+            "allocs": 1238.0,
+            "parket_x_floor": 1.1751,
+            "parquet_ruby_over_parket": 13.413,
+            "bytes": 57611245
+          },
+          "WR.wide.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WC.wide.conv": {
+            "allocs": 1393.0,
+            "bytes": 54998
+          },
+          "WR.basenull20.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7784,
+            "parquet_ruby_over_parket": 15.4655,
+            "bytes": 24866496
+          },
+          "WR.basenull20.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7539,
+            "parquet_ruby_over_parket": 6.4981,
+            "bytes": 24866496
+          },
+          "WR.basenull20.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.3404,
+            "parquet_ruby_over_parket": 16.4313,
+            "bytes": 7301305
+          },
+          "WR.basenull20.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7558,
+            "parquet_ruby_over_parket": 6.1833,
+            "bytes": 7301305
+          },
+          "WC.basenull20.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4554,
+            "parquet_ruby_over_parket": 14.6827,
+            "bytes": 24866496
+          },
+          "WC.basenull20.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.6042,
+            "parquet_ruby_over_parket": 5.4902,
+            "bytes": 24866496
+          },
+          "WC.basenull20.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9208,
+            "parquet_ruby_over_parket": 15.7805,
+            "bytes": 7301305
+          },
+          "WC.basenull20.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5828,
+            "parquet_ruby_over_parket": 5.0997,
+            "bytes": 7301305
+          },
+          "WR.basenull20.s10k.snappy": {
+            "allocs": 263.0,
+            "parket_x_floor": 2.1117,
+            "parquet_ruby_over_parket": 13.0745,
+            "bytes": 24866496
+          },
+          "WR.basenull20.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WC.basenull20.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WA.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 5.4378,
+            "parquet_ruby_over_parket": 6.1449,
+            "bytes": 2528475
+          },
+          "WA.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.894,
+            "parquet_ruby_over_parket": 4.4414,
+            "bytes": 2528475
+          },
+          "WA.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 10.7632,
+            "parquet_ruby_over_parket": 6.6863,
+            "bytes": 788614
+          },
+          "WA.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 5.6047,
+            "parquet_ruby_over_parket": 5.6426,
+            "bytes": 788614
+          },
+          "WA.pay100k.conv": {
+            "allocs": 100139.0,
+            "bytes": 606
+          },
+          "WA.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.7927,
+            "parquet_ruby_over_parket": 6.3218,
+            "bytes": 9759492
+          },
+          "WA.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.7369,
+            "parquet_ruby_over_parket": 4.6519,
+            "bytes": 9759492
+          },
+          "WA.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.502,
+            "parquet_ruby_over_parket": 5.7695,
+            "bytes": 7023572
+          },
+          "WA.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.387,
+            "parquet_ruby_over_parket": 4.1383,
+            "bytes": 7023572
+          },
+          "WA.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 7.6481,
+            "parquet_ruby_over_parket": 5.7789,
+            "bytes": 14317127
+          },
+          "WA.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.559,
+            "parquet_ruby_over_parket": 4.7404,
+            "bytes": 14317127
+          },
+          "WA.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 15.4188,
+            "parquet_ruby_over_parket": 6.4854,
+            "bytes": 3939972
+          },
+          "WA.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.9835,
+            "parquet_ruby_over_parket": 5.3601,
+            "bytes": 3939972
+          },
+          "WA.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WA.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.2116,
+            "parquet_ruby_over_parket": 10.542,
+            "bytes": 26678563
+          },
+          "WA.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2765,
+            "parquet_ruby_over_parket": 6.3133,
+            "bytes": 26678563
+          },
+          "WA.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.9949,
+            "parquet_ruby_over_parket": 10.1543,
+            "bytes": 5446477
+          },
+          "WA.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1338,
+            "parquet_ruby_over_parket": 5.4444,
+            "bytes": 5446477
+          },
+          "WA.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.4161,
+            "parquet_ruby_over_parket": 9.4638,
+            "bytes": 66101842
+          },
+          "WA.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.796,
+            "parquet_ruby_over_parket": 6.8517,
+            "bytes": 66101842
+          },
+          "WA.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 5.2311,
+            "parquet_ruby_over_parket": 11.0849,
+            "bytes": 2767160
+          },
+          "WA.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.4566,
+            "parquet_ruby_over_parket": 6.3974,
+            "bytes": 2767160
+          },
+          "WA.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WA.wide.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.2626,
+            "parquet_ruby_over_parket": 12.4863,
+            "bytes": 57611245
+          },
+          "WA.wide.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.2501,
+            "parquet_ruby_over_parket": 3.5355,
+            "bytes": 57611245
+          },
+          "WA.wide.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 7.3335,
+            "parquet_ruby_over_parket": 19.3156,
+            "bytes": 106453
+          },
+          "WA.wide.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 3.4944,
+            "parquet_ruby_over_parket": 13.7109,
+            "bytes": 106453
+          },
+          "WA.wide.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WH.pay500k.sym.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 7.6623,
+            "parquet_ruby_over_parket": 5.9007,
+            "bytes": 9759492
+          },
+          "WH.pay500k.sym.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.882,
+            "parquet_ruby_over_parket": 4.7648,
+            "bytes": 9759492
+          },
+          "WH.pay500k.sym.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 16.5574,
+            "parquet_ruby_over_parket": 6.3644,
+            "bytes": 3939972
+          },
+          "WH.pay500k.sym.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.352,
+            "parquet_ruby_over_parket": 5.3851,
+            "bytes": 3939972
+          },
+          "WH.pay500k.sym.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WH.pay500k.str.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 7.6087,
+            "parquet_ruby_over_parket": 5.982,
+            "bytes": 9759492
+          },
+          "WH.pay500k.str.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.9504,
+            "parquet_ruby_over_parket": 4.6772,
+            "bytes": 9759492
+          },
+          "WH.pay500k.str.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 16.7911,
+            "parquet_ruby_over_parket": 6.3193,
+            "bytes": 3939972
+          },
+          "WH.pay500k.str.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.4785,
+            "parquet_ruby_over_parket": 5.2235,
+            "bytes": 3939972
+          },
+          "WH.pay500k.str.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WH.base.sym.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.0825,
+            "parquet_ruby_over_parket": 12.235,
+            "bytes": 26678563
+          },
+          "WH.base.sym.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2143,
+            "parquet_ruby_over_parket": 7.2168,
+            "bytes": 26678563
+          },
+          "WH.base.sym.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 4.9645,
+            "parquet_ruby_over_parket": 13.0368,
+            "bytes": 2767160
+          },
+          "WH.base.sym.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.392,
+            "parquet_ruby_over_parket": 7.2492,
+            "bytes": 2767160
+          },
+          "WH.base.sym.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WH.base.str.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.2979,
+            "parquet_ruby_over_parket": 11.6143,
+            "bytes": 26678563
+          },
+          "WH.base.str.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.3435,
+            "parquet_ruby_over_parket": 6.8517,
+            "bytes": 26678563
+          },
+          "WH.base.str.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 5.1773,
+            "parquet_ruby_over_parket": 12.3892,
+            "bytes": 2767160
+          },
+          "WH.base.str.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.4794,
+            "parquet_ruby_over_parket": 6.9941,
+            "bytes": 2767160
+          },
+          "WH.base.str.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WH.wide.sym.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.8321,
+            "parquet_ruby_over_parket": 8.8439,
+            "bytes": 57611245
+          },
+          "WH.wide.sym.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.4297,
+            "parquet_ruby_over_parket": 3.1578,
+            "bytes": 57611245
+          },
+          "WH.wide.sym.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 13.9274,
+            "parquet_ruby_over_parket": 10.3482,
+            "bytes": 106453
+          },
+          "WH.wide.sym.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 5.6877,
+            "parquet_ruby_over_parket": 8.7938,
+            "bytes": 106453
+          },
+          "WH.wide.sym.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WH.wide.str.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 2.6635,
+            "parquet_ruby_over_parket": 6.1574,
+            "bytes": 57611245
+          },
+          "WH.wide.str.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.6801,
+            "parquet_ruby_over_parket": 2.6992,
+            "bytes": 57611245
+          },
+          "WH.wide.str.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 21.4744,
+            "parquet_ruby_over_parket": 6.5515,
+            "bytes": 106453
+          },
+          "WH.wide.str.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 8.3668,
+            "parquet_ruby_over_parket": 5.7466,
+            "bytes": 106453
+          },
+          "WH.wide.str.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WH.wide.fresh.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 3.7871,
+            "parquet_ruby_over_parket": 4.2711,
+            "bytes": 57611245
+          },
+          "WH.wide.fresh.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 2.0127,
+            "parquet_ruby_over_parket": 2.2001,
+            "bytes": 57611245
+          },
+          "WH.wide.fresh.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 30.1211,
+            "parquet_ruby_over_parket": 4.6323,
+            "bytes": 106453
+          },
+          "WH.wide.fresh.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 11.4066,
+            "parquet_ruby_over_parket": 4.3152,
+            "bytes": 106453
+          },
+          "WH.wide.fresh.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WS.pay500k.snappy": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 22.9218,
+            "parquet_ruby_over_parket": 2.808,
+            "bytes": 9759492
+          },
+          "WS.pay500k.snappy.t0": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 9.6536,
+            "parquet_ruby_over_parket": 2.6492,
+            "bytes": 9759492
+          },
+          "WS.pay500k.default": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 49.8482,
+            "parquet_ruby_over_parket": 2.9161,
+            "bytes": 3939972
+          },
+          "WS.pay500k.default.t0": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 17.1509,
+            "parquet_ruby_over_parket": 2.7044,
+            "bytes": 3939972
+          },
+          "WS.pay500k.conv": {
+            "allocs": 4500157.0,
+            "bytes": 606
+          },
+          "WS.base.snappy": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 9.0023,
+            "parquet_ruby_over_parket": 4.4988,
+            "bytes": 26678563
+          },
+          "WS.base.snappy.t0": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 4.7916,
+            "parquet_ruby_over_parket": 3.5995,
+            "bytes": 26678563
+          },
+          "WS.base.default": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 15.4828,
+            "parquet_ruby_over_parket": 4.5013,
+            "bytes": 2767160
+          },
+          "WS.base.default.t0": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 5.1607,
+            "parquet_ruby_over_parket": 3.6162,
+            "bytes": 2767160
+          },
+          "WS.base.conv": {
+            "allocs": 6000141.0,
+            "bytes": 486
+          },
+          "WT.numeric.snappy": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.013,
+            "parquet_ruby_over_parket": 22.1344,
+            "bytes": 16631842
+          },
+          "WT.numeric.snappy.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0359,
+            "parquet_ruby_over_parket": 11.2235,
+            "bytes": 16631842
+          },
+          "WT.numeric.default": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0604,
+            "parquet_ruby_over_parket": 51.1347,
+            "bytes": 1943161
+          },
+          "WT.numeric.default.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0781,
+            "parquet_ruby_over_parket": 14.092,
+            "bytes": 1943161
+          },
+          "WT.numeric.conv": {
+            "allocs": 97.3,
+            "bytes": 321
+          },
+          "WT.numeric.snappy.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9925,
+            "parquet_ruby_over_parket": 22.398,
+            "bytes": 16631842
+          },
+          "WT.numeric.default.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.085,
+            "parquet_ruby_over_parket": 84.1739,
+            "bytes": 1943161
+          },
+          "WT.numeric20m.snappy": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.198,
+            "parquet_ruby_over_parket": 26.3566,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.snappy.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.022,
+            "parquet_ruby_over_parket": 11.9621,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.default": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0299,
+            "parquet_ruby_over_parket": 50.558,
+            "bytes": 16805331
+          },
+          "WT.numeric20m.default.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0532,
+            "parquet_ruby_over_parket": 13.5805,
+            "bytes": 16805331
+          },
+          "WT.numeric20m.conv": {
+            "allocs": 105.0,
+            "bytes": 524
+          },
+          "WT.numeric20m.snappy.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.1873,
+            "parquet_ruby_over_parket": 26.5922,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.default.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0672,
+            "parquet_ruby_over_parket": 90.5666,
+            "bytes": 16805331
+          },
+          "WT.temporal.snappy": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.0029,
+            "parquet_ruby_over_parket": 44.8902,
+            "bytes": 30700631
+          },
+          "WT.temporal.snappy.t0": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.0316,
+            "parquet_ruby_over_parket": 22.8979,
+            "bytes": 30700631
+          },
+          "WT.temporal.default": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.1319,
+            "parquet_ruby_over_parket": 359.0067,
+            "bytes": 27419
+          },
+          "WT.temporal.default.t0": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.1991,
+            "parquet_ruby_over_parket": 103.0671,
+            "bytes": 27419
+          },
+          "WT.temporal.conv": {
+            "allocs": 104.3,
+            "bytes": 363
+          },
+          "WT.temporal.snappy.t8": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.0302,
+            "parquet_ruby_over_parket": 44.008,
+            "bytes": 30700631
+          },
+          "WT.temporal.default.t8": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.2736,
+            "parquet_ruby_over_parket": 535.4208,
+            "bytes": 27419
+          },
+          "WT.numeric20m.b64k.snappy": {
+            "allocs": 353.0,
+            "parket_x_floor": 1.1716,
+            "parquet_ruby_over_parket": 26.5481,
+            "bytes": 159007778
+          },
+          "WB.WT.numeric20m.b64k.snappy": {
+            "allocs": 353.0,
+            "bytes": 159007778,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WT.numeric20m.b64k.default": {
+            "allocs": 353.0,
+            "parket_x_floor": 1.0425,
+            "parquet_ruby_over_parket": 49.9654,
+            "bytes": 16805331
+          },
+          "WB.WT.numeric20m.b64k.default": {
+            "allocs": 353.0,
+            "bytes": 16805331,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WT.numeric20m.b64k.conv": {
+            "allocs": 407.0,
+            "bytes": 524
+          },
+          "WS.base.default.x4": {
+            "allocs": 24000060.0,
+            "bytes": 10792811
+          },
+          "WS.base.default.slow": {
+            "allocs": 6000141.0,
+            "bytes": 2767160
+          },
+          "WS.base.default.slow.x4": {
+            "allocs": 24000141.0,
+            "bytes": 10792811
+          },
+          "WT.numeric.default.x4": {
+            "allocs": 51.0,
+            "bytes": 7503366
+          },
+          "WT.numeric.default.slow": {
+            "allocs": 132.0,
+            "bytes": 1943161
+          },
+          "WT.numeric.default.slow.x4": {
+            "allocs": 132.0,
+            "bytes": 7503366
+          },
+          "WF.tiny.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.8531,
+            "parquet_ruby_over_parket": 11.7537,
+            "bytes": 3196
+          },
+          "WF.tiny.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.8198,
+            "parquet_ruby_over_parket": 12.2491,
+            "bytes": 3196
+          },
+          "WF.tiny.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.6166,
+            "parquet_ruby_over_parket": 11.1127,
+            "bytes": 1548
+          },
+          "WF.tiny.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7536,
+            "parquet_ruby_over_parket": 10.8999,
+            "bytes": 1548
+          },
+          "WF.tiny.cols.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9294,
+            "parquet_ruby_over_parket": 10.6036,
+            "bytes": 3196
+          },
+          "WF.tiny.cols.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9134,
+            "parquet_ruby_over_parket": 10.6249,
+            "bytes": 3196
+          },
+          "WF.tiny.cols.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7848,
+            "parquet_ruby_over_parket": 9.8368,
+            "bytes": 1548
+          },
+          "WF.tiny.cols.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7493,
+            "parquet_ruby_over_parket": 9.958,
+            "bytes": 1548
+          },
+          "WF.pay20k.snappy": {
+            "allocs": 20076.0,
+            "parket_x_floor": 4.0512,
+            "parquet_ruby_over_parket": 7.733,
+            "bytes": 527115
+          },
+          "WF.pay20k.snappy.t0": {
+            "allocs": 20076.0,
+            "parket_x_floor": 2.2737,
+            "parquet_ruby_over_parket": 5.9739,
+            "bytes": 527115
+          },
+          "WF.pay20k.default": {
+            "allocs": 20076.0,
+            "parket_x_floor": 6.6063,
+            "parquet_ruby_over_parket": 9.4473,
+            "bytes": 158802
+          },
+          "WF.pay20k.default.t0": {
+            "allocs": 20076.0,
+            "parket_x_floor": 4.0264,
+            "parquet_ruby_over_parket": 7.7292,
+            "bytes": 158802
+          },
+          "WF.tiny.conv": {
+            "allocs": 105.1,
+            "bytes": 486
+          },
+          "WF.tiny.cols.conv": {
+            "allocs": 105.1,
+            "bytes": 486
+          },
+          "WF.pay20k.conv": {
+            "allocs": 20141.6,
+            "bytes": 606
+          },
+          "WI.pay500k.stringio.snappy": {
+            "allocs": 500081.0,
+            "parket_x_floor": 4.5649,
+            "parquet_ruby_over_parket": 9.0943,
+            "bytes": 9759492
+          },
+          "WI.pay500k.stringio.snappy.t0": {
+            "allocs": 500081.0,
+            "parket_x_floor": 2.8819,
+            "parquet_ruby_over_parket": 6.0344,
+            "bytes": 9759492
+          },
+          "WI.pay500k.stringio.default": {
+            "allocs": 500080.0,
+            "parket_x_floor": 10.6855,
+            "parquet_ruby_over_parket": 9.3237,
+            "bytes": 3939972
+          },
+          "WI.pay500k.stringio.default.t0": {
+            "allocs": 500080.0,
+            "parket_x_floor": 4.4071,
+            "parquet_ruby_over_parket": 7.2321,
+            "bytes": 3939972
+          },
+          "WI.pay500k.file.snappy": {
+            "allocs": 500077.0,
+            "parket_x_floor": 4.7327,
+            "parquet_ruby_over_parket": 9.0379,
+            "bytes": 9759492
+          },
+          "WI.pay500k.file.snappy.t0": {
+            "allocs": 500077.0,
+            "parket_x_floor": 2.9972,
+            "parquet_ruby_over_parket": 5.8364,
+            "bytes": 9759492
+          },
+          "WI.pay500k.file.default": {
+            "allocs": 500077.0,
+            "parket_x_floor": 10.7727,
+            "parquet_ruby_over_parket": 9.286,
+            "bytes": 3939972
+          },
+          "WI.pay500k.file.default.t0": {
+            "allocs": 500077.0,
+            "parket_x_floor": 4.6358,
+            "parquet_ruby_over_parket": 6.9118,
+            "bytes": 3939972
+          },
+          "WI.base.stringio.snappy": {
+            "allocs": 67.0,
+            "parket_x_floor": 1.3307,
+            "parquet_ruby_over_parket": 24.7845,
+            "bytes": 26678563
+          },
+          "WI.base.stringio.snappy.t0": {
+            "allocs": 67.0,
+            "parket_x_floor": 1.4999,
+            "parquet_ruby_over_parket": 9.4908,
+            "bytes": 26678563
+          },
+          "WI.base.stringio.default": {
+            "allocs": 64.0,
+            "parket_x_floor": 1.9097,
+            "parquet_ruby_over_parket": 29.4795,
+            "bytes": 2767160
+          },
+          "WI.base.stringio.default.t0": {
+            "allocs": 64.0,
+            "parket_x_floor": 1.5405,
+            "parquet_ruby_over_parket": 9.8132,
+            "bytes": 2767160
+          },
+          "WI.base.file.snappy": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.3434,
+            "parquet_ruby_over_parket": 24.5052,
+            "bytes": 26678563
+          },
+          "WI.base.file.snappy.t0": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.4694,
+            "parquet_ruby_over_parket": 9.3925,
+            "bytes": 26678563
+          },
+          "WI.base.file.default": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.9505,
+            "parquet_ruby_over_parket": 28.7049,
+            "bytes": 2767160
+          },
+          "WI.base.file.default.t0": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.5741,
+            "parquet_ruby_over_parket": 9.7124,
+            "bytes": 2767160
+          },
+          "WP.WR.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4823,
+            "parquet_ruby_over_parket": 9.7031,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0678,
+            "parquet_ruby_over_parket": 13.6084,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2942,
+            "parquet_ruby_over_parket": 25.6734,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3036,
+            "parquet_ruby_over_parket": 26.1459,
+            "bytes": 26678563
+          },
+          "WP.WR.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.559,
+            "parquet_ruby_over_parket": 9.9753,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0992,
+            "parquet_ruby_over_parket": 14.1793,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9227,
+            "parquet_ruby_over_parket": 30.2577,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.3236,
+            "parquet_ruby_over_parket": 30.3073,
+            "bytes": 2767160
+          },
+          "WP.WC.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4668,
+            "parquet_ruby_over_parket": 7.2968,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0657,
+            "parquet_ruby_over_parket": 10.188,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2447,
+            "parquet_ruby_over_parket": 20.5592,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2684,
+            "parquet_ruby_over_parket": 20.2881,
+            "bytes": 26678563
+          },
+          "WP.WC.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5544,
+            "parquet_ruby_over_parket": 7.5558,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.1061,
+            "parquet_ruby_over_parket": 10.6131,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9044,
+            "parquet_ruby_over_parket": 22.6476,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.2749,
+            "parquet_ruby_over_parket": 22.6836,
+            "bytes": 2767160
+          },
+          "WB.WR.pay500k.snappy": {
+            "allocs": 500076.0,
+            "bytes": 9759492,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WR.pay500k.default": {
+            "allocs": 500076.0,
+            "bytes": 3939972,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WC.base.snappy": {
+            "allocs": 60.0,
+            "bytes": 26678563,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WC.base.default": {
+            "allocs": 60.0,
+            "bytes": 2767160,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WT.numeric20m.snappy": {
+            "allocs": 51.0,
+            "bytes": 159007778,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WT.numeric20m.default": {
+            "allocs": 51.0,
+            "bytes": 16805331,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WR.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.7875,
+            "parquet_ruby_over_parket": 6.8916,
+            "bytes": 9759492
+          },
+          "WR.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.5391,
+            "parquet_ruby_over_parket": 7.0478,
+            "bytes": 9759492
+          },
+          "WC.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WA.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 7.5754,
+            "parquet_ruby_over_parket": 5.2872,
+            "bytes": 9759492
+          },
+          "WA.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WS.pay500k.snappy.bd3": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 21.7681,
+            "parquet_ruby_over_parket": 2.8317,
+            "bytes": 9759492
+          }
+        }
+      }
+    },
+    "x86_64-linux": {
+      "read": {
+        "from": {
+          "platform": "x86_64-linux",
+          "started_at": "2026-12-01T13:14:11Z",
+          "cores": {
+            "logical": 32
+          },
+          "ruby": "ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +YJIT +PRISM [x86_64-linux]",
+          "git": {
+            "sha": "58b3170",
+            "dirty": true
+          },
+          "parket": "0.1.1",
+          "parket_default_threads": 4,
+          "parquet_ruby": "0.9.0",
+          "crates": {
+            "parquet": "60.2.0",
+            "arrow-array": "60.2.0",
+            "arrow-buffer": "60.2.0",
+            "arrow-schema": "60.2.0",
+            "magnus": "0.9.4",
+            "rb-sys": "0.9.130",
+            "snap": "1.1.2",
+            "zstd": "0.14.5"
+          },
+          "params": {
+            "suite": "full",
+            "rounds": 3,
+            "reps": 5,
+            "warmup": 1,
+            "only": null,
+            "impls": [
+              "parket",
+              "parquet-ruby",
+              "ruby",
+              "floor"
+            ]
+          },
+          "loadavg_before": [
+            1.22,
+            1.21,
+            1.18
+          ],
+          "loadavg_after": [
+            1.1,
+            1.21,
+            1.19
+          ]
+        },
+        "cases": {
+          "R1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 15.1106,
+            "parquet_ruby_over_parket": 3.2524,
+            "stall_ms": 104.92
+          },
+          "R2": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 9.427,
+            "parquet_ruby_over_parket": 4.0717,
+            "stall_ms": 103.97
+          },
+          "R1c": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 16.9277,
+            "parquet_ruby_over_parket": 3.0099,
+            "stall_ms": 105.41
+          },
+          "B1": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "B1c": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "B2": {
+            "allocs": 1037.0,
+            "unpinned": "GC BOUND: 39% of its time was garbage collection"
+          },
+          "B3": {
+            "allocs": 547.0,
+            "parket_x_floor": 2.4165,
+            "parquet_ruby_over_parket": 13.7476,
+            "stall_ms": 8.04
+          },
+          "B4": {
+            "allocs": 2000547.0,
+            "unpinned": "GC BOUND: 50% of its time was garbage collection"
+          },
+          "T1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.3827,
+            "parquet_ruby_over_parket": 13.4964,
+            "stall_ms": 6.58
+          },
+          "T2": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.3981,
+            "parquet_ruby_over_parket": 13.3923,
+            "stall_ms": 6.35
+          },
+          "T3": {
+            "allocs": 66.0,
+            "parket_x_floor": 2.3663,
+            "parquet_ruby_over_parket": 9.5985,
+            "stall_ms": 16.63
+          },
+          "O1": {
+            "allocs": 1.0,
+            "parket_x_floor": 1.2819,
+            "parquet_ruby_over_parket": 4.1302,
+            "stall_ms": 1.42
+          },
+          "L1": {
+            "allocs": 2009.0,
+            "parket_x_floor": 1.0257,
+            "parquet_ruby_over_parket": 1.0799,
+            "stall_ms": 4.29
+          },
+          "L2": {
+            "allocs": 2009.0,
+            "parket_x_floor": 1.2451,
+            "parquet_ruby_over_parket": 460.606,
+            "stall_ms": 1.92
+          },
+          "L2.rg16": {
+            "allocs": 2009.0,
+            "parket_x_floor": 0.99,
+            "parquet_ruby_over_parket": 158.282,
+            "stall_ms": 4.1
+          },
+          "L3": {
+            "allocs": 250015.0,
+            "parket_x_floor": 4.5699,
+            "parquet_ruby_over_parket": 41.8046,
+            "stall_ms": 18.1
+          },
+          "B1.rg16": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.R1.t0": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 6.074,
+            "parquet_ruby_over_parket": 2.7646,
+            "stall_ms": 105.0
+          },
+          "P1.B1.t0": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t0": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.3291,
+            "parquet_ruby_over_parket": 6.1587,
+            "stall_ms": 34.45
+          },
+          "P1.T1.t0": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.1409,
+            "parquet_ruby_over_parket": 5.2721,
+            "stall_ms": 6.57
+          },
+          "P1.R1.t1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 4.8832,
+            "parquet_ruby_over_parket": 3.2805,
+            "stall_ms": 102.09
+          },
+          "P1.B1.t1": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t1": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.112,
+            "parquet_ruby_over_parket": 7.0539,
+            "stall_ms": 28.58
+          },
+          "P1.T1.t1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.2014,
+            "parquet_ruby_over_parket": 4.6387,
+            "stall_ms": 6.18
+          },
+          "P1.R1.t4": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 15.1019,
+            "parquet_ruby_over_parket": 3.2543,
+            "stall_ms": 105.52
+          },
+          "P1.B1.t4": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t4": {
+            "allocs": 1037.0,
+            "unpinned": "GC BOUND: 34% of its time was garbage collection"
+          },
+          "P1.T1.t4": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.4184,
+            "parquet_ruby_over_parket": 13.1569,
+            "stall_ms": 6.25
+          },
+          "P1.R1.t8": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 27.3925,
+            "parquet_ruby_over_parket": 3.1897,
+            "stall_ms": 104.93
+          },
+          "P1.B1.t8": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.t8": {
+            "allocs": 1037.0,
+            "parket_x_floor": 3.4019,
+            "parquet_ruby_over_parket": 12.3477,
+            "stall_ms": 18.53
+          },
+          "P1.T1.t8": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.6856,
+            "parquet_ruby_over_parket": 17.2922,
+            "stall_ms": 6.66
+          },
+          "P1.R1.rg16.t0": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 5.0315,
+            "stall_ms": 106.11
+          },
+          "P1.B1.rg16.t0": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t0": {
+            "allocs": 1081.0,
+            "parket_x_floor": 1.0976,
+            "stall_ms": 35.45
+          },
+          "P1.T1.rg16.t0": {
+            "allocs": 56.0,
+            "parket_x_floor": 0.8711,
+            "stall_ms": 5.67
+          },
+          "P1.R1.rg16.t1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 4.0686,
+            "stall_ms": 104.42
+          },
+          "P1.B1.rg16.t1": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t1": {
+            "allocs": 1081.0,
+            "parket_x_floor": 1.1091,
+            "stall_ms": 33.49
+          },
+          "P1.T1.rg16.t1": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.0931,
+            "stall_ms": 5.71
+          },
+          "P1.R1.rg16.t4": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 14.1469,
+            "stall_ms": 105.43
+          },
+          "P1.B1.rg16.t4": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t4": {
+            "allocs": 1081.0,
+            "unpinned": "GC BOUND: 39% of its time was garbage collection"
+          },
+          "P1.T1.rg16.t4": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.0994,
+            "stall_ms": 6.57
+          },
+          "P1.R1.rg16.t8": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 24.1054,
+            "stall_ms": 104.59
+          },
+          "P1.B1.rg16.t8": {
+            "allocs": 2001545.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "P1.B2.rg16.t8": {
+            "allocs": 1081.0,
+            "parket_x_floor": 2.2986,
+            "stall_ms": 18.38
+          },
+          "P1.T1.rg16.t8": {
+            "allocs": 56.0,
+            "parket_x_floor": 1.4939,
+            "stall_ms": 5.81
+          },
+          "C1.R1": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 24.0618
+          },
+          "C1.B2": {
+            "allocs": 1037.0,
+            "parket_x_floor": 1.8614
+          },
+          "R1.null20": {
+            "allocs": 3600887.0,
+            "parket_x_floor": 12.7741,
+            "parquet_ruby_over_parket": 3.199,
+            "stall_ms": 101.87
+          },
+          "B1.null20": {
+            "allocs": 1602423.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "R1.zstd": {
+            "allocs": 4000009.0,
+            "parket_x_floor": 12.0548,
+            "parquet_ruby_over_parket": 3.2469,
+            "stall_ms": 105.7
+          },
+          "B1.zstd": {
+            "allocs": 2001479.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "X.numeric.R1": {
+            "allocs": 4000003.0,
+            "parket_x_floor": 24.3728,
+            "parquet_ruby_over_parket": 4.2245,
+            "stall_ms": 105.51
+          },
+          "X.numeric.B1": {
+            "allocs": 2002307.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "X.dict.R1": {
+            "allocs": 4161690.0,
+            "unpinned": "MAJOR GC: 15 major collections per rep"
+          },
+          "X.dict.B1": {
+            "allocs": 2162966.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "X.temporal_decimal.R1": {
+            "allocs": 11802058.0,
+            "unpinned": "the temporal and decimal shape has two times per process"
+          },
+          "X.temporal_decimal.B1": {
+            "allocs": 10803080.0,
+            "unpinned": "the temporal and decimal shape has two times per process"
+          },
+          "X.nested.R1": {
+            "allocs": 3875054.0,
+            "parket_x_floor": 10.4648,
+            "parquet_ruby_over_parket": 4.8947,
+            "stall_ms": 97.04
+          },
+          "X.nested.B1": {
+            "allocs": 3375432.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "X.wide.R1": {
+            "allocs": 100503.0,
+            "parket_x_floor": 16.0507,
+            "parquet_ruby_over_parket": 2.5444,
+            "stall_ms": 104.0
+          },
+          "X.wide.B1": {
+            "allocs": 3519.0,
+            "unpinned": "a scan of every column in batches is half garbage collection"
+          },
+          "X.numeric.T": {
+            "allocs": 115.0,
+            "parket_x_floor": 2.7209,
+            "parquet_ruby_over_parket": 20.1324,
+            "stall_ms": 30.73
+          },
+          "X.temporal_decimal.T": {
+            "allocs": 91.0,
+            "unpinned": "the temporal and decimal shape has two times per process"
+          }
+        }
+      },
+      "write": {
+        "from": {
+          "platform": "x86_64-linux",
+          "started_at": "2026-12-01T10:38:14Z",
+          "cores": {
+            "logical": 32
+          },
+          "ruby": "ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +YJIT +PRISM [x86_64-linux]",
+          "git": {
+            "sha": "58b3170",
+            "dirty": true
+          },
+          "parket": "0.1.1",
+          "parket_default_threads": 4,
+          "parquet_ruby": "0.9.0",
+          "crates": {
+            "parquet": "60.2.0",
+            "arrow-array": "60.2.0",
+            "arrow-buffer": "60.2.0",
+            "arrow-schema": "60.2.0",
+            "magnus": "0.9.4",
+            "rb-sys": "0.9.130",
+            "snap": "1.1.2",
+            "zstd": "0.14.5"
+          },
+          "params": {
+            "suite": "write-full",
+            "rounds": 3,
+            "reps": 5,
+            "warmup": 1,
+            "only": null,
+            "impls": [
+              "parket",
+              "parquet-ruby",
+              "ruby",
+              "floor"
+            ],
+            "own_layout": false
+          },
+          "loadavg_before": [
+            0.17,
+            0.67,
+            0.91
+          ],
+          "loadavg_after": [
+            1.33,
+            1.27,
+            1.21
+          ]
+        },
+        "cases": {
+          "WR.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.7787,
+            "parquet_ruby_over_parket": 10.6255,
+            "bytes": 2528475
+          },
+          "WR.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.5369,
+            "parquet_ruby_over_parket": 7.2075,
+            "bytes": 2528475
+          },
+          "WR.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 8.6448,
+            "parquet_ruby_over_parket": 12.0557,
+            "bytes": 788614
+          },
+          "WR.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 4.2896,
+            "parquet_ruby_over_parket": 10.1155,
+            "bytes": 788614
+          },
+          "WC.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.0451,
+            "parquet_ruby_over_parket": 10.9133,
+            "bytes": 2528475
+          },
+          "WC.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.3247,
+            "parquet_ruby_over_parket": 6.746,
+            "bytes": 2528475
+          },
+          "WC.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 7.0906,
+            "parquet_ruby_over_parket": 12.3923,
+            "bytes": 788614
+          },
+          "WC.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 3.667,
+            "parquet_ruby_over_parket": 10.1837,
+            "bytes": 788614
+          },
+          "WR.pay100k.s10k.snappy": {
+            "allocs": 100089.0,
+            "parket_x_floor": 3.7849,
+            "parquet_ruby_over_parket": 10.5019,
+            "bytes": 2528475
+          },
+          "WR.pay100k.conv": {
+            "allocs": 100139.0,
+            "bytes": 606
+          },
+          "WC.pay100k.conv": {
+            "allocs": 100152.5,
+            "bytes": 606
+          },
+          "WR.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.8829,
+            "parquet_ruby_over_parket": 12.087,
+            "bytes": 9759492
+          },
+          "WR.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.8798,
+            "parquet_ruby_over_parket": 8.0698,
+            "bytes": 9759492
+          },
+          "WR.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.3241,
+            "parquet_ruby_over_parket": 12.221,
+            "bytes": 7023572
+          },
+          "WR.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.5835,
+            "parquet_ruby_over_parket": 7.57,
+            "bytes": 7023572
+          },
+          "WR.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.7392,
+            "parquet_ruby_over_parket": 11.9693,
+            "bytes": 14317127
+          },
+          "WR.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.7021,
+            "parquet_ruby_over_parket": 8.7792,
+            "bytes": 14317127
+          },
+          "WR.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 11.1713,
+            "parquet_ruby_over_parket": 12.4389,
+            "bytes": 3939972
+          },
+          "WR.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.2115,
+            "parquet_ruby_over_parket": 9.4622,
+            "bytes": 3939972
+          },
+          "WC.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.7902,
+            "parquet_ruby_over_parket": 13.3098,
+            "bytes": 9759492
+          },
+          "WC.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.4021,
+            "parquet_ruby_over_parket": 8.2642,
+            "bytes": 9759492
+          },
+          "WC.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.6131,
+            "parquet_ruby_over_parket": 13.5535,
+            "bytes": 7023572
+          },
+          "WC.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 2.2263,
+            "parquet_ruby_over_parket": 7.5468,
+            "bytes": 7023572
+          },
+          "WC.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.0437,
+            "parquet_ruby_over_parket": 13.4552,
+            "bytes": 14317127
+          },
+          "WC.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.0539,
+            "parquet_ruby_over_parket": 9.112,
+            "bytes": 14317127
+          },
+          "WC.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 8.2714,
+            "parquet_ruby_over_parket": 14.2269,
+            "bytes": 3939972
+          },
+          "WC.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.4001,
+            "parquet_ruby_over_parket": 9.9145,
+            "bytes": 3939972
+          },
+          "WR.pay500k.s10k.snappy": {
+            "allocs": 500129.0,
+            "parket_x_floor": 5.2213,
+            "parquet_ruby_over_parket": 11.4133,
+            "bytes": 9759492
+          },
+          "WR.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WR.payrails.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.8153,
+            "parquet_ruby_over_parket": 10.9273,
+            "bytes": 9759492
+          },
+          "WR.payrails.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.7183,
+            "parquet_ruby_over_parket": 7.9961,
+            "bytes": 9759492
+          },
+          "WR.payrails.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 15.68,
+            "parquet_ruby_over_parket": 11.0911,
+            "bytes": 3939972
+          },
+          "WR.payrails.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.6298,
+            "parquet_ruby_over_parket": 9.0201,
+            "bytes": 3939972
+          },
+          "WC.payrails.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.7353,
+            "parquet_ruby_over_parket": 9.1822,
+            "bytes": 9759492
+          },
+          "WC.payrails.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.2048,
+            "parquet_ruby_over_parket": 6.4668,
+            "bytes": 9759492
+          },
+          "WC.payrails.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 12.906,
+            "parquet_ruby_over_parket": 9.4364,
+            "bytes": 3939972
+          },
+          "WC.payrails.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.7699,
+            "parquet_ruby_over_parket": 7.4318,
+            "bytes": 3939972
+          },
+          "WR.payrails.s10k.snappy": {
+            "allocs": 500129.0,
+            "parket_x_floor": 7.2645,
+            "parquet_ruby_over_parket": 10.4295,
+            "bytes": 9759492
+          },
+          "WR.payrails.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.payrails.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WR.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4402,
+            "parquet_ruby_over_parket": 28.4935,
+            "bytes": 26678563
+          },
+          "WR.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.47,
+            "parquet_ruby_over_parket": 11.0022,
+            "bytes": 26678563
+          },
+          "WR.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2415,
+            "parquet_ruby_over_parket": 30.0689,
+            "bytes": 5446477
+          },
+          "WR.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3832,
+            "parquet_ruby_over_parket": 9.54,
+            "bytes": 5446477
+          },
+          "WR.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.6336,
+            "parquet_ruby_over_parket": 27.0313,
+            "bytes": 66101842
+          },
+          "WR.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.808,
+            "parquet_ruby_over_parket": 13.8058,
+            "bytes": 66101842
+          },
+          "WR.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.7982,
+            "parquet_ruby_over_parket": 30.6369,
+            "bytes": 2767160
+          },
+          "WR.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5418,
+            "parquet_ruby_over_parket": 10.3688,
+            "bytes": 2767160
+          },
+          "WC.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2554,
+            "parquet_ruby_over_parket": 24.7031,
+            "bytes": 26678563
+          },
+          "WC.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3919,
+            "parquet_ruby_over_parket": 8.8434,
+            "bytes": 26678563
+          },
+          "WC.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0561,
+            "parquet_ruby_over_parket": 26.98,
+            "bytes": 5446477
+          },
+          "WC.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3154,
+            "parquet_ruby_over_parket": 7.7805,
+            "bytes": 5446477
+          },
+          "WC.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4187,
+            "parquet_ruby_over_parket": 23.9562,
+            "bytes": 66101842
+          },
+          "WC.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.6906,
+            "parquet_ruby_over_parket": 11.4388,
+            "bytes": 66101842
+          },
+          "WC.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5644,
+            "parquet_ruby_over_parket": 27.0001,
+            "bytes": 2767160
+          },
+          "WC.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4509,
+            "parquet_ruby_over_parket": 8.3591,
+            "bytes": 2767160
+          },
+          "WR.base.s10k.snappy": {
+            "allocs": 263.0,
+            "parket_x_floor": 1.8955,
+            "parquet_ruby_over_parket": 21.8257,
+            "bytes": 26678563
+          },
+          "WR.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WC.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WR.numeric.snappy": {
+            "allocs": 47.0,
+            "parket_x_floor": 0.9871,
+            "parquet_ruby_over_parket": 38.3784,
+            "bytes": 16631842
+          },
+          "WR.numeric.snappy.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.2843,
+            "parquet_ruby_over_parket": 14.9339,
+            "bytes": 16631842
+          },
+          "WR.numeric.default": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.3872,
+            "parquet_ruby_over_parket": 53.271,
+            "bytes": 1943161
+          },
+          "WR.numeric.default.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.2952,
+            "parquet_ruby_over_parket": 16.4041,
+            "bytes": 1943161
+          },
+          "WC.numeric.snappy": {
+            "allocs": 47.0,
+            "parket_x_floor": 0.9918,
+            "parquet_ruby_over_parket": 24.9068,
+            "bytes": 16631842
+          },
+          "WC.numeric.snappy.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.1903,
+            "parquet_ruby_over_parket": 10.209,
+            "bytes": 16631842
+          },
+          "WC.numeric.default": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.1084,
+            "parquet_ruby_over_parket": 41.5479,
+            "bytes": 1943161
+          },
+          "WC.numeric.default.t0": {
+            "allocs": 47.0,
+            "parket_x_floor": 1.2044,
+            "parquet_ruby_over_parket": 11.1824,
+            "bytes": 1943161
+          },
+          "WR.numeric.s10k.snappy": {
+            "allocs": 250.0,
+            "parket_x_floor": 1.8405,
+            "parquet_ruby_over_parket": 20.6719,
+            "bytes": 16631842
+          },
+          "WR.numeric.conv": {
+            "allocs": 101.0,
+            "bytes": 321
+          },
+          "WC.numeric.conv": {
+            "allocs": 99.2,
+            "bytes": 321
+          },
+          "WR.strhigh.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9519,
+            "parquet_ruby_over_parket": 23.5661,
+            "bytes": 10004384
+          },
+          "WR.strhigh.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6084,
+            "parquet_ruby_over_parket": 15.1202,
+            "bytes": 10004384
+          },
+          "WR.strhigh.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.0466,
+            "parquet_ruby_over_parket": 30.9555,
+            "bytes": 812659
+          },
+          "WR.strhigh.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5654,
+            "parquet_ruby_over_parket": 12.2562,
+            "bytes": 812659
+          },
+          "WC.strhigh.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9605,
+            "parquet_ruby_over_parket": 13.7429,
+            "bytes": 10004384
+          },
+          "WC.strhigh.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5447,
+            "parquet_ruby_over_parket": 9.2889,
+            "bytes": 10004384
+          },
+          "WC.strhigh.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.7782,
+            "parquet_ruby_over_parket": 20.8975,
+            "bytes": 812659
+          },
+          "WC.strhigh.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4825,
+            "parquet_ruby_over_parket": 7.5444,
+            "bytes": 812659
+          },
+          "WR.strhigh.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.1164,
+            "parquet_ruby_over_parket": 20.1396,
+            "bytes": 10004384
+          },
+          "WR.strhigh.conv": {
+            "allocs": 98.0,
+            "bytes": 179
+          },
+          "WC.strhigh.conv": {
+            "allocs": 92.0,
+            "bytes": 179
+          },
+          "WR.strmid.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 4.2281,
+            "parquet_ruby_over_parket": 7.688,
+            "bytes": 3861308
+          },
+          "WR.strmid.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 5.4461,
+            "parquet_ruby_over_parket": 6.3781,
+            "bytes": 3861308
+          },
+          "WR.strmid.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 10.2025,
+            "parquet_ruby_over_parket": 7.8518,
+            "bytes": 4636932
+          },
+          "WR.strmid.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 4.1821,
+            "parquet_ruby_over_parket": 5.7906,
+            "bytes": 4636932
+          },
+          "WC.strmid.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.009,
+            "parquet_ruby_over_parket": 15.2647,
+            "bytes": 3861308
+          },
+          "WC.strmid.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.9098,
+            "parquet_ruby_over_parket": 8.9083,
+            "bytes": 3861308
+          },
+          "WC.strmid.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.2723,
+            "parquet_ruby_over_parket": 17.134,
+            "bytes": 4636932
+          },
+          "WC.strmid.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6885,
+            "parquet_ruby_over_parket": 7.0093,
+            "bytes": 4636932
+          },
+          "WR.strmid.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 4.7887,
+            "parquet_ruby_over_parket": 6.7816,
+            "bytes": 3861308
+          },
+          "WR.strmid.conv": {
+            "allocs": 116.0,
+            "bytes": 177
+          },
+          "WC.strmid.conv": {
+            "allocs": 98.0,
+            "bytes": 177
+          },
+          "WR.strlow.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0605,
+            "parquet_ruby_over_parket": 31.8984,
+            "bytes": 42458
+          },
+          "WR.strlow.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5673,
+            "parquet_ruby_over_parket": 23.1125,
+            "bytes": 42458
+          },
+          "WR.strlow.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.4528,
+            "parquet_ruby_over_parket": 53.768,
+            "bytes": 11848
+          },
+          "WR.strlow.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5688,
+            "parquet_ruby_over_parket": 22.9356,
+            "bytes": 11848
+          },
+          "WC.strlow.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0749,
+            "parquet_ruby_over_parket": 18.5206,
+            "bytes": 42458
+          },
+          "WC.strlow.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5263,
+            "parquet_ruby_over_parket": 13.5357,
+            "bytes": 42458
+          },
+          "WC.strlow.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.3147,
+            "parquet_ruby_over_parket": 31.9994,
+            "bytes": 11848
+          },
+          "WC.strlow.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5328,
+            "parquet_ruby_over_parket": 13.3803,
+            "bytes": 11848
+          },
+          "WR.strlow.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.2915,
+            "parquet_ruby_over_parket": 26.1147,
+            "bytes": 42458
+          },
+          "WR.strlow.conv": {
+            "allocs": 87.2,
+            "bytes": 177
+          },
+          "WC.strlow.conv": {
+            "allocs": 87.2,
+            "bytes": 177
+          },
+          "WR.drift.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9615,
+            "parquet_ruby_over_parket": 23.1965,
+            "bytes": 9927771
+          },
+          "WR.drift.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6609,
+            "parquet_ruby_over_parket": 14.5742,
+            "bytes": 9927771
+          },
+          "WR.drift.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 2.4359,
+            "parquet_ruby_over_parket": 29.1807,
+            "bytes": 951863
+          },
+          "WR.drift.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.6221,
+            "parquet_ruby_over_parket": 12.4282,
+            "bytes": 951863
+          },
+          "WC.drift.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9507,
+            "parquet_ruby_over_parket": 14.2407,
+            "bytes": 9927771
+          },
+          "WC.drift.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.5368,
+            "parquet_ruby_over_parket": 9.4941,
+            "bytes": 9927771
+          },
+          "WC.drift.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.9083,
+            "parquet_ruby_over_parket": 21.9416,
+            "bytes": 951863
+          },
+          "WC.drift.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4921,
+            "parquet_ruby_over_parket": 8.1503,
+            "bytes": 951863
+          },
+          "WR.drift.s10k.snappy": {
+            "allocs": 238.0,
+            "parket_x_floor": 1.1958,
+            "parquet_ruby_over_parket": 18.6049,
+            "bytes": 9927771
+          },
+          "WR.drift.conv": {
+            "allocs": 98.0,
+            "bytes": 173
+          },
+          "WC.drift.conv": {
+            "allocs": 92.0,
+            "bytes": 173
+          },
+          "WR.fatrow.snappy": {
+            "allocs": 54.0,
+            "parket_x_floor": 0.9992,
+            "parquet_ruby_over_parket": 1.8028,
+            "bytes": 157700277
+          },
+          "WR.fatrow.snappy.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0409,
+            "parquet_ruby_over_parket": 1.6238,
+            "bytes": 157700277
+          },
+          "WR.fatrow.default": {
+            "allocs": 54.0,
+            "parket_x_floor": 2.5395,
+            "parquet_ruby_over_parket": 3.163,
+            "bytes": 77918492
+          },
+          "WR.fatrow.default.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0379,
+            "parquet_ruby_over_parket": 2.7422,
+            "bytes": 77918492
+          },
+          "WC.fatrow.snappy": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.004,
+            "parquet_ruby_over_parket": 1.7816,
+            "bytes": 157700277
+          },
+          "WC.fatrow.snappy.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0051,
+            "parquet_ruby_over_parket": 1.6371,
+            "bytes": 157700277
+          },
+          "WC.fatrow.default": {
+            "allocs": 54.0,
+            "parket_x_floor": 2.5167,
+            "parquet_ruby_over_parket": 3.2081,
+            "bytes": 77918492
+          },
+          "WC.fatrow.default.t0": {
+            "allocs": 54.0,
+            "parket_x_floor": 1.0511,
+            "parquet_ruby_over_parket": 2.7378,
+            "bytes": 77918492
+          },
+          "WR.fatrow.s10k.snappy": {
+            "allocs": 62.0,
+            "parket_x_floor": 0.9821,
+            "parquet_ruby_over_parket": 1.8306,
+            "bytes": 157700277
+          },
+          "WR.fatrow.conv": {
+            "allocs": 111.0,
+            "bytes": 690
+          },
+          "WC.fatrow.conv": {
+            "allocs": 111.0,
+            "bytes": 690
+          },
+          "WR.str1k.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9875,
+            "parquet_ruby_over_parket": 1.7493,
+            "bytes": 77834230
+          },
+          "WR.str1k.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0306,
+            "parquet_ruby_over_parket": 1.7208,
+            "bytes": 77834230
+          },
+          "WR.str1k.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4225,
+            "parquet_ruby_over_parket": 2.8678,
+            "bytes": 40084791
+          },
+          "WR.str1k.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0281,
+            "parquet_ruby_over_parket": 2.7199,
+            "bytes": 40084791
+          },
+          "WC.str1k.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9938,
+            "parquet_ruby_over_parket": 1.6501,
+            "bytes": 77834230
+          },
+          "WC.str1k.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0181,
+            "parquet_ruby_over_parket": 1.6387,
+            "bytes": 77834230
+          },
+          "WC.str1k.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4061,
+            "parquet_ruby_over_parket": 2.7207,
+            "bytes": 40084791
+          },
+          "WC.str1k.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0137,
+            "parquet_ruby_over_parket": 2.6021,
+            "bytes": 40084791
+          },
+          "WR.str1k.s10k.snappy": {
+            "allocs": 48.0,
+            "parket_x_floor": 0.9782,
+            "parquet_ruby_over_parket": 1.7538,
+            "bytes": 77834230
+          },
+          "WR.str1k.conv": {
+            "allocs": 87.2,
+            "bytes": 179
+          },
+          "WC.str1k.conv": {
+            "allocs": 84.5,
+            "bytes": 179
+          },
+          "WR.blob.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9956,
+            "parquet_ruby_over_parket": 1.7244,
+            "bytes": 80473926
+          },
+          "WR.blob.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0004,
+            "parquet_ruby_over_parket": 1.7146,
+            "bytes": 80473926
+          },
+          "WR.blob.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.3995,
+            "parquet_ruby_over_parket": 3.0834,
+            "bytes": 39939682
+          },
+          "WR.blob.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0311,
+            "parquet_ruby_over_parket": 2.9304,
+            "bytes": 39939682
+          },
+          "WC.blob.snappy": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.9853,
+            "parquet_ruby_over_parket": 1.7166,
+            "bytes": 80473926
+          },
+          "WC.blob.snappy.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 0.99,
+            "parquet_ruby_over_parket": 1.7259,
+            "bytes": 80473926
+          },
+          "WC.blob.default": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.4165,
+            "parquet_ruby_over_parket": 3.0721,
+            "bytes": 39939682
+          },
+          "WC.blob.default.t0": {
+            "allocs": 35.0,
+            "parket_x_floor": 1.0277,
+            "parquet_ruby_over_parket": 2.9319,
+            "bytes": 39939682
+          },
+          "WR.blob.s10k.snappy": {
+            "allocs": 39.0,
+            "parket_x_floor": 0.9934,
+            "parquet_ruby_over_parket": 1.7269,
+            "bytes": 80473926
+          },
+          "WR.blob.conv": {
+            "allocs": 83.0,
+            "bytes": 173
+          },
+          "WC.blob.conv": {
+            "allocs": 83.0,
+            "bytes": 173
+          },
+          "WR.wide.snappy": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.5151,
+            "parquet_ruby_over_parket": 15.1553,
+            "bytes": 57611245
+          },
+          "WR.wide.snappy.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.1673,
+            "parquet_ruby_over_parket": 4.7711,
+            "bytes": 57611245
+          },
+          "WR.wide.default": {
+            "allocs": 1430.0,
+            "parket_x_floor": 4.8562,
+            "parquet_ruby_over_parket": 27.1948,
+            "bytes": 106453
+          },
+          "WR.wide.default.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 2.3006,
+            "parquet_ruby_over_parket": 17.0541,
+            "bytes": 106453
+          },
+          "WC.wide.snappy": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.4305,
+            "parquet_ruby_over_parket": 15.7634,
+            "bytes": 57611245
+          },
+          "WC.wide.snappy.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.0567,
+            "parquet_ruby_over_parket": 5.1311,
+            "bytes": 57611245
+          },
+          "WC.wide.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 2.5821,
+            "parquet_ruby_over_parket": 50.4845,
+            "bytes": 106453
+          },
+          "WC.wide.default.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.5599,
+            "parquet_ruby_over_parket": 24.4899,
+            "bytes": 106453
+          },
+          "WR.wide.s10k.snappy": {
+            "allocs": 1438.0,
+            "parket_x_floor": 1.5015,
+            "parquet_ruby_over_parket": 15.2604,
+            "bytes": 57611245
+          },
+          "WR.wide.conv": {
+            "allocs": 1511.0,
+            "bytes": 54998
+          },
+          "WC.wide.conv": {
+            "allocs": 1293.0,
+            "bytes": 54998
+          },
+          "WR.basenull20.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.7407,
+            "parquet_ruby_over_parket": 13.2678,
+            "bytes": 24866496
+          },
+          "WR.basenull20.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.0299,
+            "parquet_ruby_over_parket": 6.765,
+            "bytes": 24866496
+          },
+          "WR.basenull20.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.4575,
+            "parquet_ruby_over_parket": 13.5695,
+            "bytes": 7301305
+          },
+          "WR.basenull20.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9774,
+            "parquet_ruby_over_parket": 6.4007,
+            "bytes": 7301305
+          },
+          "WC.basenull20.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.3693,
+            "parquet_ruby_over_parket": 12.1912,
+            "bytes": 24866496
+          },
+          "WC.basenull20.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.8944,
+            "parquet_ruby_over_parket": 5.8319,
+            "bytes": 24866496
+          },
+          "WC.basenull20.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.9299,
+            "parquet_ruby_over_parket": 12.855,
+            "bytes": 7301305
+          },
+          "WC.basenull20.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.8182,
+            "parquet_ruby_over_parket": 5.5752,
+            "bytes": 7301305
+          },
+          "WR.basenull20.s10k.snappy": {
+            "allocs": 263.0,
+            "parket_x_floor": 3.078,
+            "parquet_ruby_over_parket": 11.6415,
+            "bytes": 24866496
+          },
+          "WR.basenull20.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WC.basenull20.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WA.pay100k.snappy": {
+            "allocs": 100076.0,
+            "parket_x_floor": 4.4214,
+            "parquet_ruby_over_parket": 8.8062,
+            "bytes": 2528475
+          },
+          "WA.pay100k.snappy.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 2.9403,
+            "parquet_ruby_over_parket": 6.2175,
+            "bytes": 2528475
+          },
+          "WA.pay100k.default": {
+            "allocs": 100076.0,
+            "parket_x_floor": 10.3404,
+            "parquet_ruby_over_parket": 9.9386,
+            "bytes": 788614
+          },
+          "WA.pay100k.default.t0": {
+            "allocs": 100076.0,
+            "parket_x_floor": 4.953,
+            "parquet_ruby_over_parket": 8.777,
+            "bytes": 788614
+          },
+          "WA.pay100k.conv": {
+            "allocs": 100133.0,
+            "bytes": 606
+          },
+          "WA.pay500k.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 6.1137,
+            "parquet_ruby_over_parket": 9.5256,
+            "bytes": 9759492
+          },
+          "WA.pay500k.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.4156,
+            "parquet_ruby_over_parket": 6.8319,
+            "bytes": 9759492
+          },
+          "WA.pay500k.zstd": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.7573,
+            "parquet_ruby_over_parket": 9.6408,
+            "bytes": 7023572
+          },
+          "WA.pay500k.zstd.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.0577,
+            "parquet_ruby_over_parket": 6.4318,
+            "bytes": 7023572
+          },
+          "WA.pay500k.none": {
+            "allocs": 500076.0,
+            "parket_x_floor": 8.4073,
+            "parquet_ruby_over_parket": 9.4933,
+            "bytes": 14317127
+          },
+          "WA.pay500k.none.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.4251,
+            "parquet_ruby_over_parket": 7.342,
+            "bytes": 14317127
+          },
+          "WA.pay500k.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 13.9295,
+            "parquet_ruby_over_parket": 9.8502,
+            "bytes": 3939972
+          },
+          "WA.pay500k.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.0213,
+            "parquet_ruby_over_parket": 7.8926,
+            "bytes": 3939972
+          },
+          "WA.pay500k.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WA.base.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.3395,
+            "parquet_ruby_over_parket": 12.2641,
+            "bytes": 26678563
+          },
+          "WA.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1861,
+            "parquet_ruby_over_parket": 7.3964,
+            "bytes": 26678563
+          },
+          "WA.base.zstd": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.9623,
+            "parquet_ruby_over_parket": 12.4708,
+            "bytes": 5446477
+          },
+          "WA.base.zstd.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9742,
+            "parquet_ruby_over_parket": 6.703,
+            "bytes": 5446477
+          },
+          "WA.base.none": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.6175,
+            "parquet_ruby_over_parket": 11.9617,
+            "bytes": 66101842
+          },
+          "WA.base.none.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.9892,
+            "parquet_ruby_over_parket": 8.454,
+            "bytes": 66101842
+          },
+          "WA.base.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 4.3401,
+            "parquet_ruby_over_parket": 12.7515,
+            "bytes": 2767160
+          },
+          "WA.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2281,
+            "parquet_ruby_over_parket": 7.1775,
+            "bytes": 2767160
+          },
+          "WA.base.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WA.wide.snappy": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.6739,
+            "parquet_ruby_over_parket": 13.7871,
+            "bytes": 57611245
+          },
+          "WA.wide.snappy.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.2078,
+            "parquet_ruby_over_parket": 4.5946,
+            "bytes": 57611245
+          },
+          "WA.wide.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 4.4429,
+            "parquet_ruby_over_parket": 29.878,
+            "bytes": 106453
+          },
+          "WA.wide.default.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 2.0904,
+            "parquet_ruby_over_parket": 18.5726,
+            "bytes": 106453
+          },
+          "WA.wide.conv": {
+            "allocs": 1511.0,
+            "bytes": 54998
+          },
+          "WH.pay500k.sym.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.3216,
+            "parquet_ruby_over_parket": 12.3848,
+            "bytes": 9759492
+          },
+          "WH.pay500k.sym.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.13,
+            "parquet_ruby_over_parket": 8.6086,
+            "bytes": 9759492
+          },
+          "WH.pay500k.sym.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 12.7476,
+            "parquet_ruby_over_parket": 12.6193,
+            "bytes": 3939972
+          },
+          "WH.pay500k.sym.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.6597,
+            "parquet_ruby_over_parket": 9.9428,
+            "bytes": 3939972
+          },
+          "WH.pay500k.sym.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WH.pay500k.str.snappy": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.5886,
+            "parquet_ruby_over_parket": 12.0384,
+            "bytes": 9759492
+          },
+          "WH.pay500k.str.snappy.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 3.2051,
+            "parquet_ruby_over_parket": 8.4794,
+            "bytes": 9759492
+          },
+          "WH.pay500k.str.default": {
+            "allocs": 500076.0,
+            "parket_x_floor": 12.7123,
+            "parquet_ruby_over_parket": 12.4709,
+            "bytes": 3939972
+          },
+          "WH.pay500k.str.default.t0": {
+            "allocs": 500076.0,
+            "parket_x_floor": 4.7011,
+            "parquet_ruby_over_parket": 9.8196,
+            "bytes": 3939972
+          },
+          "WH.pay500k.str.conv": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WH.base.sym.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.3799,
+            "parquet_ruby_over_parket": 15.8295,
+            "bytes": 26678563
+          },
+          "WH.base.sym.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1795,
+            "parquet_ruby_over_parket": 9.5257,
+            "bytes": 26678563
+          },
+          "WH.base.sym.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 4.3219,
+            "parquet_ruby_over_parket": 16.3389,
+            "bytes": 2767160
+          },
+          "WH.base.sym.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1943,
+            "parquet_ruby_over_parket": 9.3,
+            "bytes": 2767160
+          },
+          "WH.base.sym.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WH.base.str.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.4139,
+            "parquet_ruby_over_parket": 15.2538,
+            "bytes": 26678563
+          },
+          "WH.base.str.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2313,
+            "parquet_ruby_over_parket": 9.285,
+            "bytes": 26678563
+          },
+          "WH.base.str.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 4.5263,
+            "parquet_ruby_over_parket": 15.7978,
+            "bytes": 2767160
+          },
+          "WH.base.str.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2373,
+            "parquet_ruby_over_parket": 9.1467,
+            "bytes": 2767160
+          },
+          "WH.base.str.conv": {
+            "allocs": 141.0,
+            "bytes": 486
+          },
+          "WH.wide.sym.snappy": {
+            "allocs": 1430.0,
+            "parket_x_floor": 3.041,
+            "parquet_ruby_over_parket": 7.4882,
+            "bytes": 57611245
+          },
+          "WH.wide.sym.snappy.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.5914,
+            "parquet_ruby_over_parket": 3.5098,
+            "bytes": 57611245
+          },
+          "WH.wide.sym.default": {
+            "allocs": 1430.0,
+            "parket_x_floor": 16.092,
+            "parquet_ruby_over_parket": 8.2474,
+            "bytes": 106453
+          },
+          "WH.wide.sym.default.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 5.6763,
+            "parquet_ruby_over_parket": 6.9364,
+            "bytes": 106453
+          },
+          "WH.wide.sym.conv": {
+            "allocs": 1511.0,
+            "bytes": 54998
+          },
+          "WH.wide.str.snappy": {
+            "allocs": 1230.0,
+            "parket_x_floor": 3.8196,
+            "parquet_ruby_over_parket": 6.0605,
+            "bytes": 57611245
+          },
+          "WH.wide.str.snappy.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 1.747,
+            "parquet_ruby_over_parket": 3.191,
+            "bytes": 57611245
+          },
+          "WH.wide.str.default": {
+            "allocs": 1230.0,
+            "parket_x_floor": 19.3245,
+            "parquet_ruby_over_parket": 6.7998,
+            "bytes": 106453
+          },
+          "WH.wide.str.default.t0": {
+            "allocs": 1230.0,
+            "parket_x_floor": 6.6758,
+            "parquet_ruby_over_parket": 5.761,
+            "bytes": 106453
+          },
+          "WH.wide.str.conv": {
+            "allocs": 1311.0,
+            "bytes": 54998
+          },
+          "WH.wide.fresh.snappy": {
+            "allocs": 1430.0,
+            "parket_x_floor": 4.322,
+            "parquet_ruby_over_parket": 5.3724,
+            "bytes": 57611245
+          },
+          "WH.wide.fresh.snappy.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 1.9187,
+            "parquet_ruby_over_parket": 2.9047,
+            "bytes": 57611245
+          },
+          "WH.wide.fresh.default": {
+            "allocs": 1430.0,
+            "parket_x_floor": 23.1189,
+            "parquet_ruby_over_parket": 5.701,
+            "bytes": 106453
+          },
+          "WH.wide.fresh.default.t0": {
+            "allocs": 1430.0,
+            "parket_x_floor": 7.9485,
+            "parquet_ruby_over_parket": 4.965,
+            "bytes": 106453
+          },
+          "WH.wide.fresh.conv": {
+            "allocs": 1511.0,
+            "bytes": 54998
+          },
+          "WS.pay500k.snappy": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 27.6584,
+            "parquet_ruby_over_parket": 2.9655,
+            "bytes": 9759492
+          },
+          "WS.pay500k.snappy.t0": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 12.108,
+            "parquet_ruby_over_parket": 2.7127,
+            "bytes": 9759492
+          },
+          "WS.pay500k.default": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 64.3985,
+            "parquet_ruby_over_parket": 3.0195,
+            "bytes": 3939972
+          },
+          "WS.pay500k.default.t0": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 19.862,
+            "parquet_ruby_over_parket": 2.8293,
+            "bytes": 3939972
+          },
+          "WS.pay500k.conv": {
+            "allocs": 4500157.0,
+            "bytes": 606
+          },
+          "WS.base.snappy": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 8.0227,
+            "parquet_ruby_over_parket": 6.9839,
+            "bytes": 26678563
+          },
+          "WS.base.snappy.t0": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 4.0928,
+            "parquet_ruby_over_parket": 5.3507,
+            "bytes": 26678563
+          },
+          "WS.base.default": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 10.6885,
+            "parquet_ruby_over_parket": 7.0715,
+            "bytes": 2767160
+          },
+          "WS.base.default.t0": {
+            "allocs": 6000060.0,
+            "parket_x_floor": 4.1237,
+            "parquet_ruby_over_parket": 5.2587,
+            "bytes": 2767160
+          },
+          "WS.base.conv": {
+            "allocs": 6000141.0,
+            "bytes": 486
+          },
+          "WT.numeric.snappy": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.8238,
+            "parquet_ruby_over_parket": 29.0064,
+            "bytes": 16631842
+          },
+          "WT.numeric.snappy.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9595,
+            "parquet_ruby_over_parket": 12.6926,
+            "bytes": 16631842
+          },
+          "WT.numeric.default": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9415,
+            "parquet_ruby_over_parket": 49.1782,
+            "bytes": 1943161
+          },
+          "WT.numeric.default.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9899,
+            "parquet_ruby_over_parket": 13.6561,
+            "bytes": 1943161
+          },
+          "WT.numeric.conv": {
+            "allocs": 98.6,
+            "bytes": 321
+          },
+          "WT.numeric.snappy.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.8469,
+            "parquet_ruby_over_parket": 28.9308,
+            "bytes": 16631842
+          },
+          "WT.numeric.default.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.008,
+            "parquet_ruby_over_parket": 79.4793,
+            "bytes": 1943161
+          },
+          "WT.numeric20m.snappy": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.1572,
+            "parquet_ruby_over_parket": 32.1579,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.snappy.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.0166,
+            "parquet_ruby_over_parket": 12.5958,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.default": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9462,
+            "parquet_ruby_over_parket": 50.3404,
+            "bytes": 16805331
+          },
+          "WT.numeric20m.default.t0": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9982,
+            "parquet_ruby_over_parket": 12.8203,
+            "bytes": 16805331
+          },
+          "WT.numeric20m.conv": {
+            "allocs": 114.0,
+            "bytes": 524
+          },
+          "WT.numeric20m.snappy.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 1.1548,
+            "parquet_ruby_over_parket": 31.9703,
+            "bytes": 159007778
+          },
+          "WT.numeric20m.default.t8": {
+            "allocs": 51.0,
+            "parket_x_floor": 0.9755,
+            "parquet_ruby_over_parket": 91.3597,
+            "bytes": 16805331
+          },
+          "WT.temporal.snappy": {
+            "allocs": 58.0,
+            "parket_x_floor": 0.8695,
+            "parquet_ruby_over_parket": 64.1306,
+            "bytes": 30700631
+          },
+          "WT.temporal.snappy.t0": {
+            "allocs": 58.0,
+            "parket_x_floor": 0.9675,
+            "parquet_ruby_over_parket": 28.3987,
+            "bytes": 30700631
+          },
+          "WT.temporal.default": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.0603,
+            "parquet_ruby_over_parket": 265.4444,
+            "bytes": 27419
+          },
+          "WT.temporal.default.t0": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.0776,
+            "parquet_ruby_over_parket": 70.8219,
+            "bytes": 27419
+          },
+          "WT.temporal.conv": {
+            "allocs": 105.4,
+            "bytes": 363
+          },
+          "WT.temporal.snappy.t8": {
+            "allocs": 58.0,
+            "parket_x_floor": 0.8638,
+            "parquet_ruby_over_parket": 64.2732,
+            "bytes": 30700631
+          },
+          "WT.temporal.default.t8": {
+            "allocs": 58.0,
+            "parket_x_floor": 1.5048,
+            "parquet_ruby_over_parket": 342.3677,
+            "bytes": 27419
+          },
+          "WT.numeric20m.b64k.snappy": {
+            "allocs": 353.0,
+            "parket_x_floor": 1.1515,
+            "parquet_ruby_over_parket": 32.557,
+            "bytes": 159007778
+          },
+          "WB.WT.numeric20m.b64k.snappy": {
+            "allocs": 353.0,
+            "bytes": 159007778,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WT.numeric20m.b64k.default": {
+            "allocs": 353.0,
+            "parket_x_floor": 0.9543,
+            "parquet_ruby_over_parket": 50.0882,
+            "bytes": 16805331
+          },
+          "WB.WT.numeric20m.b64k.default": {
+            "allocs": 353.0,
+            "bytes": 16805331,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WT.numeric20m.b64k.conv": {
+            "allocs": 416.0,
+            "bytes": 524
+          },
+          "WS.base.default.x4": {
+            "allocs": 24000060.0,
+            "bytes": 10792811
+          },
+          "WS.base.default.slow": {
+            "allocs": 6000141.0,
+            "bytes": 2767160
+          },
+          "WS.base.default.slow.x4": {
+            "allocs": 24000141.0,
+            "bytes": 10792811
+          },
+          "WT.numeric.default.x4": {
+            "allocs": 51.0,
+            "bytes": 7503366
+          },
+          "WT.numeric.default.slow": {
+            "allocs": 132.0,
+            "bytes": 1943161
+          },
+          "WT.numeric.default.slow.x4": {
+            "allocs": 132.0,
+            "bytes": 7503366
+          },
+          "WF.tiny.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2221,
+            "parquet_ruby_over_parket": 6.1082,
+            "bytes": 3196
+          },
+          "WF.tiny.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.0818,
+            "parquet_ruby_over_parket": 6.129,
+            "bytes": 3196
+          },
+          "WF.tiny.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.0698,
+            "parquet_ruby_over_parket": 5.1071,
+            "bytes": 1548
+          },
+          "WF.tiny.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.089,
+            "parquet_ruby_over_parket": 5.0603,
+            "bytes": 1548
+          },
+          "WF.tiny.cols.snappy": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1378,
+            "parquet_ruby_over_parket": 5.8646,
+            "bytes": 3196
+          },
+          "WF.tiny.cols.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.2132,
+            "parquet_ruby_over_parket": 5.8711,
+            "bytes": 3196
+          },
+          "WF.tiny.cols.default": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.9521,
+            "parquet_ruby_over_parket": 4.8715,
+            "bytes": 1548
+          },
+          "WF.tiny.cols.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.1353,
+            "parquet_ruby_over_parket": 4.7809,
+            "bytes": 1548
+          },
+          "WF.pay20k.snappy": {
+            "allocs": 20076.0,
+            "parket_x_floor": 3.3619,
+            "parquet_ruby_over_parket": 8.7876,
+            "bytes": 527115
+          },
+          "WF.pay20k.snappy.t0": {
+            "allocs": 20076.0,
+            "parket_x_floor": 1.9964,
+            "parquet_ruby_over_parket": 7.8017,
+            "bytes": 527115
+          },
+          "WF.pay20k.default": {
+            "allocs": 20076.0,
+            "parket_x_floor": 5.904,
+            "parquet_ruby_over_parket": 11.25,
+            "bytes": 158802
+          },
+          "WF.pay20k.default.t0": {
+            "allocs": 20076.0,
+            "parket_x_floor": 3.4447,
+            "parquet_ruby_over_parket": 10.2423,
+            "bytes": 158802
+          },
+          "WF.tiny.conv": {
+            "allocs": 105.2,
+            "bytes": 486
+          },
+          "WF.tiny.cols.conv": {
+            "allocs": 105.2,
+            "bytes": 486
+          },
+          "WF.pay20k.conv": {
+            "allocs": 20145.0,
+            "bytes": 606
+          },
+          "WI.pay500k.stringio.snappy": {
+            "allocs": 500081.0,
+            "parket_x_floor": 4.6062,
+            "parquet_ruby_over_parket": 12.5729,
+            "bytes": 9759492
+          },
+          "WI.pay500k.stringio.snappy.t0": {
+            "allocs": 500081.0,
+            "parket_x_floor": 2.9997,
+            "parquet_ruby_over_parket": 8.0161,
+            "bytes": 9759492
+          },
+          "WI.pay500k.stringio.default": {
+            "allocs": 500080.0,
+            "parket_x_floor": 11.1606,
+            "parquet_ruby_over_parket": 12.5488,
+            "bytes": 3939972
+          },
+          "WI.pay500k.stringio.default.t0": {
+            "allocs": 500080.0,
+            "parket_x_floor": 4.2283,
+            "parquet_ruby_over_parket": 9.6053,
+            "bytes": 3939972
+          },
+          "WI.pay500k.file.snappy": {
+            "allocs": 500077.0,
+            "parket_x_floor": 4.809,
+            "parquet_ruby_over_parket": 12.1811,
+            "bytes": 9759492
+          },
+          "WI.pay500k.file.snappy.t0": {
+            "allocs": 500077.0,
+            "parket_x_floor": 2.8712,
+            "parquet_ruby_over_parket": 8.1566,
+            "bytes": 9759492
+          },
+          "WI.pay500k.file.default": {
+            "allocs": 500077.0,
+            "parket_x_floor": 10.8912,
+            "parquet_ruby_over_parket": 12.5571,
+            "bytes": 3939972
+          },
+          "WI.pay500k.file.default.t0": {
+            "allocs": 500077.0,
+            "parket_x_floor": 4.2186,
+            "parquet_ruby_over_parket": 9.4085,
+            "bytes": 3939972
+          },
+          "WI.base.stringio.snappy": {
+            "allocs": 68.0,
+            "parket_x_floor": 1.6636,
+            "parquet_ruby_over_parket": 24.9715,
+            "bytes": 26678563
+          },
+          "WI.base.stringio.snappy.t0": {
+            "allocs": 67.0,
+            "parket_x_floor": 1.6128,
+            "parquet_ruby_over_parket": 10.1203,
+            "bytes": 26678563
+          },
+          "WI.base.stringio.default": {
+            "allocs": 64.0,
+            "parket_x_floor": 1.7471,
+            "parquet_ruby_over_parket": 31.7599,
+            "bytes": 2767160
+          },
+          "WI.base.stringio.default.t0": {
+            "allocs": 64.0,
+            "parket_x_floor": 1.4684,
+            "parquet_ruby_over_parket": 10.9306,
+            "bytes": 2767160
+          },
+          "WI.base.file.snappy": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.4383,
+            "parquet_ruby_over_parket": 28.4219,
+            "bytes": 26678563
+          },
+          "WI.base.file.snappy.t0": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.4883,
+            "parquet_ruby_over_parket": 10.807,
+            "bytes": 26678563
+          },
+          "WI.base.file.default": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.7858,
+            "parquet_ruby_over_parket": 30.5909,
+            "bytes": 2767160
+          },
+          "WI.base.file.default.t0": {
+            "allocs": 61.0,
+            "parket_x_floor": 1.5456,
+            "parquet_ruby_over_parket": 10.266,
+            "bytes": 2767160
+          },
+          "WP.WR.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4732,
+            "parquet_ruby_over_parket": 10.9898,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0155,
+            "parquet_ruby_over_parket": 15.9685,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.467,
+            "parquet_ruby_over_parket": 28.3214,
+            "bytes": 26678563
+          },
+          "WP.WR.base.snappy.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4278,
+            "parquet_ruby_over_parket": 28.6633,
+            "bytes": 26678563
+          },
+          "WP.WR.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5423,
+            "parquet_ruby_over_parket": 10.3456,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0684,
+            "parquet_ruby_over_parket": 14.9465,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.8352,
+            "parquet_ruby_over_parket": 30.0365,
+            "bytes": 2767160
+          },
+          "WP.WR.base.default.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 3.264,
+            "parquet_ruby_over_parket": 29.922,
+            "bytes": 2767160
+          },
+          "WP.WC.base.snappy.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.3826,
+            "parquet_ruby_over_parket": 8.8942,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.0162,
+            "parquet_ruby_over_parket": 12.1906,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2462,
+            "parquet_ruby_over_parket": 24.6601,
+            "bytes": 26678563
+          },
+          "WP.WC.base.snappy.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.2639,
+            "parquet_ruby_over_parket": 24.6637,
+            "bytes": 26678563
+          },
+          "WP.WC.base.default.t0": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.4641,
+            "parquet_ruby_over_parket": 8.285,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t1": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.1001,
+            "parquet_ruby_over_parket": 11.0075,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t4": {
+            "allocs": 60.0,
+            "parket_x_floor": 1.5388,
+            "parquet_ruby_over_parket": 27.5473,
+            "bytes": 2767160
+          },
+          "WP.WC.base.default.t8": {
+            "allocs": 60.0,
+            "parket_x_floor": 2.6964,
+            "parquet_ruby_over_parket": 26.8684,
+            "bytes": 2767160
+          },
+          "WB.WR.pay500k.snappy": {
+            "allocs": 500076.0,
+            "bytes": 9759492,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WR.pay500k.default": {
+            "allocs": 500076.0,
+            "bytes": 3939972,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WC.base.snappy": {
+            "allocs": 60.0,
+            "bytes": 26678563,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WC.base.default": {
+            "allocs": 60.0,
+            "bytes": 2767160,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WT.numeric20m.snappy": {
+            "allocs": 51.0,
+            "bytes": 159007778,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WB.WT.numeric20m.default": {
+            "allocs": 51.0,
+            "bytes": 16805331,
+            "unpinned": "a write beside a busy thread takes a time slice per release of the GVL"
+          },
+          "WR.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.9797,
+            "parquet_ruby_over_parket": 10.0795,
+            "bytes": 9759492
+          },
+          "WR.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WC.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 5.6347,
+            "parquet_ruby_over_parket": 9.3664,
+            "bytes": 9759492
+          },
+          "WC.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WA.pay500k.snappy.bd3": {
+            "allocs": 500076.0,
+            "parket_x_floor": 8.4585,
+            "parquet_ruby_over_parket": 7.2242,
+            "bytes": 9759492
+          },
+          "WA.pay500k.conv.bd3": {
+            "allocs": 500157.0,
+            "bytes": 606
+          },
+          "WS.pay500k.snappy.bd3": {
+            "allocs": 4500076.0,
+            "parket_x_floor": 29.6536,
+            "parquet_ruby_over_parket": 2.8476,
+            "bytes": 9759492
+          }
+        }
+      }
+    }
+  }
+}

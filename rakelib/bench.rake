@@ -75,17 +75,22 @@ namespace :bench do
     end
   end
 
-  # Neither task runs the benchmark: a run takes ten minutes or an hour, and
-  # which run is compared is for the caller to say. `rake bench bench:guard`
-  # is a run and then its comparison.
-  desc "Compare a benchmark run with benchmark/baseline.json on allocations, ratios within the run and GVL " \
-       "stalls, never on seconds (RESULT=file names the run; the newest in benchmark/results otherwise)"
+  # Neither task runs the benchmark: a run takes ten minutes or two hours,
+  # and which run is compared is for the caller to say. `rake bench
+  # bench:guard` is a run and then its comparison, and so is `rake
+  # bench:write bench:guard`. The guard tells a run of read cases from one
+  # of write cases, and compares it with what was measured on its own
+  # platform.
+  desc "Compare a benchmark run with benchmark/baseline.json on allocations, ratios within the run, GVL stalls " \
+       "and file sizes, never on seconds, and a run of write cases with the gates pinned in " \
+       "benchmark/write_gates.json too (RESULT=file names the run; the newest in benchmark/results otherwise)"
   task :guard do
     sh FileUtils::RUBY, ParketBench::GUARD, *ParketBench.result, chdir: ParketBench::ROOT
   end
 
-  desc "Write benchmark/baseline.json from a benchmark run, which should be the whole suite on a quiet machine " \
-       "(RESULT=file, as for bench:guard)"
+  desc "Write this platform's part of benchmark/baseline.json from a benchmark run, and from a run of write cases " \
+       "its gates in benchmark/write_gates.json too; the run should be the whole suite (bench:full, " \
+       "bench:write:full) on a quiet machine (RESULT=file, as for bench:guard)"
   task :baseline do
     sh FileUtils::RUBY, ParketBench::GUARD, "--write", *ParketBench.result, chdir: ParketBench::ROOT
   end
