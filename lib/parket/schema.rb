@@ -131,7 +131,9 @@ module Parket
       # for instants and timestamp(UNIT) for wall-clock readings, time(UNIT),
       # with ms, us or ns as the UNIT, and fixed_binary(N) for N bytes. The
       # space after a comma may be left out; nothing else may differ, and no
-      # parameter has a default.
+      # parameter has a default: "timestamp" and "decimal" alone raise
+      # ArgumentError, with what to write in the message. What a value of
+      # each type has to be is listed with Parket::Writer.
       #
       # +physical_type+ is what the writer stores the column as, so the Field
       # is == to the one a reader finds in the file written from it.
@@ -140,7 +142,9 @@ module Parket
       # and for a name that is not UTF-8, and Parket::UnsupportedError for a
       # type parket reads and does not write: float16, interval, null, a
       # decimal of more than 38 digits, and list<...>, map<...> and
-      # struct<...>. A name of another class raises TypeError.
+      # struct<...>. A name of another class raises TypeError. A
+      # fixed_binary of more than 1 GiB parses, and is refused by
+      # Parket.write with Parket::UnsupportedError.
       def parse(name, text)
         name = column_name(name)
         text = type_text(name, text)
@@ -252,6 +256,23 @@ module Parket
   # A schema to write is made from a Hash of column name to type:
   #
   #   Parket::Schema.new(id: "int64 not null", name: :string, paid_at: "timestamp(us, UTC)")
+  #
+  # A type is the text Field#to_s prints, so the schema of a file that was
+  # read is one to write another with, as it is or by its #to_h with a
+  # column changed:
+  #
+  #   Parket.open("in.parquet") do |f|
+  #     Parket.write("out.parquet", schema: f.schema) do |w|
+  #       f.each_batch { |columns| w.append_batch(columns) }
+  #     end
+  #   end
+  #
+  # What is written for a schema is its types, in the storage the writer
+  # has for each: a decimal that the file keeps as bytes is written as an
+  # INT32 or an INT64 where its precision fits one, and an INT96 timestamp
+  # as INT64 nanoseconds. The schema of the file that was written is then
+  # not == to the one it was written from, because Field#physical_type
+  # differs; their #to_h are equal.
   class Schema
     include Enumerable
 
@@ -300,6 +321,9 @@ module Parket
     # A type is the text Field#to_s prints, and Field.parse lists them. A
     # column takes nil unless " not null" follows its type. #to_h gives the
     # Hash back, so the schema of one file is the argument for another.
+    # Parket.write makes the same schema of a Hash it is given, and takes
+    # one that was made here: a schema kept in a constant is checked when
+    # it is loaded.
     #
     # Raises ArgumentError, naming the column, for text that is no type and
     # for a name that two columns have ("a" and :a are one name), and for a

@@ -39,12 +39,31 @@ require_relative "parket/column"
 require_relative "parket/buffer"
 require_relative "parket/writer"
 
-# Parket reads Apache Parquet files.
+# Parket reads and writes Apache Parquet files.
 #
 #   Parket.open("t.parquet") do |f|
 #     f.num_rows                 # => 2000000
 #     f.schema["score"].type     # => :float64
 #   end
+#
+#   Parket.write("out.parquet", schema: { id: "int64 not null", name: :string }) do |w|
+#     w << [1, "a"]
+#     w.append_rows([[2, "b"], [3, nil]])
+#   end
+#
+# Parket.open returns a Parket::Reader, whose scans (Reader#each_row,
+# Reader#each_batch, Reader#column) read the columns, row groups and rows
+# they are asked for. Parket.write, in lib/parket/writer.rb, yields a
+# Parket::Writer for a schema that is declared (Parket::Schema.new), takes
+# rows, column batches and packed Parket::Buffer columns, and returns a
+# Parket::WrittenFile.
+#
+# The errors of both are Parket::Error and its subclasses
+# (Parket::FormatError, Parket::UnsupportedError,
+# Parket::ColumnNotFoundError, Parket::ClosedError), the operating
+# system's own (Errno), and ArgumentError and TypeError for arguments. A
+# value that a writer refuses raises a core class extended with
+# Parket::RowError.
 module Parket
   class << self
     # Opens a Parquet file and returns a Parket::Reader. With a block, yields
@@ -122,9 +141,10 @@ module Parket
       end
     end
 
-    # The decode thread count used when Parket.open is given no +threads+.
-    # Starts as ENV["PARKET_THREADS"], or the number of processors capped
-    # at 4. A count above 1024 is stored as 1024.
+    # The thread count used when Parket.open or Parket.write is given no
+    # +threads+: the most decode threads of a scan, and the most encoder
+    # threads of a writer. Starts as ENV["PARKET_THREADS"], or the number
+    # of processors capped at 4. A count above 1024 is stored as 1024.
     attr_reader :default_threads
 
     def default_threads=(count)

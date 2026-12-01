@@ -120,7 +120,17 @@ module Parket
       # The #field of such a buffer is +nil+: it goes into any column that
       # is packed as its type. What the numbers of a column are is in the
       # table above: a date is the days since 1970-01-01, a time or a
-      # timestamp a count of the unit of its column, a boolean 0 or 1.
+      # timestamp a count of the unit of its column, a boolean 0 or 1. A
+      # time of day is therefore another number here than as a value of a
+      # row, which is nanoseconds whatever the unit. The writer does not
+      # look at the numbers, so a date or a timestamp is whatever the
+      # buffer says; only a byte of a boolean column that is neither 0 nor
+      # 1 is refused, when the buffer is appended (RangeError).
+      #
+      # Element types are +:int8+ to +:int64+, +:uint8+ to +:uint64+,
+      # +:float32+ and +:float64+: a boolean column takes +:uint8+, a date
+      # column +:int32+. String, binary, fixed_binary, uuid and decimal
+      # columns have no packed form.
       #
       # Raises TypeError for a type that is neither a Symbol nor a String
       # and for bytes or a validity that are no String, and ArgumentError

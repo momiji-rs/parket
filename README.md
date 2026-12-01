@@ -5,12 +5,16 @@
 [![Ruby](https://img.shields.io/badge/ruby-%3E%3D%203.3-CC342D)](parket.gemspec)
 [![License](https://img.shields.io/github/license/momiji-rs/parket)](LICENSE)
 
-Parket reads [Apache Parquet](https://parquet.apache.org/) files from Ruby.
-It is a Rust extension on the Apache arrow-rs `parquet` crate (60.2), and
-its own code is the layer between Arrow and Ruby: it turns decoded Arrow
-arrays straight into Ruby objects, hands numeric columns over as packed
-buffers without making an object per value, decodes on threads of its own,
-and reads only the columns, row groups and rows a scan asks for.
+Parket reads and writes [Apache Parquet](https://parquet.apache.org/) files
+from Ruby. It is a Rust extension on the Apache arrow-rs `parquet` crate
+(60.2), and its own code is the layer between Arrow and Ruby. Reading, it
+turns decoded Arrow arrays straight into Ruby objects, hands numeric
+columns over as packed buffers without making an object per value, decodes
+on threads of its own, and reads only the columns, row groups and rows a
+scan asks for. Writing, it takes rows, column batches or packed buffers
+for a schema that is declared, refuses a value it would have to guess
+at, encodes and compresses on threads of its own, and puts a file at its
+path only once the file is complete.
 
 ```ruby
 require "parket"
@@ -20,12 +24,20 @@ Parket.open("t.parquet") do |f|
   f.each_row(limit: 1).first
   # => {"id" => 0, "age" => 0, "score" => 0.0, "name" => "user-0", "cat" => "alpha"}
 end
+
+file = Parket.write("out.parquet", schema: { id: "int64 not null", name: :string }) do |w|
+  w << [1, "a"]
+  w.append_rows([[2, "b"], [3, nil]])
+end
+file.num_rows                                   # => 3
 ```
 
 ## Status
 
-Version 0.1 is the first milestone: **the read path only**. There is no
-writer yet; writing is the second milestone.
+Two milestones are done: **reading** (version 0.1) and **writing**
+(version 0.2). The writer writes flat schemas: every type of the
+[table under Type mapping](#what-a-column-takes-when-it-is-written), and
+no list, map or struct.
 
 - Released on RubyGems.org as precompiled gems for six platforms and as a
   source gem (see [Install](#install)), and as the `parket` crate on
@@ -43,7 +55,8 @@ writer yet; writing is the second milestone.
   1.0.
 
 The [known limitations](#robustness-and-known-limitations) are part of the
-status: read them before pointing parket at files you do not trust.
+status: read them before pointing parket at files you do not trust, and
+before counting on what other engines make of the files it writes.
 
 ## Install
 
@@ -96,8 +109,9 @@ bundle exec rake compile        # builds the extension into lib/parket/
 bundle exec rake test
 ```
 
-The gem depends on `bigdecimal` (decimal columns read as `BigDecimal`) and
-`rb_sys`. `require "parket"` loads `date` and `bigdecimal`.
+The gem depends on `bigdecimal` (decimal columns are read as `BigDecimal`
+and written from it; versions 3.1 to 4.x) and `rb_sys`. `require "parket"`
+loads `date` and `bigdecimal`.
 
 ## Quick start
 
@@ -106,7 +120,8 @@ Every example in this README is run by the test suite against
 to `t.parquet`: 1000 rows in four row groups of 250, where row `i` has
 `id` = `i` (int64), `age` = `i % 100` (int32), `score` = `i * 0.5`
 (float64), `name` = `"user-#{i}"` and `cat` = one of five words. Results
-are shown as Ruby 3.4 prints them.
+are shown as Ruby 3.4 prints them. An example that writes a file writes
+it into the directory it runs in, which is its own.
 
 ```ruby
 require "parket"
@@ -145,6 +160,35 @@ reader.close        # => nil
 ```
 
 A reader that is never closed is closed when it is garbage collected.
+
+Writing a file is `Parket.write` with a schema and a block. The block
+is given a `Parket::Writer`; when it returns, the file is completed
+and put at its path, and the call returns a `Parket::WrittenFile`:
+
+```ruby
+schema = { id: "int64 not null", name: :string, score: :float64 }
+
+file = Parket.write("out.parquet", schema: schema) do |w|
+  w << [1, "ann", 9.5]                              # one row
+  w << { id: 2, name: "bob" }                       # a row as a Hash; score is nil
+  w.append_rows([[3, "cy", 7.25], [4, nil, 8.0]])   # many rows at once: the fast way
+end
+
+file.path                                           # => "out.parquet"
+file.num_rows                                       # => 4
+file.num_row_groups                                 # => 1
+file.bytesize == File.size("out.parquet")           # => true
+
+Parket.open("out.parquet") { |f| f.each_row(as: :array).to_a }
+# => [[1, "ann", 9.5], [2, "bob", nil], [3, "cy", 7.25], [4, nil, 8.0]]
+```
+
+`append_rows` takes an Array of rows and converts them in one call.
+`<<` pays for a method call per row, and taking a row in that way costs
+about three times what it costs in `append_rows`. Use `<<` where rows
+come one at a time and `append_rows` where they come in batches, as from
+a database.
+[Writing](#writing) has the rest.
 
 ## Rows
 
@@ -441,6 +485,11 @@ timestamp column, whose Array holds a `Date` or a `Time` per row.
 A buffer does not convert to a String by itself (there is no `to_str`):
 ask for `to_s`.
 
+A buffer goes back into a file the same way: `Writer#append_batch` takes
+one for a column, and `Parket::Buffer.for` makes one of packed values
+that did not come from a file. See
+[Batches and buffers](#batches-and-buffers).
+
 With [numo-narray](https://github.com/ruby-numo/numo-narray), which wraps
 a frozen String without copying it. This block is **not run by the test
 suite**, because parket does not depend on Numo:
@@ -466,6 +515,747 @@ Rust and once as the Ruby String. An INT96 timestamp column is packed as
 pack another moment in its place (`to_a` reads such a column exactly).
 Finding that out takes a second decode of the column; see
 [INT96 timestamps](#int96-timestamps).
+
+## Writing
+
+`Parket.write(destination, schema:, **options)` writes one file. The
+schema says what the columns are; the rows are appended to the
+`Parket::Writer` the block is given.
+
+```ruby
+require "parket"
+
+schema = {
+  id: "int64 not null",
+  state: :string,
+  amount: "decimal(12, 2)",
+  paid_at: "timestamp(us, UTC)"
+}
+
+file = Parket.write("out.parquet", schema: schema) do |w|
+  w << [1, "paid", BigDecimal("19.99"), Time.utc(2026, 3, 1, 9, 30)]
+  w.append_rows([
+    [2, "refunded", BigDecimal("5"), Time.utc(2026, 3, 1, 9, 31)],
+    [3, nil, nil, nil]
+  ])
+end
+file.num_rows                                   # => 3
+
+Parket.open("out.parquet") do |f|
+  f.schema.to_s.lines(chomp: true)
+  # => ["id: int64 not null", "state: string", "amount: decimal(12, 2)", "paid_at: timestamp(us, UTC)"]
+  row = f.each_row.first
+  row["amount"].to_s("F")                       # => "19.99"
+  row["paid_at"]                                # => 2026-03-01 09:30:00 UTC
+  f.each_row(as: :array).to_a.last              # => [3, nil, nil, nil]
+end
+```
+
+How a write ends:
+
+- **With a block**, `Parket.write` yields the writer. If the block
+  returns, the file is completed and the call returns its
+  `Parket::WrittenFile`, not the block's value as `Parket.open` does.
+- **Only a block that finishes publishes a file.** If the block is left in
+  any other way (an exception, `break`, `throw`, a `return` through it, a
+  `Timeout`, the thread being killed), the file is given up: nothing
+  appears at the destination, and a file that was there before is still
+  there. `next` finishes the block like any return. A `break` is still a
+  `break`: its value is what the call evaluates to.
+- A block that calls `w.abort` gives the file up on purpose, and the call
+  returns `nil`.
+- **Without a block** it returns the writer. `close` completes the file
+  and returns the `WrittenFile`, the same one on every later call;
+  `abort` gives the file up and returns `nil`. A writer that is neither
+  closed nor aborted is aborted when it is garbage collected, and when the
+  process exits in the ordinary way.
+- The options are checked, the schema is read and the destination is
+  opened **before the block runs**: a mistake there raises with nothing
+  created.
+
+```ruby
+writer = Parket.write("out.parquet", schema: { id: :int64 })
+writer << [1] << [2]
+writer.num_rows                                 # => 2
+writer.inspect                                  # => "#<Parket::Writer path=\"out.parquet\" rows=2>"
+File.exist?("out.parquet")                      # => false
+file = writer.close
+File.exist?("out.parquet")                      # => true
+writer.closed?                                  # => true
+writer.close.equal?(file)                       # => true
+
+given_up = Parket.write("other.parquet", schema: { id: :int64 })
+given_up << [1]
+given_up.abort                                  # => nil
+File.exist?("other.parquet")                    # => false
+
+Parket.write("other.parquet", schema: { id: :int64 }) { |w| break :left }   # => :left
+File.exist?("other.parquet")                    # => false
+```
+
+A writer is for one thread at a time. An append, a `close` or an `abort`
+made while another call of the same writer is under way raises
+`Parket::Error` (`writer is in use`); `schema`, `path`, `metadata`,
+`num_rows`, `closed?` and `inspect` answer at any time, from any thread.
+
+### Declaring a schema
+
+`schema:` is a Hash of column name to type, in the order of the columns.
+A name is a String or a Symbol. A type is a String or a Symbol too:
+**the text that `Parket::Field#to_s` prints** for such a column of a file
+that parket has read, followed by ` not null` if the column takes no
+`nil`. A column takes `nil` unless it says so.
+
+| type | a column of |
+|---|---|
+| `boolean` | `true` and `false` |
+| `int8`, `int16`, `int32`, `int64` | signed integers of that many bits |
+| `uint8`, `uint16`, `uint32`, `uint64` | unsigned integers |
+| `float32`, `float64` | floats |
+| `string` | UTF-8 text |
+| `binary` | bytes |
+| `fixed_binary(N)` | bytes, exactly N in every value |
+| `uuid` | UUIDs |
+| `date` | calendar days |
+| `time(ms)`, `time(us)`, `time(ns)` | times of day, kept to that unit |
+| `timestamp(ms, UTC)`, `timestamp(us, UTC)`, `timestamp(ns, UTC)` | instants, kept to that unit |
+| `timestamp(ms)`, `timestamp(us)`, `timestamp(ns)` | wall-clock readings without a zone |
+| `decimal(P, S)` | exact numbers of P digits, S of them after the point: 1 ≤ P ≤ 38, 0 ≤ S ≤ P |
+
+What each takes for a value is under
+[Type mapping](#what-a-column-takes-when-it-is-written).
+
+The text has one spelling. The space after a comma may be left out and
+nothing else may differ, and **no parameter has a default**: a type
+written without the parameters it has raises an error that says what to
+write.
+
+```ruby
+schema = Parket::Schema.new(id: "int64 not null", amount: "decimal(12, 2)", paid_at: "timestamp(us, UTC)")
+schema.names                                    # => ["id", "amount", "paid_at"]
+schema["amount"].to_s                           # => "decimal(12, 2)"
+schema["amount"].physical_type                  # => :int64
+schema["id"].nullable?                          # => false
+schema.to_h
+# => {"id" => "int64 not null", "amount" => "decimal(12, 2)", "paid_at" => "timestamp(us, UTC)"}
+Parket::Field.parse(:amount, "decimal(12,2)") == schema["amount"]   # => true
+
+begin
+  Parket::Schema.new(paid_at: :timestamp)
+rescue ArgumentError => e
+  e.message
+  # => "column \"paid_at\": \"timestamp\": write \"timestamp(us, UTC)\" for instants, which is what a Time is, or \"timestamp(us)\" for wall-clock readings without a zone"
+end
+
+begin
+  Parket::Schema.new(tags: "list<string>")
+rescue Parket::UnsupportedError => e
+  e.message                                     # => "column \"tags\": \"list<string>\": parket cannot write list columns"
+end
+```
+
+`Parket::Schema.new(hash)` is what `Parket.write` makes of a Hash, for a
+schema that is kept in a constant and checked when it is loaded.
+`Schema#to_h` gives the Hash back, and `Parket::Field.parse(name, text)`
+makes one field.
+
+**The schema of a file is a schema to write.** Because the text is what a
+reader prints, `reader.schema` can be passed as `schema:`, and
+`reader.schema.to_h` is the Hash to change a column of first:
+
+```ruby
+Parket.open("t.parquet") do |f|
+  f.schema.to_h
+  # => {"id" => "int64", "age" => "int32", "score" => "float64", "name" => "string", "cat" => "string"}
+
+  copy = Parket.write("copy.parquet", schema: f.schema) do |w|
+    f.each_batch { |columns| w.append_batch(columns) }
+  end
+  copy.num_rows                                 # => 1000
+  copy.schema == f.schema                       # => true
+
+  # The same rows with another type for one column, and one column less.
+  wider = f.schema.to_h.except("cat").merge("age" => "int64 not null")
+  Parket.write("wider.parquet", schema: wider) do |w|
+    f.each_row(columns: wider.keys) { |row| w << row }
+  end
+  Parket.open("wider.parquet") { |g| g.schema.to_h }
+  # => {"id" => "int64", "age" => "int64 not null", "score" => "float64", "name" => "string"}
+end
+```
+
+What such a copy keeps is the types and the values, not how the file
+stored them. The writer has one storage for each type, so a decimal that a
+file keeps as bytes is written as an INT32 or an INT64 if its precision
+fits one, an INT96 timestamp is written as INT64 nanoseconds (which hold
+1677 to 2262), and a JSON, ENUM or BSON column is written as the plain
+string or binary column it reads as. `copy.schema == reader.schema` is
+then false, because `Field#physical_type` differs, and
+`copy.schema.to_h == reader.schema.to_h` is true. The row groups are the
+writer's own as well.
+
+What a schema is refused for, before anything is created:
+
+| mistake | raises |
+|---|---|
+| text that is no type, a parameter that is missing or out of range | `ArgumentError`, naming the column |
+| a name that two columns have (`"a"` and `:a` are one name); a schema without columns; a name that is not UTF-8 | `ArgumentError` |
+| a type parket reads and does not write: `list<…>`, `map<…>`, `struct<…>`, `float16`, `interval`, `null`, a decimal of more than 38 digits, a `fixed_binary` of more than 1 GiB | `Parket::UnsupportedError`, naming the column |
+| a name that is neither a String nor a Symbol; a `schema:` that is neither a Hash nor a `Parket::Schema` | `TypeError` |
+
+### Appending rows
+
+```ruby
+schema = { id: "int64 not null", name: :string, score: :float64 }
+
+Parket.write("out.parquet", schema: schema) do |w|
+  w << [1, "ann", 9.5]                          # an Array: one value per column, in schema order
+  w << { id: 2, name: "bob", score: 8.0 }       # a Hash: column name => value
+  w << { "name" => "cy", "id" => 3 }            # String keys, any order; a missing key is nil
+  w.append_rows([[4, nil, 7.0], { id: 5 }])     # an Array of rows of either kind
+  (w << [6, "di", 1.0]).equal?(w)               # => true
+  w.num_rows                                    # => 6
+end
+
+Parket.open("out.parquet") { |f| f.column("name").to_a }
+# => ["ann", "bob", "cy", nil, nil, "di"]
+```
+
+- `w << row` appends one row, `w.append_rows(rows)` an Array of rows.
+  Both return the writer.
+- **A row is an Array** with exactly one value per column, in the order of
+  the schema, **or a Hash** keyed by column name, as Strings or as
+  Symbols. Nothing is converted into a row: `append_rows` takes an Array
+  and not an Enumerator, and a row is not asked for `to_a` or `to_h`.
+- **In a Hash row a missing key is `nil`**, which a `not null` column
+  refuses. **An unknown key raises** `ArgumentError`, naming it: it is a
+  misspelled column more often than a value that was meant to be dropped,
+  so slice a record's attributes to the columns first. The Hash's
+  default and its default proc are never asked. A column that is there
+  under both its String and its Symbol, a key that is neither, and a Hash
+  that compares by identity are refused as well.
+- What a value has to be for each type of column is under
+  [Type mapping](#what-a-column-takes-when-it-is-written).
+- The file does not depend on how its rows were appended: the same rows
+  through `<<`, `append_rows` or `append_batch`, in calls of any size,
+  give the same bytes.
+
+**Which to use.** `<<` and `append_rows` do the same work per value, and
+`<<` adds a method call per row. Taking in a row of five columns
+(integers, a float, two strings) cost about 90 ns through `<<` and
+about 30 ns in `append_rows` on arm64-darwin, 65 ns and 25 ns on
+x86_64-linux: about three times as much per row, before anything is
+encoded. Where rows come in batches (`pluck`, the batches of
+`in_batches`, a slice of a CSV), hand each batch to `append_rows`.
+Where they come one at a time, use `<<`. A Hash row costs a lookup per
+column more than an Array row. String keys as Hash literals and
+`JSON.parse` make them are interned, and are found sooner than a String
+that was frozen without being interned, which cost 3 to 7 ns more per
+cell.
+
+Once a column is not a plain number or string, what its values cost
+matters more than the call. Per cell, on the same two platforms: a
+`Time` 12 to 24 ns, an `ActiveSupport::TimeWithZone` 85 to 114 ns, a
+`BigDecimal` 127 to 150 ns, so that most of the time a row of payments
+takes is its amount. One case to know: **a `Time` made by adding a
+Float to a Time (`start + i * 8.64`) or by `Time.at(float)` costs 1.5
+to 2.0 microseconds**, a hundred times an ordinary one. Such a `Time`
+holds the binary fraction of the Float and not a whole number of
+nanoseconds. `time.round(6)` or `time.floor(6)` makes an ordinary `Time`
+of it, and the `parquet` gem pays for such a `Time` as well. These
+figures are approximate: they were taken while the writer was being
+tuned, with encoding switched off.
+
+### Batches and buffers
+
+`w.append_batch(columns)` appends whole columns: what `each_batch`
+yields. `columns` is a Hash of column name to column, or an Array of
+columns in schema order. Every column of the schema has to be there, no
+other, and all of one length. A column is an Array of values, or a
+`Parket::Buffer` of packed numbers.
+
+```ruby
+Parket.write("out.parquet", schema: { id: "int64 not null", name: :string }) do |w|
+  w.append_batch("id" => [1, 2, 3], "name" => ["ann", nil, "cy"])
+  w.append_batch([[4, 5], %w[di ed]])
+  w.num_rows                                    # => 5
+end
+```
+
+Data that is already in columns goes in as it is: no Array per row has
+to be made. The values of an Array column follow the same rules as the
+values of a row.
+
+A `Parket::Buffer` goes in without a Ruby object per value. It is what
+`Column#to_buffer` returns, or what `Parket::Buffer.for` makes of packed
+values of your own:
+
+```ruby
+# The numeric columns of a file, straight from the reader's buffers.
+Parket.open("t.parquet") do |f|
+  Parket.write("numbers.parquet", schema: { id: :int64, score: :float64 }) do |w|
+    w.append_batch(id: f.column("id").to_buffer, score: f.column("score").to_buffer)
+  end
+end
+Parket.open("numbers.parquet") { |f| f.column("score").to_a.last }      # => 499.5
+
+# Packed values of your own: little-endian, as Array#pack makes them.
+prices = Parket::Buffer.for(:float64, [1.5, 0.0, 2.25].pack("E*"), validity: [0b101].pack("C"))
+prices                                          # => #<Parket::Buffer float64 size=3 nulls=1>
+prices.to_a                                     # => [1.5, nil, 2.25]
+days = Parket::Buffer.for(:int32, [20_513, 20_514, 20_515].pack("l<*"))
+
+Parket.write("prices.parquet", schema: { day: "date not null", price: :float64 }) do |w|
+  w.append_batch(day: days, price: prices)
+end
+Parket.open("prices.parquet") { |f| f.each_row(as: :array).map { |day, price| [day.to_s, price] } }
+# => [["2026-03-01", 1.5], ["2026-03-02", nil], ["2026-03-03", 2.25]]
+```
+
+`Parket::Buffer.for(type, bytes, validity: nil)`:
+
+- `type` is an element type, as a Symbol or a String: `:int8` to
+  `:int64`, `:uint8` to `:uint64`, `:float32`, `:float64`.
+- `bytes` is a String of whole elements, little-endian, one after the
+  other: what `Array#pack` makes with `Buffer#pack_format`, or a numeric
+  library's `to_binary`. **The bytes are shared, not copied**; changing
+  the String afterwards does not change the buffer, because Ruby copies
+  them for the String that is changed.
+- `validity` is `nil` if no element is null, or a String with one bit per
+  element, the first element in the lowest bit of the first byte, set
+  where the element has a value: what `Buffer#validity` returns. It is
+  copied. What the bytes of a null element hold is not written.
+- The buffer's `field` is `nil`.
+
+Which buffer goes into which column:
+
+- A column takes a buffer of the element type it is packed as, by the
+  table under [Typed buffers](#typed-buffers): integers and floats at
+  their own width, a boolean as `:uint8`, a date as `:int32` days, a
+  timestamp as `:int64` and a time of day as `:int32` (ms) or `:int64`,
+  **counted in the unit of the column**. That differs from a time of day
+  given as a value, which is nanoseconds whatever the unit.
+- A buffer that came from `Column#to_buffer` knows the column it was read
+  from and goes only into a column of the same type as text: the buffer
+  of a `timestamp(ms, UTC)` column is refused by a `timestamp(us, UTC)`
+  one. A buffer from `Buffer.for` goes wherever its element type fits,
+  and what its numbers mean is up to the caller.
+- The numbers of a buffer are not looked at: a timestamp column takes any
+  int64 and a date column any int32. The one exception is a boolean,
+  whose bytes have to be 0 or 1 (`RangeError` with the row).
+- A null in a buffer for a `not null` column is refused with its row,
+  like a `nil` value.
+- `string`, `binary`, `fixed_binary`, `uuid` and `decimal` columns have no
+  packed form and take no buffer (`TypeError`). A buffer of another
+  element type than the column's is an `ArgumentError`.
+
+### When a value is refused
+
+A value that a column does not take raises one of Ruby's own exceptions,
+extended with **`Parket::RowError`**, which says where:
+
+```ruby
+schema = { id: "int64 not null", state: :string, amount: "decimal(12, 2)" }
+rows = [
+  [1, "paid", BigDecimal("19.99")],
+  [2, "paid", 5.5],                             # a Float is not an amount
+  [3, "refunded", BigDecimal("1.00")],
+  [nil, "paid", BigDecimal("2.00")],            # id is not nullable
+  [5, "paid", BigDecimal("3.00")]
+]
+
+rejected = []
+file = Parket.write("out.parquet", schema: schema) do |w|
+  pending = rows
+  begin
+    first = w.num_rows                          # the row of the file that pending[0] will be
+    w.append_rows(pending)
+  rescue Parket::RowError => e
+    at = e.row - first
+    rejected << [pending[at][0], e.class, e.column, e.message]
+    pending = pending.drop(at + 1)              # the rows before it are in the file; go on after it
+    retry
+  end
+end
+
+file.num_rows                                   # => 3
+rejected.map { |id, error, column,| [id, error, column] }
+# => [[2, TypeError, "amount"], [nil, TypeError, "id"]]
+rejected[0][3]
+# => "row 1, column \"amount\" (decimal(12, 2)): expected a BigDecimal or an Integer, got Float 5.5; a Float is not exact: use BigDecimal"
+rejected[1][3]
+# => "row 2, column \"id\" (int64 not null): nil in a column that is not nullable"
+```
+
+- **The class is a core class**, not a `Parket::Error`: `TypeError` for a
+  value of a class the column does not take and for `nil` in a `not null`
+  column, `RangeError` for a value the type cannot hold, `EncodingError`
+  for a String that is not UTF-8 text, `ArgumentError` for a row that
+  does not have one value per column or a Hash row with a key that is no
+  column. `rescue Parket::Error` does not catch bad data;
+  `rescue Parket::RowError` catches exactly that.
+- `error.row` is the index of the row in the file, from 0: what
+  `Writer#num_rows` is after the append that raised. `error.column` is the
+  name of the column, or `nil` when the fault is the row's as a whole (its
+  length, its keys). The message starts with both, and with the type of
+  the column.
+- **The writer stays usable, and nothing is half appended.** `<<` appends
+  its row or nothing. `append_rows` and `append_batch` that raise have
+  appended exactly the rows before the row the error names, so the call
+  can be repeated from that row, or from the one after it. Of several
+  values that would be refused, the first row's is reported, and in it
+  the leftmost column's.
+- A message names the class of the value and, for a number, the number
+  (cut to 40 digits). The text of a String is never in it, and `inspect`
+  is never called.
+
+An error that is not about a value is a different matter: see
+[Errors](#errors) for what fails a writer and what it says afterwards.
+
+### Options
+
+| option | default | values | what it does |
+|---|---|---|---|
+| `compression:` | `:zstd` | `:zstd`, `:snappy`, `:gzip`, `:brotli`, `:lz4_raw`, `:uncompressed`, as a Symbol or a String | The codec of every column. `:lz4` is refused: that name is the Hadoop framing, which readers do not agree on; write `:lz4_raw`. |
+| `compression_level:` | `nil`: 1 for zstd, 6 for gzip, 1 for brotli | Integer: -131072 to 22 for zstd, 0 to 9 for gzip, 0 to 11 for brotli | The level of the codec. `ArgumentError` out of range, and for a codec that has no levels. |
+| `row_group_rows:` | 131,072 | Integer, at least 1 | A row group ends after exactly this many rows. |
+| `row_group_bytes:` | 64 MiB | Integer, at least 1 | A row group ends early once the values appended to it take this many bytes **before they are encoded and compressed** (8 for an int64, the bytes of a string and 4 more). Whichever of the two limits comes first. The row group in the file is usually much smaller. |
+| `statistics:` | `true` | `true`, `false` | The smallest and the largest value and the null count of every column chunk and page. `false` writes none. |
+| `dictionary:` | `:auto` | `:auto`, `true`, `false`, or a Hash of column name to one of them | Whether columns are written through a dictionary. `:auto` decides per column and row group, by its first values; a Hash decides for the columns it names (`{ id: false, state: true }`) and leaves the others to `:auto`. |
+| `delta:` | `true` | `true`, `false` | `false` writes PLAIN where the default writes the differences between one value and the next (DELTA_BINARY_PACKED): in integer, date, time and timestamp columns and in decimals of up to 18 digits, where they are not written through a dictionary. One setting for the file. |
+| `metadata:` | `nil` | Hash of String or Symbol to String | The key-value metadata of the file; what `Writer#metadata` starts as. |
+| `threads:` | `nil` | Integer, 0 or more | How many threads encode and compress; `nil` is `Parket.default_threads` and 0 does it all on the calling thread. The file is the same bytes whatever the number. See [Threads and the GVL](#threads-and-the-gvl). |
+| `fsync:` | `false` | `true`, `false` | `true` has the operating system put the file on its device before `close` returns. For a path and a `File`; `ArgumentError` with an IO. |
+
+An option that is not in this table raises `ArgumentError`
+(`unknown keyword`), a value of the wrong class `TypeError`, and a value
+that is out of range `ArgumentError`, all before the block runs.
+
+```ruby
+rows = Array.new(1000) { |i| [i, "user-#{i % 7}"] }
+schema = { id: "int64 not null", name: :string }
+
+# Told nothing: zstd, one row group, each column encoded by what it holds.
+plain = Parket.write("default.parquet", schema: schema) { |w| w.append_rows(rows) }
+plain.row_groups.map(&:num_rows)                # => [1000]
+plain.row_groups[0]["id"].compression           # => :zstd
+plain.row_groups[0]["id"].encodings             # => [:delta_binary_packed]
+plain.row_groups[0]["name"].encodings           # => [:plain, :rle, :rle_dictionary]
+
+tuned = Parket.write("tuned.parquet", schema: schema, compression: :snappy, row_group_rows: 400,
+                                      dictionary: { name: false }, delta: false,
+                                      metadata: { "source" => "readme" }) do |w|
+  w.append_rows(rows)
+end
+tuned.row_groups.map(&:num_rows)                # => [400, 400, 200]
+
+Parket.open("tuned.parquet") do |f|
+  f.metadata                                    # => {"source" => "readme"}
+  f.row_groups[0]["id"].compression             # => :snappy
+  f.row_groups[0]["id"].encodings               # => [:plain]
+  f.row_groups[0]["name"].encodings             # => [:plain, :rle]
+  f.row_groups[1]["id"].statistics.min          # => 400
+end
+
+bare = Parket.write("bare.parquet", schema: schema, statistics: false) { |w| w.append_rows(rows) }
+bare.row_groups[0]["id"].statistics             # => nil
+
+# compression_level: a higher level of zstd makes a smaller file of the same rows.
+text = Array.new(5000) { |i| [i, "payment #{i} of user #{i % 97} in #{%w[Taipei Tokyo Paris][i % 3]}"] }
+sizes = [1, 19].map do |level|
+  Parket.write("level.parquet", schema: schema, compression_level: level) { |w| w.append_rows(text) }.bytesize
+end
+sizes[1] < sizes[0]                             # => true
+
+# row_group_bytes: counts the values as they are appended, not as they end up in the file.
+megabyte = "x" * (1 << 20)
+long = Parket.write("long.parquet", schema: { body: "binary not null" }, row_group_bytes: 8 << 20) do |w|
+  24.times { w << [megabyte] }
+end
+long.row_groups.map(&:num_rows)                 # => [8, 8, 8]
+long.bytesize < 100_000                         # => true
+
+# fsync: for a path and for a File.
+Parket.write("synced.parquet", schema: schema, fsync: true) { |w| w.append_rows(rows) }.num_rows    # => 1000
+```
+
+What the defaults are for, and what changing them costs:
+
+- **`compression: :zstd` at level 1.** DuckDB, pyarrow and the `parquet`
+  gem write snappy unless they are told otherwise. zstd at level 1 takes
+  more time to compress than snappy and gives a smaller file; where the
+  writer has encoder threads the compressing is theirs, not the
+  appending thread's. Ask for `:snappy` to write what those tools write,
+  and for a higher `compression_level:` when the size of the file
+  matters more than the time.
+- **Row groups of 131,072 rows.** A row group is the unit a reader skips
+  by its statistics, so a file of a million rows has eight of them to
+  prune by. Smaller row groups prune more finely and cost a dictionary
+  and a set of statistics each: a column with tens of thousands of
+  distinct strings repeats its dictionary in every row group. A million
+  rows of 20,000 distinct strings in random order were 1.2 times the
+  size in the eight row groups of the default that they were in one.
+- **`row_group_bytes: 64 MiB`** only matters for long values, which reach
+  it before they reach the row count. It is also what the writer's memory
+  goes by; see [What the writer holds in memory](#what-the-writer-holds-in-memory).
+- **`dictionary: :auto`.** Each column chunk is judged by the first rows
+  of its row group (up to 8,192 of them). A string or binary column gets
+  a dictionary unless there are 4,096 rows or more to judge by and at
+  most one in ten of them repeats an earlier value. Any other column
+  gets one if at most half of the values looked at are distinct, and a
+  boolean column never. A dictionary that grows past a page is given
+  up for the rest of the chunk, which is then written in the column's
+  direct encoding. Force a column to `true` or `false` when its first
+  rows are not like the rest.
+- **`delta: true`.** Integers and timestamps that are sorted or evenly
+  spaced take a small fraction of their plain size as differences. It
+  is the default because DuckDB 2.0.1 and pyarrow 26.0.1 read it;
+  `delta: false` is for a reader that does not.
+- **`statistics: true`** is what makes a file prunable. A string or a
+  binary value longer than 64 bytes is cut to 64 in the statistics, so
+  that it is a bound and no longer a value (`min_exact?` is then false).
+  A `fixed_binary` column of more than 64 bytes has no statistics
+  whatever the option says: arrow-rs would cut its bounds as well, a
+  bound that is cut is no value of such a column, and pyarrow 26 ends
+  the process over a file that has one.
+- **`fsync: false`.** Without it a file that `close` returned for can
+  still be lost to a power failure, as any file can. With it the file is
+  synced before it is renamed and its directory after: two syncs per
+  file.
+
+Not written, and there is no option for them: bloom filters, distinct
+counts, the embedded Arrow schema (`ARROW:schema`), data page v2. The
+footer's `created_by` is `parket version X (parquet-rs version Y)`.
+
+### Where it writes
+
+| destination | how it is written |
+|---|---|
+| `String`, or an object with `to_path` that is not an open `File` (`Pathname`, a closed `Tempfile`) | A path, **atomically**; see below. `Writer#path` and `WrittenFile#path` are that path. |
+| `File` on a regular file, also behind a delegator (an open `Tempfile`) | Flushed, then written through a duplicate of its descriptor by the extension, without a call of its methods. It has to be open for writing (`IOError`), **empty and at offset 0** (`ArgumentError`): a Parquet file is the whole file. Its position moves with what is written. It is neither closed nor renamed, and it may be closed by the caller before the writer is. `path` is `nil`. |
+| any other `IO` (a pipe, a socket), a `File` that is not a regular file, any object with `write` (`StringIO`) | Put in binary mode if it has `binmode`, then given the file by calls of `write` on the thread that appends. `path` is `nil`. |
+| anything else | `TypeError`, before the block |
+
+```ruby
+require "stringio"
+
+schema = { id: "int64 not null", name: :string }
+
+# In memory.
+io = StringIO.new
+Parket.write(io, schema: schema) { |w| w << [1, "a"] }
+io.string.encoding == Encoding::BINARY          # => true
+Parket.open(StringIO.new(io.string)) { |f| f.each_row.to_a }    # => [{"id" => 1, "name" => "a"}]
+
+# A File the caller opened: it has to be empty.
+File.open("held.parquet", "wb") do |held|
+  file = Parket.write(held, schema: schema) { |w| w << [1, "a"] }
+  file.path                                     # => nil
+  held.pos == file.bytesize                     # => true
+  begin
+    Parket.write(held, schema: schema) { |w| w << [2, "b"] }
+  rescue ArgumentError => e
+    e.message.sub(/\d+ bytes/, "N bytes")
+    # => "the File is not empty: it holds N bytes; a Parquet file is the whole file: truncate it, or pass a path"
+  end
+end
+
+# A path: under another name until the file is complete.
+Parket.write("out.parquet", schema: schema) do |w|
+  w << [1, "a"]
+  Dir.children(".").grep(/out/).map { |name| name.sub(/\d+\.\d+/, "PID.N") }    # => [".out.parquet.PID.N.tmp"]
+  Dir.glob("*.parquet").include?("out.parquet")                                 # => false
+end
+Dir.children(".").grep(/out/)                   # => ["out.parquet"]
+```
+
+**A path is written atomically.** The file is written beside its
+destination, in the same directory, as `.<name>.<pid>.<n>.tmp` (the name
+of the destination, the process id, a counter; `.parket.<pid>.<n>.tmp`
+where the name is too long to add to), and is renamed onto the
+destination by `close`. So:
+
+- A reader never sees half a file at the path: there is the file that was
+  there before, or nothing, and then the complete new one. A reader that
+  has the old file open goes on reading the old file.
+- A file that is already there is replaced at that moment and not before,
+  and the new file takes over its mode. A new file gets the mode any new
+  file gets (0666 less the umask). A destination that is a symbolic link
+  is followed, and what it points at is replaced.
+- No listing of `*.parquet` matches a file that is still being written.
+- The directory has to exist (`Errno::ENOENT`), and the destination must
+  not be a directory (`Errno::EISDIR`); both are found before the block
+  runs. Two writers of one destination have a stage each, and the last
+  to close is the file.
+- A write that is given up or fails removes its stage: after an
+  exception, an `abort`, a writer that was collected, an ordinary exit of
+  the process. **A process that is killed, or leaves by `exit!`, removes
+  nothing**: its stage stays beside the destination, is not a Parquet
+  file to any reader, and has the process id in its name, so a job can
+  sweep the stages of processes that are gone.
+
+**A `File` or an IO is not written atomically.** A write that fails or is
+given up leaves it with the first part of a file and no footer, which
+parket, DuckDB and pyarrow all refuse to read. A `File` that something
+else writes to, moves or truncates while the writer has it gets no
+footer: `close` raises `IOError`.
+
+**How an IO is called.** `write` is called with binary Strings of 4 to
+8 MiB as they become ready, and once more at `close` with what is left
+and the footer, so a file of less than 4 MiB is one call. A `write` that
+returns fewer bytes than it was given is called again with the rest; one
+that returns 0, or no Integer, raises `Parket::Error`. What `write` raises
+is raised as it is, by the append or the `close` that made the call, and
+fails the writer. Parket cannot see what the IO held before: start it
+empty. Beside a Ruby thread that is busy, each call of `IO#write` on a
+real file costs the caller a time slice (about 100 ms) to get the GVL
+back, which is why the calls are few and large. A `StringIO` does not
+let go of the GVL and does not pay that, and a `File` on a regular file
+does not go through `write` at all.
+
+**`close`.** For a path: if `close` returns, the file is in place and
+complete; if it raises, nothing is at the destination that was not there
+before. (One exception, under `fsync: true`: a sync of the directory that
+fails does so after the rename, and is raised with the file in place.)
+For a `File` or an IO: if `close` returns, the footer was written; if it
+raises, what was written is no Parquet file. `close` also raises, and
+leaves the writer open, if `Writer#metadata` holds something that cannot
+be written (`TypeError` or `ArgumentError`, naming the key); from a block
+that has returned, the same error gives the file up.
+
+### What it returns
+
+`close`, and `Parket.write` with a block, return a `Parket::WrittenFile`:
+
+```ruby
+file = Parket.write("out.parquet", schema: { id: "int64 not null", at: "timestamp(ms, UTC)" },
+                                   row_group_rows: 2, metadata: { "source" => "readme" }) do |w|
+  w.append_rows([[1, Time.utc(2026, 3, 1)], [2, Time.utc(2026, 3, 2)], [3, Time.utc(2026, 3, 3)]])
+  w.metadata["last_id"] = "3"                   # read when the file is closed
+end
+
+file.path                                       # => "out.parquet"
+file.num_rows                                   # => 3
+file.num_row_groups                             # => 2
+file.bytesize == File.size("out.parquet")       # => true
+file.metadata                                   # => {"source" => "readme", "last_id" => "3"}
+file.schema.to_h                                # => {"id" => "int64 not null", "at" => "timestamp(ms, UTC)"}
+file.row_groups.map { |g| [g.num_rows, g["at"].statistics.min, g["at"].statistics.max] }
+# => [[2, 2026-03-01 00:00:00 UTC, 2026-03-02 00:00:00 UTC], [1, 2026-03-03 00:00:00 UTC, 2026-03-03 00:00:00 UTC]]
+
+Parket.open("out.parquet") { |f| [f.schema == file.schema, f.metadata == file.metadata] }   # => [true, true]
+```
+
+- `path` is a frozen String, or `nil` for a `File` or an IO. `metadata`
+  is a frozen Hash of String to String.
+- `schema` is the `Parket::Schema` a reader finds in the file.
+- `row_groups` is what `Reader#row_groups` returns for the file, the
+  statistics of every column chunk included, made from what the footer
+  was written from: a manifest can list the smallest and the largest value
+  of each file without opening it again.
+- **`Writer#metadata`** is a Hash that starts as a copy of the `metadata:`
+  option and is read at `close`, so that what is only known at the end (a
+  watermark, a count) can be set while the rows are written. Keys are
+  Strings or Symbols and values Strings, all UTF-8; the key
+  `ARROW:schema` is refused, because readers believe what they find
+  under it over the file's own schema.
+
+### What the writer holds in memory
+
+Beyond the rows it is given, a writer holds **at most two row groups of
+values as they were appended** (or one row group and 64 MiB, if that is
+less: four row groups where they are 16 MiB or smaller), **and 64 MiB
+besides**. That is 192 MiB with the default `row_group_bytes:` of 64 MiB
+and 128 MiB at 16 MiB, whatever the size of the file and however slowly
+the destination takes it. `threads: 0` holds one row group.
+
+- Those are the worst cases, reached by long values that do not compress.
+  A row group of ordinary rows is far smaller: 131,072 payments of six
+  columns are about 6 MB as they are appended, and the suite holds a job
+  that streams 1.6 million of them to 56 MiB more than its process had
+  before, to a path and to an IO.
+- **Lower `row_group_bytes:` to hold less.** The rows of a row group are
+  not the limit to change for that: 131,072 rows of long values are cut
+  by their bytes first.
+- The memory is outside Ruby's heap. What the process reports (RSS) can
+  be higher than what the writer holds, by what the allocator keeps of
+  memory the writer has given back: about a row group more on macOS.
+- The rows themselves are the caller's: an Array of a million rows given
+  to `append_rows` is a million rows in Ruby's heap, whatever the writer
+  does. Append in batches of some thousands to keep that small.
+- A writer that is ahead of its encoder threads or of its destination
+  waits inside the append; it does not queue without limit.
+
+### A partitioned export
+
+A month of payments per file, in a hive layout, each file streamed in
+batches and never held whole, with a manifest written last:
+
+```ruby
+require "fileutils"
+require "json"
+require "time"
+
+schema = { id: "int64 not null", user_id: "int32 not null", state: :string,
+           amount: "decimal(12, 2)", currency: :string, paid_at: "timestamp(us, UTC)" }
+
+# In place of the database: the payments of a month, in the order they were paid, a batch at a time.
+payments = lambda do |month, &batch|
+  opened = Time.utc(2026, month, 1)
+  (0...3000).each_slice(1000) do |ids|
+    batch.call(ids.map do |i|
+      [(month * 10_000) + i, i % 97, %w[paid refunded][i % 2], BigDecimal(i) / 100, "TWD", opened + (i * 600)]
+    end)
+  end
+end
+
+manifest = [2, 3].map do |month|
+  directory = format("payments/month=2026-%02d", month)
+  FileUtils.mkdir_p(directory)
+  file = Parket.write("#{directory}/part0.parquet", schema: schema, row_group_rows: 1000,
+                                                    metadata: { "export_version" => "3" }) do |w|
+    last = nil
+    payments.call(month) do |rows|
+      w.append_rows(rows)
+      last = rows.last[5]
+    end
+    w.metadata["watermark"] = last.iso8601(6)
+  end
+  { "path" => file.path, "rows" => file.num_rows,
+    "paid_at" => file.row_groups.map { |g| g["paid_at"].statistics.then { |s| [s.min.iso8601, s.max.iso8601] } } }
+end
+File.write("payments/manifest.json", JSON.generate(manifest))
+
+manifest[1]["path"]                             # => "payments/month=2026-03/part0.parquet"
+manifest[1]["rows"]                             # => 3000
+manifest[1]["paid_at"][0]                       # => ["2026-03-01T00:00:00Z", "2026-03-07T22:30:00Z"]
+
+# One day of March: the statistics name the row groups that can hold it.
+day = Time.utc(2026, 3, 10)...Time.utc(2026, 3, 11)
+Parket.open("payments/month=2026-03/part0.parquet") do |f|
+  f.metadata["watermark"]                       # => "2026-03-21T19:50:00.000000Z"
+  groups = f.row_groups.select do |g|
+    found = g["paid_at"].statistics
+    found.max >= day.begin && found.min < day.end
+  end
+  groups.map(&:index)                           # => [1]
+  f.each_row(row_groups: groups.map(&:index), columns: %w[paid_at]).count { |row| day.cover?(row["paid_at"]) }
+  # => 144
+end
+```
+
+- **Pruning needs rows in the order of the column.** The statistics of a
+  row group are its smallest and its largest value; if the payments
+  arrive in no order, every row group spans the month and nothing can be
+  skipped. Append them sorted by the column that will be filtered on.
+  (ActiveRecord's `in_batches` ignores the order of the relation it is
+  called on and walks by primary key unless it is given `cursor:`. That
+  is read from ActiveRecord 8.1, not run against a database here.)
+- DuckDB skips row groups of such files by `paid_at` in the same way, and
+  reads `month` from the name of the directory: the suite writes a month
+  of payments like this and checks both.
+- The manifest is written after the files it lists, so a reader of the
+  manifest never finds a file that is not complete.
 
 ## Schema and metadata
 
@@ -665,6 +1455,107 @@ return the exact moment for every value the 96 bits can hold, and
   a moment between about 297,000 BC and 290,300 BC cannot say so, and
   reads as Spark's.
 
+### What a column takes when it is written
+
+The types of a [schema to write](#declaring-a-schema), and what a value
+of each has to be. `nil` is a null in a nullable column and a
+`TypeError` in a `not null` one. A refusal is an exception of the class
+given, with [the row and the column](#when-a-value-is-refused) on it.
+The last column is what DuckDB 2.0.1 and pyarrow 26.0.1 call the column
+when they read the file.
+
+| type | takes | refuses | stored as | DuckDB / pyarrow |
+|---|---|---|---|---|
+| `boolean` | `true`, `false` | everything else, `0` and `"false"` included: `TypeError` | BOOLEAN | `BOOLEAN` / `bool` |
+| `int8`, `int16`, `int32`, `int64` | an `Integer` in the range of the type | a `Float` (also `3.0`), a String, a `BigDecimal`, `true`: `TypeError`. Out of range: `RangeError` | INT32, or INT64 for `int64`; annotated INT(8) and INT(16) for the narrow ones | `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` / `int8` … `int64` |
+| `uint8`, `uint16`, `uint32`, `uint64` | an `Integer` in the range of the type | as above; a negative number is out of range | INT32, or INT64 for `uint64`, annotated as unsigned | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` / `uint8` … `uint64` |
+| `float64` | a `Float`, NaN and the infinities included; an `Integer` up to 2^53 either way | a larger `Integer`: `RangeError`. A String, a `BigDecimal`, a `Rational`: `TypeError` | DOUBLE | `DOUBLE` / `double` |
+| `float32` | a `Float`, rounded to the nearest 32-bit float; an `Integer` up to 2^24 either way | a finite `Float` too large for 32 bits, a larger `Integer`: `RangeError` | FLOAT | `FLOAT` / `float` |
+| `string` | a `String` that is valid UTF-8, or ASCII-only in any encoding ASCII fits in; a `Symbol` | a `String` in another encoding, or with bytes that are not UTF-8: `EncodingError`. Other classes: `TypeError` | BYTE_ARRAY, STRING | `VARCHAR` / `string` |
+| `binary` | a `String`, its bytes as they are, whatever its encoding | a `Symbol` and every other class: `TypeError` | BYTE_ARRAY | `BLOB` / `binary` |
+| `fixed_binary(n)` | a `String` of exactly n bytes | another length: `RangeError`. Not a String: `TypeError` | FIXED_LEN_BYTE_ARRAY(n) | `BLOB` / `fixed_size_binary[n]` |
+| `uuid` | a `String` of the 36 characters of a UUID, in either case: `"550e8400-e29b-41d4-a716-446655440000"` | any other String, the 32 digits without hyphens and the 16 raw bytes included: `RangeError`. Not a String: `TypeError` | FIXED_LEN_BYTE_ARRAY(16), UUID | `UUID` / `extension<arrow.uuid>` |
+| `date` | a `Date`; a `DateTime`, as its own calendar day | a `Time` (`which zone's day? call to_date`), a String, an `Integer`: `TypeError`. Outside 32-bit days: `RangeError` | INT32, DATE | `DATE` / `date32[day]` |
+| `time(ms)`, `time(us)`, `time(ns)` | an `Integer`: **nanoseconds since midnight**, whatever the unit, from 0 to 86,399,999,999,999, and a whole number of the unit | not a whole number of the unit, or out of range: `RangeError`. A `Time`, a `Float`: `TypeError` | INT32 (ms) or INT64, TIME | `TIME` (`TIME_NS` for ns) / `time32[ms]`, `time64[us]`, `time64[ns]` |
+| `timestamp(ms, UTC)`, `timestamp(us, UTC)`, `timestamp(ns, UTC)` | a `Time` in any zone: its instant. An object that is not a `Time` and whose `utc` returns one (`ActiveSupport::TimeWithZone`) | a `Date`, a `DateTime` (`call to_time`), an `Integer`, a `Float`, a String: `TypeError`. Outside 64 bits of the unit: `RangeError` | INT64, TIMESTAMP adjusted to UTC | `TIMESTAMP WITH TIME ZONE` (`TIMESTAMPTZ_NS` for ns) / `timestamp[ms, tz=UTC]` and so on |
+| `timestamp(ms)`, `timestamp(us)`, `timestamp(ns)` | the same objects: what the value's own clock reads, its instant plus its own UTC offset | as above | INT64, TIMESTAMP not adjusted to UTC | `TIMESTAMP` (`TIMESTAMP_NS` for ns) / `timestamp[ms]` and so on |
+| `decimal(p, s)` | a `BigDecimal` with at most s digits after the point (zeros at the end do not count); an `Integer` | a `Float`: `TypeError` (`a Float is not exact: use BigDecimal`). A String, a `Rational`: `TypeError`. More digits after the point than s, more digits than p, NaN, an infinity: `RangeError` | INT32 for p up to 9, INT64 up to 18, FIXED_LEN_BYTE_ARRAY up to 38; DECIMAL(p, s) | `DECIMAL(p,s)` / `decimal128(p, s)` |
+
+The rules behind the table:
+
+- **A value is taken as what it is, or refused.** Nothing is converted
+  through `to_s`, `to_str`, `to_i`, `to_int`, `to_f` or `coerce`, and
+  nothing but `true` and `false` is a boolean. A lenient conversion can
+  write another value than the one that was given, and a file cannot
+  say that it did. Two exceptions, neither of which can change a value:
+  a `BigDecimal` is asked for its digits, and an object that is not a
+  `Time` is asked for its `utc` (and, for a column without a zone, its
+  `utc_offset`).
+- **Two conversions lose something, by rule.** What a `Time` holds below
+  the unit of its column is dropped, towards the past: in a
+  `timestamp(ms)` column 1.999999 s after 1970 is stored as 1.999 s, and
+  0.9995 s before 1970 as 1 s before it. And a `Float` is rounded to the
+  nearest value a `float32` column can hold. Everything else is stored
+  exactly or refused.
+- **A decimal never passes through a Float.** A `BigDecimal` is stored by
+  its digits: `BigDecimal("1.5")` in a `decimal(12, 2)` column is 150
+  hundredths, and `BigDecimal("12.345")` is refused, not rounded.
+- **A date is a calendar day, and no instant.** That is why a `Time` is
+  refused: its day depends on the zone it is asked in. The writer never
+  asks for the time zone of the process (`TZ`): what is written depends
+  on the values alone.
+- **Which timestamp.** A `Time` is an instant, and
+  `timestamp(us, UTC)` is the column for it; the zone the `Time` is in
+  does not change what is stored. `timestamp(us)` stores what a clock on
+  the wall read, for data that has no zone: for a `Time` at 12:00 +08:00
+  it stores 12:00, and a reader gets 12:00 back under a UTC label.
+- **A value is never changed.** A `Time` is not converted in place (a
+  frozen one is fine), and a String is not re-encoded: text in another
+  encoding is refused with a message that says to `encode("UTF-8")`.
+- A single value may have at most 1 GiB (`RangeError`).
+- A time of day is an `Integer` because that is what the reader returns
+  for one, so a row that was read can be appended as it is.
+
+```ruby
+types = {
+  flag: :boolean, n: :int32, x: :float64, name: :string, raw: :binary, key: :uuid,
+  day: :date, at: "timestamp(ms, UTC)", wall: "timestamp(ms)", lunch: "time(ms)", price: "decimal(9, 2)"
+}
+noon = Time.new(2026, 7, 1, 12, 0, 0, "+08:00")
+row = [true, 7, 1, :ann, "\xFF".b, "550E8400-E29B-41D4-A716-446655440000",
+       Date.new(2026, 7, 1), noon, noon, 12 * 3600 * 1_000_000_000, BigDecimal("1.5")]
+
+Parket.write("types.parquet", schema: types) { |w| w << row }
+read = Parket.open("types.parquet") { |f| f.each_row.first }
+read["x"]                                       # => 1.0
+read["name"]                                    # => "ann"
+read["key"]                                     # => "550e8400-e29b-41d4-a716-446655440000"
+read["at"]                                      # => 2026-07-01 04:00:00 UTC
+read["wall"]                                    # => 2026-07-01 12:00:00 UTC
+read["lunch"]                                   # => 43200000000000
+read["price"].to_s("F")                         # => "1.5"
+
+refused = lambda do |type, value|
+  Parket.write("refused.parquet", schema: { c: type }) { |w| w << [value] }
+rescue Parket::RowError => e
+  [e.class, e.message]
+end
+refused.call(:boolean, 0)
+# => [TypeError, "row 0, column \"c\" (boolean): expected true or false, got Integer 0"]
+refused.call(:int8, 300)
+# => [RangeError, "row 0, column \"c\" (int8): 300 is out of range for int8"]
+refused.call(:int64, 3.0)
+# => [TypeError, "row 0, column \"c\" (int64): expected an Integer, got Float 3.0"]
+refused.call(:date, Time.utc(2026, 7, 1))
+# => [TypeError, "row 0, column \"c\" (date): expected a Date, got Time; which zone's day? call to_date"]
+refused.call("decimal(9, 2)", BigDecimal("12.345"))
+# => [RangeError, "row 0, column \"c\" (decimal(9, 2)): 12.345 has 3 fractional digits and the column keeps 2"]
+refused.call("time(ms)", 1_500)
+# => [RangeError, "row 0, column \"c\" (time(ms)): 1500 ns is not a whole number of milliseconds: time(ms) keeps multiples of 1000000 nanoseconds"]
+refused.call(:string, "caf\xE9".b)
+# => [EncodingError, "row 0, column \"c\" (string): a String in ASCII-8BIT with bytes that are not ASCII; a string column takes UTF-8 text: call force_encoding(\"UTF-8\") if that is what the bytes are"]
+```
+
 ## Input sources
 
 `Parket.open(source, threads: nil)` takes:
@@ -770,15 +1661,99 @@ the same reader, works.
 
 **Ractors.** The extension is not marked Ractor-safe.
 
+### Threads of a writer
+
+`Parket.write(destination, schema:, threads:)` takes the same option:
+the most threads that encode and compress for the writer. `nil` is
+`Parket.default_threads`, and `0` has the thread that appends do
+everything. The file is the same bytes whatever the number.
+
+```ruby
+rows = Array.new(50_000) { |i| [i, "user-#{i % 100}"] }
+write = lambda do |threads|
+  Parket.write("threads-#{threads}.parquet", schema: { id: :int64, name: :string }, threads: threads) do |w|
+    w.append_rows(rows)
+  end
+  File.binread("threads-#{threads}.parquet")
+end
+write.call(0) == write.call(4)                  # => true
+```
+
+What the threads do:
+
+- **The thread that appends converts, and the others encode.** Ruby
+  values are checked and copied out of Ruby on the calling thread, with
+  the GVL held. What was taken is handed over in pieces: every 16,384
+  rows, sooner where values are long (after 4 MiB of them), and at the
+  end of a row group. The encoder threads run no Ruby code. They encode
+  and compress one column of one row group at a time, so one long row
+  group already uses several of them, and they put the finished row
+  groups into the file in order.
+- Threads are started as pieces find none idle, up to `threads:`, and end
+  with the writer; there is no pool. A file that is closed before its
+  first piece was handed over (fewer than 16,384 rows of short values)
+  is encoded by the thread that closes it and starts none, and so is
+  any file of 64 KiB of values or less.
+- The thread that appends waits, inside its append, when 8 MiB of values
+  are handed over and not yet encoded, and when the row groups that are
+  not in the file yet are as many as
+  [the writer may hold](#what-the-writer-holds-in-memory).
+- What an encoder thread fails with (a full disk, an error inside
+  arrow-rs) is raised by the next append or `close` of the thread that
+  appends, in its own class; see [Errors](#errors).
+
+What happens to the other Ruby threads of the process:
+
+- **An append holds the GVL while it converts**, and for rows and for
+  Arrays of values that is all it does unless it has to wait. It
+  behaves towards other threads as Ruby code that computes does: they get
+  their turn at Ruby's time slice (about 100 ms). It looks for
+  interrupts at every hand-over, so a `Timeout`, a `Thread#raise` or a
+  `Thread#kill` ends it there.
+- **Waits release the GVL** once they add up to five milliseconds since
+  the last release: a writer that waits for its encoders lets other
+  threads run, and `close`, which waits for all of them, does too.
+- **An `append_batch` of `Parket::Buffer`s alone, of 32 MiB or more
+  together, runs with the GVL released** from its first row to its last,
+  since nothing of it needs Ruby. It takes the GVL back to call the
+  `write` of an IO, to raise, and when the thread is interrupted. A
+  smaller batch of buffers is copied with the GVL held.
+- With `threads: 0`, encoding and compressing happen inside the appends,
+  on the calling thread, with the GVL held.
+- A path and a `File` are written by the encoder threads, without the
+  GVL. An IO is written by its `write`, which is Ruby, on the thread
+  that appends: beside a busy Ruby thread each such call costs a time
+  slice, as under [Where it writes](#where-it-writes).
+
+**An append that was interrupted has appended the rows it had handed
+over, and nothing else.** In the block form the interrupt leaves the
+block and the file is given up, with no file and no thread left behind.
+A caller that rescues the interrupt, or holds the writer itself, can go
+on: `num_rows` says how many rows are in, and a `close` that was
+interrupted can be called again.
+
+**Fork.** A writer cannot be used in a process forked from the one that
+opened it. There its appends raise `Parket::Error` as soon as they have
+rows to hand over, and `close` raises it too. The child, also when it
+exits, leaves the parent's file and what is written of it alone, and
+the parent goes on writing. A writer opened in the child works.
+
+**Continuations.** A continuation (`callcc`) that brings back a frame of
+an append or a `close` after the call has gone on raises `RuntimeError`
+(`writer re-entered through a continuation …`). One that leaves an
+append of buffers or a `write` to an IO half done fails the writer. In
+neither case is a row written twice.
+
 ## Errors
 
 | class | raised for |
 |---|---|
-| `Parket::Error` (`< StandardError`) | The base class. Raised itself for two columns of one name read as a Hash, and for a threaded scan continued in a forked child. |
-| `Parket::FormatError` | Not a Parquet file, a truncated or corrupt one, or a panic inside arrow-rs (the message then starts with `arrow-rs panicked:`). |
-| `Parket::UnsupportedError` | A column type parket cannot read (when selected), an encrypted file, an encrypted column (when a scan reads it), a compression codec the extension is not built with, a schema nested deeper than 64 levels, `to_buffer` on a type with no packed form. |
+| `Parket::Error` (`< StandardError`) | The base class. Raised itself for two columns of one name read as a Hash, and for a threaded scan continued in a forked child. Of a writer: a call made while another call of the same writer is under way (`writer is in use`), a writer used in a process forked from the one that opened it, an IO whose `write` returns 0 or no Integer. |
+| `Parket::FormatError` | Not a Parquet file, a truncated or corrupt one, or a panic inside arrow-rs (the message then starts with `arrow-rs panicked:`). Of a writer: an error or a panic inside arrow-rs while it encodes. |
+| `Parket::UnsupportedError` | A column type parket cannot read (when selected), an encrypted file, an encrypted column (when a scan reads it), a compression codec the extension is not built with, a schema nested deeper than 64 levels, `to_buffer` on a type with no packed form. A schema to write with a type the writer does not have. |
 | `Parket::ColumnNotFoundError` | An unknown column name. The message lists the first 20 names of the file. |
-| `Parket::ClosedError` | Any read after `close`. |
+| `Parket::ClosedError` | Any read after `close`. An append to a writer after `close` or `abort` (`writer is closed`), `close` after `abort` (`writer was aborted`), and every append and `close` of a writer that failed (`writer failed:` and what it failed with). |
+| `Parket::RowError` (a module) | Not a class: what the exception for a value a writer refused is extended with. It adds `row` and `column`. The exception is a `TypeError`, `RangeError`, `EncodingError` or `ArgumentError`, and no `Parket::Error`; see [When a value is refused](#when-a-value-is-refused). |
 
 All four subclasses inherit from `Parket::Error`.
 
@@ -826,6 +1801,56 @@ end
 
 The text of a `FormatError` is mostly arrow-rs's own and changes with its
 version; rescue the class.
+
+A writer tells two kinds of error apart:
+
+- **A value it refuses leaves it open and usable**, with the rows before
+  that value appended. Those are the errors with `Parket::RowError`. A
+  batch of the wrong shape and metadata that cannot be written leave it
+  usable too; they raise `ArgumentError` or `TypeError` without
+  `Parket::RowError`.
+- **A failure of the destination or of the encoder fails the writer.**
+  The error is raised once, in its own class (`Errno::ENOSPC`, whatever
+  the `write` of an IO raised, `Parket::FormatError`), by the append or
+  the `close` that meets it, which can be a later call than the one
+  whose rows did not fit. A path's stage file is removed. After that
+  the writer is closed, every append and `close` raises
+  `Parket::ClosedError` with the text of the failure, and `abort`
+  returns `nil`.
+
+```ruby
+full = Object.new
+def full.write(_bytes) = raise(Errno::ENOSPC)
+
+writer = Parket.write(full, schema: { id: :int64 })
+writer << [1]
+begin
+  writer.close
+rescue SystemCallError => e
+  e.class                                       # => Errno::ENOSPC
+end
+writer.closed?                                  # => true
+writer.inspect                                  # => "#<Parket::Writer path=nil rows=1 (failed)>"
+begin
+  writer << [2]
+rescue Parket::ClosedError => e
+  e.message                                     # => "writer failed: Errno::ENOSPC: No space left on device"
+end
+writer.abort                                    # => nil
+
+closed = Parket.write("out.parquet", schema: { id: :int64 })
+closed.close
+begin
+  closed << [1]
+rescue Parket::ClosedError => e
+  e.message                                     # => "writer is closed"
+end
+```
+
+Mistakes in the options of `Parket.write` raise `ArgumentError` or
+`TypeError`, a destination that cannot be opened its `Errno`, and a
+schema what [Declaring a schema](#declaring-a-schema) lists, all before
+anything is created.
 
 ## Robustness and known limitations
 
@@ -901,9 +1926,87 @@ Known limitations, stated plainly:
   arm64 only the precompiled gem's install and a read of fixtures are
   checked.
 
+Of the writer:
+
+- **Flat schemas only.** A list, a map or a struct cannot be written, nor
+  can `float16`, `interval`, the null type, or a decimal of more than 38
+  digits. A schema with one raises `Parket::UnsupportedError`, so a file
+  with such a column cannot be copied whole; copy its other columns.
+- **Only a path is written atomically.** A `File` or an IO that a write
+  fails on, or is given up on, holds the start of a file and no footer.
+  A process that is killed leaves its stage file
+  (`.<name>.<pid>.<n>.tmp`) beside a path's destination; nothing sweeps
+  those but the caller. See [Where it writes](#where-it-writes).
+- **A path that exists is replaced.** There is no mode that refuses to,
+  and none that appends: Parquet has no way to add rows to a file, so
+  write another file beside it.
+- **Two conversions drop digits without an error**: a `Time` is cut to
+  the unit of its timestamp column, towards the past, and a `Float` is
+  rounded to `float32`. Ask for `timestamp(ns, UTC)` or `float64` where
+  that matters.
+- **`timestamp(ns)` columns hold 1677-09-21 to 2262-04-11**, which is
+  what 64 bits of nanoseconds hold; a `Time` outside is a `RangeError`.
+  An INT96 timestamp column of another file is written as such a
+  column.
+- **Memory goes by the row group, up to 192 MiB by default** beyond the
+  caller's rows, for values that are long and do not compress, and the
+  process can show a row group more than the writer holds. See
+  [What the writer holds in memory](#what-the-writer-holds-in-memory).
+- **More row groups, more dictionaries.** A column with tens of
+  thousands of distinct strings is written with a dictionary per row
+  group, so the default row groups of 131,072 rows make such a file
+  larger than one large row group would (1.2 times, for a million rows
+  of 20,000 distinct strings). Raise `row_group_rows:` where pruning is
+  not needed.
+- **A write that only converts holds the GVL as Ruby code does**: other
+  threads get their time slice and no more, and a write shorter than a
+  time slice can keep them waiting for all of it. Only waits, and large
+  appends of buffers, let go. See
+  [Threads of a writer](#threads-of-a-writer).
+- **`statistics:` is one setting for the file.** There is none per
+  column. A `fixed_binary` column of more than 64 bytes never has
+  statistics, and strings and binary values of more than 64 bytes have
+  bounds that are cut to 64.
+
+What other engines make of the files. The suite reads every type parket
+writes with DuckDB 2.0.1 and pyarrow 26.0.1, under every codec, and
+requires identical values, types and nullability
+(`test/write_interop_test.rb`, `test/write_acceptance_test.rb`); other
+engines and older versions of these two are not tested. What it found:
+
+- **pyarrow 26 ignores the smallest and largest value of `float32` and
+  `float64` columns** in parket's files. arrow-rs 60.2 writes them in
+  the IEEE 754 total order that parquet-format 2.13 added, and has no
+  setting for the older order. The format tells a reader that does not
+  know an order to ignore such bounds, and pyarrow 26.0.1 does: it reads
+  every value and every null count, and prunes nothing by a float
+  column. Older versions were not run, and can be expected to do the
+  same. DuckDB 2.0.1 uses the bounds, and answers correctly where a
+  column holds NaN.
+- **DuckDB reads four values as infinities**: in a timestamp column the
+  largest 64-bit count and the smallest but one, and in a date column
+  the largest 32-bit day and the smallest but one. To parket and to
+  pyarrow they are moments like any other: the last one and the first
+  but one that the column can hold, which for `timestamp(ns)` is
+  2262-04-11 23:47:16.854775807.
+- **DuckDB cannot read a `timestamp(ms)` value outside the range of
+  microseconds** (about 292,000 years either side of 1970): it reads
+  milliseconds into microseconds and fails on the file
+  (`Could not convert Timestamp(MS) to Timestamp(US)`). parket and
+  pyarrow read every value.
+- **DELTA_BINARY_PACKED is the default encoding of integers, dates and
+  timestamps.** Both engines read it; for a reader that does not, write
+  with `delta: false`.
+- Neither engine is given an Arrow schema: parket writes none
+  (`ARROW:schema`), so both go by the Parquet schema, as parket's reader
+  does.
+
 Not implemented:
 
-- Writing.
+- Writing lists, maps and structs, and the other types named above.
+  Appending to a file, a refusal to replace one, ending a row group by
+  hand, sort order metadata, bloom filters, data page v2, encryption,
+  options per column for compression or statistics.
 - Filters (`where:`), page-index and bloom-filter pruning. Pruning is by
   row-group statistics, by hand.
 - Selecting part of a nested column: `columns:` takes top-level names.
@@ -1205,6 +2308,10 @@ calling thread and on four threads, and 11 ms for ten rows of all five
 columns at `offset:` 120,000 in a row group of the nested file. Alone,
 its list of strings took 1.6 ms there and its list of integers 3.6 ms.
 
+### Results: writing
+
+<!-- write benchmark table: step B2 -->
+
 ## Differences from parquet-ruby
 
 Parket is not a drop-in replacement for the `parquet` gem
@@ -1230,7 +2337,7 @@ API:
 | A pipe | read whole into memory | raises |
 | A `File` | its position is neither used nor moved | read from its start, and its position is moved |
 | Errors | `Parket::Error` subclasses, `Errno::*` kept | mostly `RuntimeError` |
-| Writing | no | yes |
+| Writing | `Parket.write`; see [Writing, against parquet-ruby](#writing-against-parquet-ruby) | `Parquet.write_rows`, `Parquet.write_columns` |
 
 Values:
 
@@ -1255,6 +2362,108 @@ If you are moving code over:
 - `Parquet.each_column` yields batches of 1,024 rows by default;
   `each_batch` yields 8,192 and never crosses a row group.
 
+### Writing, against parquet-ruby
+
+`Parquet.write_rows` and `Parquet.write_columns` pull rows from an
+Enumerable and return `nil`. `Parket.write` hands out a writer that rows
+are pushed to, and returns what was written. The same rows both ways:
+
+```rb
+# parquet-ruby
+schema = [{ "id" => "int64" }, { "name" => "string" }, { "paid_at" => "timestamp_micros" }]
+Parquet.write_rows(rows.each, schema: schema, write_to: "out.parquet", compression: "zstd")
+
+# parket
+schema = { id: :int64, name: :string, paid_at: "timestamp(us, UTC)" }
+Parket.write("out.parquet", schema: schema) do |w|
+  rows.each_slice(10_000) { |slice| w.append_rows(slice) }
+end
+```
+
+| | parket | parquet-ruby 0.9.0 |
+|---|---|---|
+| Rows | `w << row`, `w.append_rows(rows)`: Arrays or Hashes, pushed | `write_rows(enumerable)`: Arrays, pulled; a Hash row raises `TypeError` |
+| Column batches | `w.append_batch(columns)`: Arrays or packed `Parket::Buffer`s, by name or by position | `write_columns(enumerable)`: batches of Arrays by position |
+| Return value | a `Parket::WrittenFile`: path, rows, row groups, size, statistics | `nil` |
+| Schema | one Hash of name to type text; no inference, no defaults | an Array of one Hash per column, a DSL (`Parquet::Schema.define`), or `nil` to infer string columns named `f0`, `f1`, … |
+| Nullability | ` not null` after the type; nullable otherwise | `nullable: false` in the DSL; nullable otherwise |
+| Lists, maps, structs | **not written** | written, through the DSL |
+| Decimals of more than 38 digits | **not written** | a precision of 40 was written |
+| Time of day | `time(ms)`, `time(us)`, `time(ns)` from Integer nanoseconds | `time_millis`, `time_micros` from a `Time`; an Integer raises |
+| UUID | `uuid`, from the 36-character text | no such type (`Unknown primitive type: uuid`) |
+| `compression:` | a Symbol or a String; zstd level 1 unless told; `compression_level:`; no `:lz4` | a String (`:zstd` raises `TypeError`); snappy unless told; no level; `"lz4"` writes the Hadoop LZ4 codec |
+| Row groups | `row_group_rows:` (131,072) and `row_group_bytes:` | by `flush_threshold:` alone, in bytes (100 MiB): 300,000 rows of one integer were one row group |
+| Key-value metadata | `metadata:`, `Writer#metadata`; no embedded Arrow schema | none of the caller's; the Arrow schema is embedded (`ARROW:schema`) |
+| `statistics:`, `dictionary:`, `delta:` | yes | no options; statistics are written, a dictionary for every column |
+| A path | written beside the destination, renamed when complete | the same |
+| A `Pathname` | a path | taken for an IO, and raises (`Failed to flush IO object`) |
+| An IO | given the file as it is written, in calls of 4 to 8 MiB | the file is written to a temporary file on disk first, then copied to the IO |
+| A directory that does not exist | `Errno::ENOENT`, before any row is asked for | `RuntimeError` (`Failed to create staging file`) |
+| A value that is refused | a core class with `Parket::RowError`: the row and the column by name | `RuntimeError` without the row: a `nil` in the third row of a required column is reported `at row[0]` |
+| Encoder threads, GVL | encodes on threads of its own; waits and large appends of buffers release the GVL | no threads, and by its source nothing in its write path releases the GVL |
+| Repacking a file | no helper: read with `each_batch`, write with `append_batch` | `Parquet.repack` |
+
+Its schema, in parket's words. The right-hand column is what parket's
+reader prints for a file parquet-ruby wrote with the left:
+
+| parquet-ruby | parket |
+|---|---|
+| `"int8"` … `"int64"`, `"uint8"` … `"uint64"`, `"boolean"`, `"string"`, `"binary"` | the same words |
+| `"float"`, `"double"` | `float32`, `float64` |
+| `"date32"` | `date` |
+| `"timestamp_millis"`, `"timestamp_micros"`, `"timestamp_nanos"` | `timestamp(ms, UTC)`, `timestamp(us, UTC)`, `timestamp(ns, UTC)` |
+| the same with `has_timezone: false`, in the DSL | `timestamp(ms)`, `timestamp(us)`, `timestamp(ns)`, **with other values**; see below |
+| `"timestamp_second"` | parquet-ruby writes a plain `int64` of seconds; parket has no unit of seconds, so write `int64` and `time.to_i`, or `timestamp(ms, UTC)` |
+| `"time_millis"`, `"time_micros"` | `time(ms)`, `time(us)` |
+| `"decimal(12,2)"`, or `:decimal` with `precision:` and `scale:` | `decimal(12, 2)` |
+| `nullable: false` | ` not null` after the type |
+
+Its options:
+
+| parquet-ruby | parket |
+|---|---|
+| `write_to:` | the first argument |
+| `compression: "zstd"` | `compression: :zstd`, or nothing. `"none"` is `:uncompressed`. Say `compression: :snappy` to keep what parquet-ruby writes by default. Its `"lz4"` has no counterpart: parket writes `:lz4_raw`, which is another codec |
+| `flush_threshold:` | `row_group_bytes:`, and `row_group_rows:` beside it |
+| `batch_size:`, `sample_size:` | none: the size of an `append_rows` is the caller's, and nothing is sampled to size batches |
+| `string_cache:`, `logger:` | none |
+
+What changes for the values, since parket converts nothing it would have
+to guess at. Each line was run against parquet-ruby 0.9.0:
+
+- **Booleans.** parquet-ruby takes anything by its truthiness (`0` and
+  `"false"` are written as `true`); parket takes `true` and `false`.
+- **Integers.** parquet-ruby writes `3.7` as 3 and the String `"42"` as
+  42; parket refuses both. Convert with `Integer(value)` or `value.round`.
+- **Strings.** parquet-ruby writes `to_s` of anything (the Integer 12 as
+  `"12"`, an Array as its `inspect`); parket takes Strings and Symbols.
+- **Decimals.** parquet-ruby drops digits past the scale
+  (`BigDecimal("1.239")` is written as 1.23 in a `decimal(12,2)` column)
+  and takes Floats and Strings; parket takes a `BigDecimal` or an
+  `Integer` that fits the scale, and raises for the rest. Round first:
+  `amount.round(2)`.
+- **Dates.** parquet-ruby takes a `Time` and refuses a `Date`
+  (`Cannot convert Date to date32`); parket takes a `Date` and refuses a
+  `Time`. Call `to_date`, in the zone the day is meant in.
+- **Timestamps.** parquet-ruby calls `utc` on the caller's `Time`, which
+  changes it, and raises on a frozen one; parket reads the instant and
+  leaves the `Time` alone.
+- **Timestamps without a zone.** In a `has_timezone: false` column
+  parquet-ruby stores the instant in UTC: a `Time` at 12:00 +09:00 is
+  written as 03:00. In a `timestamp(us)` column parket stores what the
+  `Time`'s own clock reads: 12:00. For Times that are in UTC the two are
+  the same.
+- **Time of day.** parquet-ruby takes a `Time`; parket takes the
+  nanoseconds since midnight as an Integer, which is also what parket
+  reads.
+
+What parquet-ruby does that parket does not: nested types, schema
+inference, seconds as a unit and decimals of more than 38 digits,
+`Parquet.repack`, and pulling from an Enumerable, so that a lazy source
+needs a loop around `append_rows`. Its README also says that it keeps
+the owner and the group of a file it replaces; parket keeps the mode.
+How the two compare in speed is under [Benchmarks](#benchmarks).
+
 ## Development
 
 ```sh
@@ -1269,10 +2478,11 @@ Rake tasks:
 |---|---|
 | `rake compile` | Builds the extension into `lib/parket/`. |
 | `rake test` | The suite, with the default settings. `TEST=test/open_test.rb` runs one file and `TESTOPTS="--name=/pattern/"` passes options to minitest; both work for the `test:` tasks below as well. |
-| `rake test:inline` | The suite with `PARKET_THREADS=0`: every scan decodes on the calling thread. |
-| `rake test:threaded` | The suite with every scan forced onto decode threads, however small the file, and with a read-ahead budget of one byte so that every thread also waits for room. |
-| `rake test:gc` | The suite with `PARKET_GC=stress`: the first scans of every test run under `GC.stress`, up to an allowance per test that `rakelib/test.rake` describes. Takes about four times as long as `rake test`. |
+| `rake test:inline` | The suite with `PARKET_THREADS=0`: every scan decodes, and every file is encoded, on the calling thread. |
+| `rake test:threaded` | The suite with every scan forced onto decode threads, however small the file, and with a read-ahead budget of one byte so that every thread also waits for room; and with every file written on encoder threads, with one byte of room for rows that are not encoded yet. |
+| `rake test:gc` | The suite with `PARKET_GC=stress`: the first scans and writes of every test run under `GC.stress`, up to an allowance per test that `rakelib/test.rake` describes. Takes about five times as long as `rake test`. |
 | `rake test:all` | `test`, `test:inline`, `test:threaded` and `test:gc`, one after the other. |
+| `rake test:interop` | The tests that read parket's files with DuckDB and pyarrow, which run under [uv](https://docs.astral.sh/uv/) (it fetches both; needs network access the first time). Under `rake test` the same tests run where uv is installed and skip where it is not; here a missing uv is a failure. |
 | `rake fixtures` | Regenerates `test/fixtures/gen` and its README. `fixtures:verify` checks the checked-in files against the generator. `fixtures:pyarrow` regenerates `test/fixtures/pyarrow` (needs `uv` and network access). |
 | `rake bench`, `rake bench:full` | The benchmark; see [Benchmarks](#benchmarks). `bench:test` tests the harness itself. |
 | `rake bench:guard` | Compares a benchmark run with `benchmark/baseline.json`; see [Guarding against regressions](#guarding-against-regressions). `bench:baseline` writes that file from a run. |
@@ -1290,6 +2500,10 @@ Tests and fixtures:
   `test/fixtures/gen/readme.parquet`, and compares each `# =>` with what
   the expression gives. A block that should not run is fenced as `rb` or
   `sh`.
+- The `test/write_*_test.rb` files are the writer's. Among them,
+  `write_interop_test.rb` and `write_acceptance_test.rb` read what was
+  written with DuckDB and pyarrow, at the versions pinned in
+  `test/interop_helper.rb`.
 - `test/malformed_test.rb` is the mutation run described under
   [Robustness](#robustness-and-known-limitations). `PARKET_FUZZ_MUTATIONS`
   sets how many files it reads (2,000 by default) and `PARKET_FUZZ_SEED`

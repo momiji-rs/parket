@@ -8,7 +8,10 @@ require "tmpdir"
 # the gem does.
 #
 # Every block fenced as `ruby` is run, each in a directory of its own in
-# which `t.parquet` is test/fixtures/gen/readme.parquet. A line of the form
+# which `t.parquet` is test/fixtures/gen/readme.parquet. An example that
+# writes a file writes it there, under a relative name, and the directory
+# goes when the example is over: no example sees what another wrote. A
+# line of the form
 #
 #   expression # => literal
 #
@@ -149,6 +152,39 @@ class ReadmeTest < Minitest::Test
     checks = BLOCKS.sum { |block| run_example(block).checked }
 
     assert_operator checks, :>=, 100
+  end
+
+  # The same for the half of the README that writes: its examples are the
+  # blocks that call Parket.write, and each of them asserts something.
+  def test_the_readme_has_examples_that_write_and_they_assert
+    writing = BLOCKS.select { |block| block.code.include?("Parket.write(") }
+
+    assert_operator writing.size, :>=, 10
+    writing.each do |block|
+      assert_operator run_example(block).checked, :>=, 1, "the example at line #{block.line} of the README checks nothing"
+    end
+  end
+
+  # An example that writes is run where nothing it leaves can be found by
+  # the next: in the directory of the example, and never in the checkout.
+  def test_an_example_writes_into_its_own_directory
+    first, second = examples_of(<<~MARKDOWN)
+      ```ruby
+      require "parket"
+      Parket.write("out.parquet", schema: { id: :int64 }) { |w| w << [1] }
+      File.exist?("out.parquet") # => true
+      Dir.pwd == #{Dir.pwd.inspect} # => false
+      ```
+      ```ruby
+      File.exist?("out.parquet") # => false
+      File.exist?("t.parquet") # => true
+      ```
+    MARKDOWN
+
+    assert_empty first.mismatches
+    assert_empty second.mismatches
+    assert_equal [2, 2], [first.checked, second.checked]
+    refute_path_exists File.join(Dir.pwd, "out.parquet")
   end
 
   def test_a_literal_that_is_right_passes

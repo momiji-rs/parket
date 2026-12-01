@@ -7,14 +7,18 @@ Gem::Specification.new do |spec|
   spec.version = Parket::VERSION
   spec.authors = ["Lawrence Lin"]
 
-  # Says what this version does. Writing is the next milestone; the summary
-  # gains "and writer" with the release that has one.
-  spec.summary = "Performance-first Parquet reader for Ruby"
+  # Says what this version does: it reads and it writes. That the writer
+  # writes flat columns only is said here as well, so that nobody installs
+  # the gem to write lists, maps or structs.
+  spec.summary = "Performance-first Parquet reader and writer for Ruby"
   spec.description = <<~DESC
-    Parket reads Apache Parquet files from Ruby. It is built on the Apache
-    arrow-rs parquet crate and puts its effort into the binding layer:
-    direct Arrow-to-Ruby conversion, typed column buffers, and decoding
-    outside the GVL. Writing is planned and not part of this version.
+    Parket reads and writes Apache Parquet files from Ruby. It is built on
+    the Apache arrow-rs parquet crate and puts its effort into the binding
+    layer: direct conversion between Arrow and Ruby objects, typed column
+    buffers, and decoding and encoding on threads outside the GVL. It
+    reads flat and nested columns. It writes flat columns, from rows,
+    column batches or packed buffers, checks every value against its
+    column, and puts a file at its path only when it is complete.
   DESC
   spec.license = "MIT"
   spec.homepage = "https://github.com/momiji-rs/parket"
@@ -41,8 +45,9 @@ Gem::Specification.new do |spec|
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/parket/extconf.rb"]
 
-  # Decimal columns read as BigDecimal, which stopped being a default gem in
-  # Ruby 3.4 and so is not loadable under Bundler unless it is declared.
+  # Decimal columns read as BigDecimal and are written from it. It stopped
+  # being a default gem in Ruby 3.4, and so is not loadable under Bundler
+  # unless it is declared.
   # Bounded above because RubyGems counts an open-ended requirement as a
   # warning, which `gem build --strict` refuses; "< 5" rather than "~> 3.1"
   # because bigdecimal 4 is current and parses the same literals.

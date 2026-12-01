@@ -13,13 +13,28 @@ module Parket
   #     error.column  # => "amount"
   #   end
   #
-  # The exception itself is one of Ruby's own: TypeError for a value of a
-  # class the column does not take and for nil in a column that is not
-  # nullable, RangeError for a number the type cannot hold, EncodingError
-  # for a String that is not UTF-8 text, ArgumentError for a row that does
-  # not have one value per column. The writer stays usable: an append that
-  # raises one has appended the rows before the row it names, and nothing
-  # of that row.
+  # The exception itself is one of Ruby's own, and no Parket::Error:
+  # TypeError for a value of a class the column does not take and for nil
+  # in a column that is not nullable, RangeError for a value the type
+  # cannot hold, EncodingError for a String that is not UTF-8 text,
+  # ArgumentError for a row that does not have one value per column and
+  # for a Hash row with a key that is no column. So
+  # <tt>rescue Parket::Error</tt> does not catch bad data, and
+  # <tt>rescue Parket::RowError</tt> catches nothing else.
+  #
+  # The message starts with the row and the column and has the type of the
+  # column, as in
+  #
+  #   row 150000, column "amount" (decimal(12, 2)): 12.345 has 3 fractional digits and the column keeps 2
+  #
+  # It names the class of the value and, for a number, the number, cut to
+  # 40 digits. The text of a String is never in it.
+  #
+  # The writer stays usable: an append that raises one has appended the
+  # rows before the row it names, and nothing of that row, so the append
+  # can be made again from that row or from the one after it. Of several
+  # values that would be refused, the one in the earliest row is reported,
+  # and of several in that row the leftmost.
   module RowError
     # The row the value was for, as its index in the file, from 0. This is
     # Writer#num_rows as the append that raised left it.
@@ -30,12 +45,16 @@ module Parket
     attr_reader :column
   end
 
-  # What Writer#close returns: the file that was written.
+  # What Writer#close returns, and Parket.write with a block: the file that
+  # was written.
+  #
+  #   file = Parket.write("out.parquet", schema: { id: :int64 }) { |w| w << [1] }
+  #   file.inspect  # => "#<Parket::WrittenFile path=\"out.parquet\" rows=1 row_groups=1 bytes=...>"
   #
   # path::           where it is: a frozen String, or nil for a file that
   #                  was written to a File or an IO.
   # num_rows::       how many rows it has.
-  # num_row_groups:: how many row groups.
+  # num_row_groups:: how many row groups. A file without rows has none.
   # bytesize::       its size in bytes.
   # schema::         its Parket::Schema, == to the one a reader finds.
   # metadata::       its key-value metadata: a frozen Hash of String to
@@ -72,15 +91,143 @@ module Parket
 
   # A Parquet file being written, as Parket.write yields or returns it.
   #
+  #   writer = Parket.write("out.parquet", schema: { id: "int64 not null", name: :string })
+  #   writer << [1, "a"]                               # one row
+  #   writer.append_rows([[2, "b"], { id: 3 }])        # rows: Arrays or Hashes
+  #   writer.append_batch(id: [4, 5], name: %w[d e])   # columns
+  #   writer.num_rows                                  # => 5
+  #   writer.close  # => #<Parket::WrittenFile path="out.parquet" rows=5 row_groups=1 bytes=...>
+  #
   # The extension defines the class and its native methods: +<<+,
   # +append_rows+, +append_batch+, +abort+, +num_rows+, +closed?+ and the
   # underscored entry points. This file adds the Ruby half: the checks of
   # the options, the dispatch on the destination, #metadata and #close.
   #
+  # == Appending
+  #
+  # <tt>writer << row</tt>::
+  #   Appends one row and returns the writer. A row is an Array with one
+  #   value per column, in the order of the schema, or a Hash of column
+  #   name to value, with Strings or Symbols for keys. The row is
+  #   appended, or the writer is as it was.
+  # <tt>writer.append_rows(rows)</tt>::
+  #   Appends an Array of such rows and returns the writer. The rows are
+  #   converted in one call, which costs about a third per row of what
+  #   +<<+ costs: the way to append rows that come in batches. An
+  #   Enumerator is not taken (TypeError).
+  # <tt>writer.append_batch(columns)</tt>::
+  #   Appends whole columns and returns the writer: what
+  #   Reader#each_batch yields. +columns+ is a Hash of column name to
+  #   column, or an Array of columns in the order of the schema. It has
+  #   every column of the schema and no other, all of one length
+  #   (ArgumentError). A column is an Array of values or a Parket::Buffer
+  #   (TypeError for anything else).
+  #
+  # The file does not depend on which of the three its rows came by, nor
+  # on the size of the calls.
+  #
+  # In a row that is a Hash, a column without a key is +nil+. A key that
+  # is no column raises ArgumentError, as do a column that is there under
+  # its String and under its Symbol, a key that is neither, and a Hash
+  # that compares by identity. The default of the Hash and its default
+  # proc are not asked.
+  #
+  # == Values
+  #
+  # +nil+ is a null in a column that is nullable, and a TypeError in one
+  # that is not. Any other value is taken as what it is or refused: no
+  # +to_s+, +to_str+, +to_i+, +to_int+, +to_f+ or +coerce+ is called, and
+  # only +true+ and +false+ are booleans.
+  #
+  # boolean::            +true+, +false+.
+  # int8 .. uint64::     an Integer in the range of the type. A Float is
+  #                      refused, also one without a fraction.
+  # float64::            a Float; an Integer up to 2**53 either way.
+  # float32::            a Float, rounded to the nearest float32; an
+  #                      Integer up to 2**24 either way.
+  # string::             a String that is valid UTF-8, or one of ASCII
+  #                      characters alone in any encoding ASCII fits in; a
+  #                      Symbol. Nothing is transcoded.
+  # binary::             a String, its bytes as they are.
+  # fixed_binary(n)::    a String of n bytes.
+  # uuid::               a String of the 36 characters of a UUID, in
+  #                      either case.
+  # date::               a Date; a DateTime, as its own calendar day. Not
+  #                      a Time, whose day depends on the zone.
+  # time(unit)::         an Integer: the nanoseconds since midnight,
+  #                      whatever the unit, and a whole number of the unit.
+  #                      It is what a reader returns for such a column.
+  # timestamp(unit, UTC):: a Time in any zone: its instant. An object that
+  #                      is no Time and whose +utc+ returns one, such as
+  #                      an ActiveSupport::TimeWithZone. What the value
+  #                      holds below the unit is dropped, towards the
+  #                      past. Not a Date or a DateTime.
+  # timestamp(unit)::    the same objects: what the clock of the value
+  #                      reads, its instant plus its own offset from UTC.
+  # decimal(p, s)::      a BigDecimal with no more than s digits after
+  #                      the point, zeros at the end not counted, or an
+  #                      Integer. Never a Float, and nothing is rounded.
+  #
+  # A value that is refused raises TypeError, RangeError or EncodingError
+  # with the row and the column: see Parket::RowError. The writer stays
+  # usable, with the rows before that row appended. A single value has at
+  # most 1 GiB (RangeError).
+  #
+  # == Buffers
+  #
+  # A column of a batch may be a Parket::Buffer: the one that
+  # Column#to_buffer returned, validity included, or one that Buffer.for
+  # made of packed values. Its values go in without a Ruby object each.
+  #
+  # A column takes a buffer of the element type it is packed as (the table
+  # of Parket::Buffer): an integer or a float column its own type, a
+  # boolean column +:uint8+ with bytes of 0 and 1 (RangeError for any
+  # other), a date column +:int32+ days, a timestamp column +:int64+ and
+  # a time column +:int32+ (ms) or +:int64+, both counted in the unit of
+  # the column. A buffer that has a #field goes only into a column whose
+  # type prints as that of the field. Anything else is ArgumentError.
+  # String, binary, fixed_binary, uuid and decimal columns take no buffer
+  # (TypeError). Apart from the bytes of a boolean, the numbers of a
+  # buffer are not looked at.
+  #
+  # == State
+  #
+  # +num_rows+::  how many rows were appended so far. It is right after
+  #               any error, and is the row that the next append starts
+  #               at.
+  # +closed?+::   whether the writer is over: closed, aborted or failed.
+  # +abort+::     gives the file up and returns +nil+. What was written
+  #               for a path is removed, and nothing appears at the
+  #               destination; a File or an IO is left with what was
+  #               written and no footer. It may be repeated, and does
+  #               nothing after a #close that returned.
+  #
+  # After #close or +abort+ an append raises Parket::ClosedError. A writer
+  # fails when its destination or its encoder does (a full disk, an
+  # exception of the +write+ of an IO, an error inside arrow-rs): the
+  # error is raised once, in its own class, by the append or the #close
+  # that meets it, and every append and #close after that raises
+  # Parket::ClosedError with its text.
+  #
+  # == Threads
+  #
   # A writer is for one thread at a time: an append, a close or an abort
   # that is made while another is under way raises Parket::Error. #schema,
   # #path, #metadata, #num_rows, #closed? and #inspect answer at any time,
   # from any thread.
+  #
+  # An append converts its values with the GVL held, and gives way to
+  # other threads as Ruby code that computes does. Where it has to wait
+  # for the threads that encode, it releases the GVL once its waits add up
+  # to five milliseconds. An +append_batch+ of nothing but buffers, of
+  # 32 MiB of values or more, runs with the GVL released. An append that
+  # an interrupt ends (Timeout, Thread#raise, Thread#kill) has appended
+  # the rows it had handed to the encoder, as #num_rows says, and the
+  # writer can go on from there.
+  #
+  # A writer cannot be used in a process forked from the one that opened
+  # it: there its appends and its #close raise Parket::Error, and the file
+  # of the parent is left alone.
   class Writer
     # The row groups of a file get this many rows unless +row_group_rows+
     # says otherwise.
@@ -449,7 +596,9 @@ module Parket
     # object with +to_path+ such as a Pathname), a File, or an IO or any
     # other object with +write+ (StringIO). +schema+ says what the columns
     # are: a Hash of column name to type, as Parket::Schema.new takes it,
-    # or a Parket::Schema, such as the one of a reader.
+    # or a Parket::Schema, such as the one of a reader. The columns are
+    # flat: Parket::Field.parse lists the types, and a list, a map or a
+    # struct raises Parket::UnsupportedError.
     #
     #   Parket.write("out.parquet", schema: { id: "int64 not null", name: :string }) do |w|
     #     w << [1, "a"]                        # one row
@@ -458,23 +607,28 @@ module Parket
     #   # => #<Parket::WrittenFile path="out.parquet" rows=3 row_groups=1 bytes=...>
     #
     # With a block, yields a Parket::Writer. If the block returns, the
-    # file is completed and the call returns its Parket::WrittenFile. If
-    # the block is left in any other way (an exception, +break+, +throw+,
-    # a +return+ through it, a Timeout, the thread being killed) the file
-    # is given up: nothing appears at the destination, and what was there
-    # before is still there. Only a block that finishes publishes a file.
-    # A block that calls Writer#abort makes the call return nil.
+    # file is completed and the call returns its Parket::WrittenFile, not
+    # the value of the block as Parket.open does. If the block is left in
+    # any other way (an exception, +break+, +throw+, a +return+ through
+    # it, a Timeout, the thread being killed) the file is given up:
+    # nothing appears at the destination, and what was there before is
+    # still there. Only a block that finishes publishes a file; +next+
+    # finishes it. A block that calls Writer#abort makes the call return
+    # nil.
     #
     # Without a block, returns the Writer, for the caller to #close or
     # #abort. A writer that is neither is aborted when it is collected.
     #
     # A path is written atomically. The file is written beside its
-    # destination under another name, one that starts with a dot and ends
-    # in <tt>.tmp</tt>, and takes the name of the destination when it is
-    # complete. A file that is there already is replaced at that moment
-    # and not before, and the new file takes over its mode. A destination
-    # that is a symbolic link is followed, and what it leads to is
-    # replaced.
+    # destination under another name, <tt>.NAME.PID.N.tmp</tt> (the name
+    # of the destination, the id of the process, a count), which no
+    # listing of <tt>*.parquet</tt> matches, and takes the name of the
+    # destination when it is complete. A file that is there already is
+    # replaced at that moment and not before, and the new file takes over
+    # its mode. A destination that is a symbolic link is followed, and
+    # what it leads to is replaced. A write that is given up or fails
+    # removes what it wrote; a process that is killed, or leaves by
+    # <tt>exit!</tt>, leaves the file under that other name behind.
     #
     # A File or an IO is not written atomically: a write that fails or is
     # given up leaves it with the first part of a file and no footer,
@@ -504,11 +658,23 @@ module Parket
     # Errno::ENOENT, and a destination that is none of the above raises
     # TypeError.
     #
+    # Beyond the rows it is given, a writer holds at most two row groups
+    # of values as they were appended (or one row group and 64 MiB, if
+    # that is less), and 64 MiB besides: 192 MiB with the +row_group_bytes+
+    # it has unless told, 128 MiB at 16 MiB, whatever the size of the file
+    # and however slowly the destination takes it. With <tt>threads: 0</tt>
+    # it holds one row group. That memory is outside Ruby's heap, and the
+    # process can show more of it than the writer holds, by what its
+    # allocator keeps of what the writer gave back.
+    #
     # compression::       +:zstd+ (the default), +:snappy+, +:gzip+,
     #                     +:brotli+, +:lz4_raw+ or +:uncompressed+, as a
     #                     Symbol or a String.
-    # compression_level:: an Integer the codec takes as its level; +nil+
-    #                     is 1 for zstd, 6 for gzip and 1 for brotli.
+    # compression_level:: an Integer the codec takes as its level: -131072
+    #                     to 22 for zstd, 0 to 9 for gzip, 0 to 11 for
+    #                     brotli. +nil+ is 1 for zstd, 6 for gzip and 1
+    #                     for brotli. ArgumentError for a level out of
+    #                     range, and for a codec that has no levels.
     # row_group_rows::    how many rows a row group gets: 131,072.
     # row_group_bytes::   the bytes of values, before they are encoded and
     #                     compressed, after which a row group ends early:
@@ -525,8 +691,11 @@ module Parket
     #                     columns it names, and the others choose:
     #                     <tt>{ id: false, state: true }</tt>. A boolean
     #                     column is written without one whatever is said.
-    # delta::             +false+ writes integers plain where the default
-    #                     writes the differences between them.
+    # delta::             +false+ writes plain where the default writes the
+    #                     differences between one value and the next: in
+    #                     integer, date, time and timestamp columns and in
+    #                     decimals of up to 18 digits, where they are not
+    #                     written through a dictionary.
     # metadata::          a Hash of String or Symbol to String, which
     #                     Writer#metadata starts as.
     # threads::           how many threads encode and compress what was
