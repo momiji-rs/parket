@@ -3,7 +3,7 @@
 Parket follows [Semantic Versioning](https://semver.org/). Until 1.0 a minor
 release may change the API; the changes are listed here.
 
-## Unreleased
+## 0.2.1 - 2026-12-01
 
 - `Column#to_buffer` no longer raises `RuntimeError: scan re-entered
   through a continuation after it moved on` where there was no
