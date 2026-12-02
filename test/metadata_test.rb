@@ -1140,24 +1140,8 @@ class MetadataTest < Minitest::Test
 
   # --- the GC, and the end of the stack --------------------------------
 
-  def test_row_groups_under_gc_stress
-    paths = %w[primitives decimals temporal uuid nested].map { |name| fixture("gen", "#{name}.parquet") }
-    expected = paths.map { |path| Parket.open(path, &:row_groups) }
-    built = paths.map do |path|
-      Parket.open(path) do |f|
-        GC.stress = true
-        f.row_groups
-      ensure
-        GC.stress = false
-      end
-    end
-
-    assert_equal expected, built
-    GC.start
-    GC.compact if GC.respond_to?(:compact)
-
-    assert_equal expected.map(&:inspect), built.map(&:inspect)
-  end
+  # The row groups of a file under GC.stress are in test/gc_test.rb, in
+  # the process of the tests that run under it.
 
   # ARGV: a file. Asks for its row groups at every level of a recursion
   # that ends when the stack runs out, and reports what each attempt ended

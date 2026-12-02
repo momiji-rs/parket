@@ -1608,4 +1608,64 @@ class GcTest < Minitest::Test
     assert_equal false, GC.stress
     assert_equal false, GC.auto_compact
   end
+
+  # --- what a reader makes besides rows ---------------------------------
+
+  # The next two were in test/metadata_test.rb and test/buffer_test.rb,
+  # and so in the process of the whole suite, where a collection at every
+  # allocation takes as long as the heap of 2,700 tests is large: 15 to
+  # 18 s and 3 to 6 s there, 2.3 s and 1.3 s in a process of their own.
+
+  def test_row_groups_under_gc_stress
+    paths = %w[primitives decimals temporal uuid nested].map { |name| fixture("gen", "#{name}.parquet") }
+    expected = paths.map { |path| Parket.open(path, &:row_groups) }
+    built = paths.map do |path|
+      Parket.open(path) do |f|
+        GC.stress = true
+        f.row_groups
+      ensure
+        GC.stress = false
+      end
+    end
+
+    assert_equal expected, built
+    GC.start
+    GC.compact if GC.respond_to?(:compact)
+
+    assert_equal expected.map(&:inspect), built.map(&:inspect)
+  end
+
+  # Columns packed into buffers under GC.stress, with the GVL held at
+  # first and with it let go of at once: the same code packs them either
+  # way, under other rules. Each is what the column packs to without the
+  # stress, which test/buffer_test.rb holds to the bytes it should be.
+  def test_buffers_read_under_gc_stress
+    names = %w[i64 f32 bool req_i32]
+    expected = primitives { |f| names.map { |name| f.column(name).to_buffer } }
+
+    assert_equal PRIMITIVES.fetch("i64"), expected[0].to_a
+    assert_equal PRIMITIVES.fetch("req_i32"), expected[3].to_a
+    [nil, 0].each do |hold|
+      previous = hold && Parket.__send__(:_tuning, hold_us: hold)
+      built = primitives do |f|
+        GC.stress = true
+        names.map { |name| f.column(name).to_buffer }
+      ensure
+        GC.stress = false
+      end
+      names.zip(expected, built) do |name, without, under|
+        said = "#{name}, hold #{hold.inspect}"
+
+        assert_equal [without.type, without.pack_format, without.size, without.null_count],
+                     [under.type, under.pack_format, under.size, under.null_count], said
+        assert_equal without.to_s.unpack1("H*"), under.to_s.unpack1("H*"), said
+        # As text: a column without nulls has no validity, and nil is not
+        # for assert_equal.
+        assert_equal without.validity&.unpack1("H*").inspect, under.validity&.unpack1("H*").inspect, said
+        assert_equal without.to_a.inspect, under.to_a.inspect, said
+      end
+    ensure
+      Parket.__send__(:_tuning, **previous) if previous
+    end
+  end
 end

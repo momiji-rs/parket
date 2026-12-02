@@ -1428,22 +1428,8 @@ class BufferTest < Minitest::Test
 
   # --- the garbage collector -------------------------------------------
 
-  def test_reading_under_gc_stress
-    each_hold do |hold|
-      primitives do |f|
-        GC.stress = true
-        buffers = %w[i64 f32 bool req_i32].map { |name| f.column(name).to_buffer }
-        GC.stress = false
-
-        assert_buffer PRIMITIVES.fetch("i64")[4], :int64, "q<", buffers[0], hold
-        assert_buffer PRIMITIVES.fetch("f32")[4], :float32, "e", buffers[1], hold
-        assert_buffer [1, 0, nil, 1, 0, 0, 1, nil], :uint8, "C", buffers[2], hold
-        assert_buffer [1, -2, 3, -4, 5, -6, 7, -8], :int32, "l<", buffers[3], hold
-      ensure
-        GC.stress = false
-      end
-    end
-  end
+  # Buffers read under GC.stress are in test/gc_test.rb, in the process
+  # of the tests that run under it.
 
   def test_buffers_survive_compaction
     skip "this Ruby cannot compact its heap" unless GC.respond_to?(:compact)

@@ -24,6 +24,11 @@ jobs:
     timeout-minutes: 75
     env:
       PARKET_SLOWEST: "15"
+      # The two processes of a run of the suite at the same time, which
+      # takes two thirds of the time: on Linux, where it was measured on
+      # four processors and on three. Not on macOS until it has been tried
+      # there: see the Rakefile.
+      PARKET_TEST_AT_ONCE: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +39,13 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
+
+      # What the extension depends on is built once and kept from run to
+      # run; the crate itself, a third of a build, is built every time. The
+      # Ruby is in the key because the build of rb-sys reads it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ruby-${{ matrix.ruby }}
 
       - uses: ruby/setup-ruby@v1
         with:
@@ -68,6 +80,7 @@ jobs:
     timeout-minutes: 75
     env:
       PARKET_SLOWEST: "15"
+      PARKET_TEST_AT_ONCE: "1"
     strategy:
       fail-fast: false
       matrix:
