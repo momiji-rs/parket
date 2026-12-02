@@ -56,18 +56,29 @@ jobs:
       - name: Test
         run: bundle exec rake test
 
-      # The same suite with every scan decoded on the calling thread.
+      # The two other modes of the suite and the build of the gem run on
+      # one Ruby of each platform. They were two thirds of a job, and what
+      # a Ruby version changes has shown in the run above every time: how a
+      # Hash is printed, which gems are in the bundle, what the collector
+      # keeps. The release workflow installs every precompiled gem on every
+      # Ruby, and can be started by hand.
+      #
+      # The same suite, but for the tests under GC.stress, with every scan
+      # decoded on the calling thread.
       - name: Test without decode threads
+        if: matrix.ruby == '3.4'
         run: bundle exec rake test:inline
 
       # And with every scan forced onto decode threads, however small.
       - name: Test with every scan on decode threads
+        if: matrix.ruby == '3.4'
         run: bundle exec rake test:threaded
 
       # `gem build --strict`, then an install from the gem into a scratch
       # GEM_HOME, which compiles the extension from the packaged files
       # alone, and a scan with the installed gem from another directory.
       - name: Build the gem and install it from source
+        if: matrix.ruby == '3.4'
         run: bundle exec rake package:verify
 
   # Alpine: musl instead of glibc, which is what `ruby:*-alpine` images run.

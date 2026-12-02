@@ -3,9 +3,19 @@
 require "tmpdir"
 
 # The suite again, in the ways of reading and of writing a file that
-# `rake test` does not take by itself. Each task runs what the `test` task of the Rakefile runs
-# (the same files, and TEST= and TESTOPTS= mean the same), with something
+# `rake test` does not take by itself. Each task runs what the `test` task
+# of the Rakefile runs (TEST= and TESTOPTS= mean the same), with something
 # added to the environment.
+#
+# `test:inline` and `test:threaded` run the first of the two processes of
+# `rake test` and not the second, the tests of test/gc_test.rb and
+# test/write_gc_test.rb. Those run under GC.stress, which asks one thing
+# of the extension: that no Ruby object it holds is one the collector
+# does not know of. Where it holds them, in the conversions on the
+# thread that scans or appends, is the same code in every mode, and the
+# process took 150 of the 325 seconds of a run in each. `rake test` runs
+# it, and `test:gc` puts the whole suite under GC.stress in the default
+# mode. TEST=test/gc_test.rb runs the file in any mode.
 #
 # Two of the modes need code in the test processes before anything else
 # runs. test/test_helper.rb would be the place for it, but a child process
@@ -316,12 +326,13 @@ module ParketTestModes
   }.freeze
 
   class << self
-    # Runs the action of the `test` task with +env+ added to the
-    # environment, and puts the environment back.
-    def run(env)
+    # Runs the action of +task+, the `test` task or the first of its
+    # two processes, with +env+ added to the environment, and puts the
+    # environment back.
+    def run(env, task = :test)
       before = env.to_h { |name, _| [name, ENV.fetch(name, nil)] }
       env.each { |name, value| ENV[name] = value }
-      Rake::Task[:test].execute
+      Rake::Task[task].execute
     ensure
       before&.each { |name, value| ENV[name] = value }
     end
@@ -342,14 +353,15 @@ module ParketTestModes
 end
 
 namespace :test do
-  desc "Run the tests with every scan decoded, and every file encoded, on the calling thread (PARKET_THREADS=0)"
+  desc "Run the tests, but those under GC.stress, with every scan decoded and every file encoded on the calling thread " \
+       "(PARKET_THREADS=0)"
   task inline: :compile do
-    ParketTestModes.run("PARKET_THREADS" => "0")
+    ParketTestModes.run({ "PARKET_THREADS" => "0" }, "test:rest")
   end
 
-  desc "Run the tests with every scan and every write forced onto threads, with no room to run ahead"
+  desc "Run the tests, but those under GC.stress, with every scan and every write forced onto threads, with no room to run ahead"
   task threaded: :compile do
-    ParketTestModes.preloaded(:threads) { |rubyopt| ParketTestModes.run("RUBYOPT" => rubyopt) }
+    ParketTestModes.preloaded(:threads) { |rubyopt| ParketTestModes.run({ "RUBYOPT" => rubyopt }, "test:rest") }
   end
 
   desc "Run the tests with their first scans and writes under GC.stress (PARKET_GC=stress); takes five times as long"
