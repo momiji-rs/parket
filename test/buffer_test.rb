@@ -1283,6 +1283,62 @@ class BufferTest < Minitest::Test
     assert_operator finished - Float(exiting), :<, 2.5
   end
 
+  # ARGV: rg8.parquet. A column is read into a buffer again and again for
+  # a second and a half, with the GVL let go of at once, while a child
+  # process sends this one a signal every tenth of a millisecond. Prints
+  # how many reads there were and what any of them raised.
+  STORM = <<~'RUBY'
+    require "parket"
+
+    Parket.__send__(:_tuning, hold_us: 0, inline_bytes: 0)
+    trap("USR1") { nil }
+    parent = Process.pid
+    storm = fork do
+      loop do
+        Process.kill("USR1", parent)
+        sleep 0.0001
+      end
+    rescue Errno::ESRCH
+      exit!
+    end
+    reads = 0
+    raised = Hash.new(0)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.5
+    Parket.open(ARGV[0], threads: 2) do |reader|
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        begin
+          raise "a buffer of other rows" unless reader.column("id").to_buffer.to_a == (0...1000).to_a
+        rescue RuntimeError => error
+          raised[error.message] += 1
+        end
+        reads += 1
+      end
+    end
+    Process.kill("KILL", storm)
+    Process.wait(storm)
+    puts reads > 100 ? "reads" : "#{reads} reads only"
+    puts raised.inspect
+  RUBY
+
+  # Ruby makes no wait with the GVL released while it has something noted
+  # down for the thread, and a signal that arrives between the read's
+  # look at its interrupts and its wait is such a note. The read then
+  # found nothing done and nothing to take, and took that for a read
+  # that was over and had been come back to: under this storm 5 to 30
+  # reads in two seconds raised that the scan was re-entered through a
+  # continuation, with no continuation anywhere. A note of Ruby's timer,
+  # that another thread wants the GVL, did the same to a read in a
+  # process with other threads at work, more rarely.
+  def test_a_signal_just_before_the_wait_of_a_read_is_not_a_continuation
+    skip "no fork on this platform" unless Process.respond_to?(:fork)
+    skip "no signals to send on this platform" unless Signal.list.key?("USR1")
+
+    output, status = run_ruby_or_give_up(STORM, fixture("gen", "rg8.parquet"))
+
+    assert_predicate status, :success?, output
+    assert_equal ["reads", "{}"], output.lines(chomp: true)
+  end
+
   # ARGV: rg8.parquet and a thread count. A signal handler runs in the
   # middle of the read and captures a continuation, which is called once
   # the read has returned: the frames of the read come back to life when

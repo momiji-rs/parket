@@ -3,6 +3,17 @@
 Parket follows [Semantic Versioning](https://semver.org/). Until 1.0 a minor
 release may change the API; the changes are listed here.
 
+## Unreleased
+
+- `Column#to_buffer` no longer raises `RuntimeError: scan re-entered
+  through a continuation after it moved on` where there was no
+  continuation. In 0.2.0 a read whose wait for its decode threads came
+  just after a signal arrived, or just after Ruby noted that another
+  thread wanted the GVL, took a wait that Ruby did not make for a read
+  that was over. It was rare: about one read in ten thousand with a
+  signal every 0.2 ms. The read can be repeated. `each_row`, `each_batch`
+  and writing were not affected, and neither was 0.1.
+
 ## 0.2.0 - 2026-12-01
 
 The write path: `Parket.write`. Reading is as in 0.1, but for the fix

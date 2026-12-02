@@ -545,7 +545,21 @@ impl Cursor {
             drain.stop.store(false, Ordering::Release);
             match held.take() {
                 Some(until) => drain.run(Some(until)),
-                None => gvl::without_gvl(ruby, drain)?,
+                None => {
+                    // Ruby makes no wait while it has something noted
+                    // down for the thread: a signal that arrived since
+                    // the look above, or its timer's note that another
+                    // thread wants the GVL. Then nothing ran, and there
+                    // is no end to take: taken all the same, the empty
+                    // place read as a read that was over, and one read
+                    // in ten thousand under a storm of signals raised
+                    // that it had been re-entered. Asked again instead,
+                    // after the look at the top.
+                    if !gvl::without_gvl_or_interrupts(ruby, drain) {
+                        continue;
+                    }
+                    ruby.thread_check_ints()?;
+                }
             }
             // The two calls that check for interrupts may run Ruby code:
             // a signal handler, say. If that code captured a continuation,
