@@ -5,16 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      # A trial, for a run started by hand: the two processes of the suite
-      # at the same time on macOS as well. On a MacBook Pro it took 160 s
-      # where one after the other takes 230, and failed no test in ten
-      # runs, five of them beside fifteen busy processes; whether the
-      # hosted macOS runners hold it is what this is here to find out.
-      at_once_on_macos:
-        description: Run the two test processes at once on macOS too
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -36,10 +26,14 @@ jobs:
       PARKET_SLOWEST: "15"
       # The two processes of a run of the suite at the same time, which
       # takes two thirds of the time: on Linux, where it was measured on
-      # four processors and on three. On macOS only in a run started by
-      # hand that asks for it, until the hosted runners have been seen to
-      # hold it: see the input above, and the Rakefile.
-      PARKET_TEST_AT_ONCE: ${{ (startsWith(matrix.os, 'ubuntu') || inputs.at_once_on_macos) && '1' || '0' }}
+      # four processors and on three and has failed nothing since.
+      #
+      # Not on macOS. It was tried on the hosted runners in twelve runs of
+      # the suite (#7): eleven passed, in 290 to 530 s where one after the
+      # other takes 530 to 770, and one failed a test that times how soon
+      # a process exits, by 36 ms of its 2.5 s. One run in twelve, on
+      # three jobs, is a red run of CI in four, for three minutes a job.
+      PARKET_TEST_AT_ONCE: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:

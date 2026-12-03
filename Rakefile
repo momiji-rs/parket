@@ -46,10 +46,10 @@ end
 # which takes two thirds of the time on three processors or more (290 s
 # one after the other and 184 to 197 s at once, on four and on three).
 # The jobs of CI on Linux set it. It is not the default: the tests that
-# count what another thread got done beside a scan or a write are
-# measured against a machine that has a processor to spare, and whether
-# they hold beside a second process on a hosted macOS runner has not
-# been tried.
+# time what another thread gets done, or how soon a process exits, are
+# measured against a machine that has a processor to spare. On the
+# hosted macOS runners of CI one such test failed in one of twelve runs
+# at once, and the jobs there run the two one after the other.
 desc "Run the tests, in two processes (TEST=file runs that file; PARKET_TEST_AT_ONCE=1 runs the two at once)"
 task test: :compile do
   if ENV["TEST"]
