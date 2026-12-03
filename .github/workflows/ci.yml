@@ -30,7 +30,7 @@ jobs:
       #
       # Not on macOS. It was tried on the hosted runners in twelve runs of
       # the suite (#7): eleven passed, in 290 to 530 s where one after the
-      # other takes 530 to 770, and one failed a test that times how soon
+      # other takes 420 to 770, and one failed a test that times how soon
       # a process exits, by 36 ms of its 2.5 s. One run in twelve, on
       # three jobs, is a red run of CI in four, for three minutes a job.
       PARKET_TEST_AT_ONCE: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
