@@ -69,6 +69,16 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     // Writers come from `Parket.write` only. Without this, `Writer.new`
     // and `dup` would produce an object with no Rust state behind it.
     class.undef_default_alloc_func();
+    // The wrapper finds its class by name on first use, by a call of
+    // `Object.const_get`, which is Ruby code, and magnus makes that call
+    // from the frame that holds the writer it is about to wrap: the first
+    // `Parket.write` of a process. A call into Ruby may return twice, and
+    // that frame would then wrap the one writer in two objects, each of
+    // which frees it; a continuation captured in a `const_get` that was
+    // redefined, and called after the write, ended the process. Looked
+    // up now, there is no such call later, and this frame owns nothing.
+    // `reader::init` and `cursor::init` do the same.
+    let _ = <Writer as TypedData>::class(ruby);
 
     class.define_singleton_method("_open_path", function!(Writer::open_path, 11))?;
     class.define_singleton_method("_open_file", function!(Writer::open_file, 11))?;

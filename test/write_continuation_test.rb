@@ -839,4 +839,50 @@ class WriteContinuationTest < Minitest::Test
                     "the file of an undisturbed write: [true] true"], continued(GIVEN, "type", guarded:), "guarded: #{guarded}"
     end
   end
+
+  # ARGV: a directory. magnus finds the class of a wrapped type by name
+  # the first time it wraps one, with a call of `Object.const_get`, which
+  # is Ruby code like any other method, from the frame that holds the
+  # value it is about to wrap. For a writer that was the first
+  # Parket.write of a process: a continuation captured in that call
+  # wrapped the same writer a second time when it was called, in a second
+  # object, and the process ended over it. The class is looked up when
+  # the extension is loaded now, as the reader's is, and nothing is asked
+  # when a file is written.
+  FIRST = <<~'RUBY'
+    require "continuation"
+    require "parket"
+
+    $asked = 0
+    Object.singleton_class.prepend(Module.new do
+      def const_get(*arguments)
+        if arguments.first.to_s.start_with?("Parket::")
+          $asked += 1
+          callcc { |continuation| $saved = continuation } if $saved.nil?
+        end
+        super
+      end
+    end)
+    $writers ||= []
+    $writers << Parket.write(File.join(ARGV[0], "first-#{$writers.size}.parquet"), schema: { id: "int64 not null", name: :string })
+    $writers.last << [1, "one"]
+    if $saved && !$called
+      $called = true
+      $saved.call
+    end
+    files = $writers.map(&:close)
+    $writers.clear
+    GC.start
+    puts "asked for a class #{$asked} times", "#{files.size} file of #{files.sum(&:num_rows)} row",
+         "read back: #{Parket.open(files[0].path) { |f| f.each_row(as: :array).to_a }.inspect}"
+  RUBY
+
+  def test_the_first_writer_of_a_process_is_wrapped_without_a_call_into_ruby
+    [false, true].each do |guarded|
+      next if guarded && !File.exist?(GUARD_MALLOC)
+
+      assert_equal ["asked for a class 0 times", "1 file of 1 row", "read back: [[1, \"one\"]]"], continued(FIRST, guarded:),
+                   "guarded: #{guarded}"
+    end
+  end
 end

@@ -22,6 +22,30 @@ release may change the API; the changes are listed here.
   when its next batch arrives. What a scan raises after a close, and
   where, is as before: an Enumerator yields the rest of the batch it had
   in hand first.
+- A continuation (`callcc`) captured in a handler of a signal while a
+  reader raises, and called after the method has raised, no longer ends
+  the process (#5). Ruby runs such a handler when the exception has been
+  made, and the frame that the continuation brought back freed the
+  message of the error a second time, or the path of a file that could
+  not be opened: every error of a reader that says more than a fixed
+  sentence, `Errno::ENOENT` from `Parket.open` included. The exception
+  is now made when nothing of the reader is left on the stack, and the
+  frame that comes back raises it again. The writer was changed in this
+  way in 0.2.0.
+- The same for a continuation captured the first time a process opened
+  a file, or wrote one, in an `Object.const_get` that was redefined: it
+  made a second reader, or a second writer, of the first, and the
+  process ended. The extension no longer looks a class up by name after
+  it is loaded.
+- A continuation captured where a scan lets signals have their turn,
+  between two batches or after waiting for its decode threads, and
+  called when the scan has gone on or ended, now raises `RuntimeError:
+  scan re-entered through a continuation after it moved on`, as one
+  captured in the block of the scan always did (#6). It used to raise
+  `Parket::ClosedError` for a reader that was open, or return as if the
+  scan had read the file to its end; and called from the block of a
+  later batch, it ended the scan in a way that left its decode threads
+  running until the reader was closed or collected.
 
 ## 0.2.1 - 2026-12-01
 

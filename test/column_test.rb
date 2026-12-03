@@ -515,4 +515,51 @@ class ColumnTest < Minitest::Test
     count.times { reader.column("id", limit: 10).to_a }
     nil
   end
+
+  # ARGV: rg8.parquet. Its column of dates is read fifty times, and the
+  # Array of each read is dropped. `Date.jd`, which the conversion calls
+  # for every date, runs the collector at the fifth date of every read
+  # and counts the Arrays that hold a whole column: the one being filled
+  # has four cells then, so each one counted is the Array of an earlier
+  # read. In a process of its own, for a stack that nothing else has
+  # written to.
+  KEPT = <<~'RUBY'
+    require "parket"
+
+    $dates = 0
+    $kept = 0
+    Date.singleton_class.prepend(Module.new do
+      def jd(*)
+        $dates += 1
+        if $dates == 5
+          GC.start
+          $kept += ObjectSpace.each_object(Array).count { |array| array.size == 1000 }
+        end
+        super
+      end
+    end)
+    reader = Parket.open(ARGV[0], threads: 0)
+    column = reader.column("d")
+    read = -> { column.to_a }
+    50.times do
+      $dates = 0
+      read.call
+    end
+    puts "#{$kept} Arrays of an earlier read"
+  RUBY
+
+  # What a method written in Rust returns is left where it was returned
+  # through, and the collector reads the machine stack for what to keep.
+  # A method that returned through a slot in a frame of its caller left
+  # the Array there for the whole of the next read: on x86_64 Linux the
+  # Array of every read was alive during the next one, 49 of 49, and the
+  # collector went through all of it each time it ran. A result that is
+  # returned in registers leaves nothing behind. Not none at all: the
+  # collector may take any word on the stack for a reference.
+  def test_the_array_of_a_read_is_not_kept_through_the_next_read
+    output, status = run_ruby(KEPT, fixture("gen", "rg8.parquet"))
+
+    assert_predicate status, :success?, output
+    assert_operator Integer(output[/\A(\d+) Arrays of an earlier read\n\z/, 1]), :<, 10, output
+  end
 end

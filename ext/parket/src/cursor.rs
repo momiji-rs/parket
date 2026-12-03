@@ -6,6 +6,41 @@
 //! frames of a scan therefore own nothing. The decoder, the current batch
 //! and the converters all sit in the Cursor, which the frames only borrow,
 //! and which the GC frees like any other object.
+//!
+//! # What a frame of a scan may do around a call into Ruby
+//!
+//! A continuation (`callcc`) is the other way a frame is not what it
+//! seems: it copies the machine stack, and puts the frames of a scan back
+//! whenever it is called, as they were, in the middle of work that is
+//! long done. And it can be captured wherever Ruby runs code, which is
+//! more than the block of the scan: Ruby looks at the interrupts of the
+//! thread whenever a call it makes returns, and a handler of a signal
+//! runs there. So each of these may return twice: the block, `Date.jd`
+//! and `Kernel#BigDecimal`, the `hash` of a key of a map, the making of
+//! an exception, a look at the interrupts, and the look that follows a
+//! wait without the GVL. (That wait itself has none before it or in it:
+//! see `gvl::without_gvl`.) The rule is the writer's, where it was first
+//! put into words (`Call` in `write/mod.rs`), and every frame between a
+//! native method of the reader and such a call keeps both halves of it:
+//!
+//! - It owns nothing that has a destructor while the call is made: what
+//!   it would have freed or given back the first time it returns, it
+//!   would again the second. What has to outlive the call is the
+//!   cursor's. A borrow of a `RefCell` of the cursor counts: it is taken
+//!   after the call and given back before the next. The one that cannot
+//!   be, the borrow of the batch around the block, is forgotten instead
+//!   of given back by a frame that finds itself stale (`Cursor::run`).
+//!   And no frame of the reader makes an exception at all: a failure
+//!   travels as plain data until the method has returned
+//!   (`error::Fail`).
+//! - When the call returns, the frame asks whether the scan is still
+//!   where it left it, before it reads or writes anything of the cursor:
+//!   by the cursor's `epoch`, which a continuation cannot put back
+//!   (`Cursor::look` for a look at the interrupts, `Cx::stale` and
+//!   `Cx::returned` for the block and the methods of a conversion). A
+//!   frame that finds the scan elsewhere raises `REENTERED`. One that
+//!   comes back while the scan is still where it was goes on, as Ruby
+//!   says a continuation does: nothing it points to has been freed.
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -30,7 +65,7 @@ use crate::{
     buffer::{Fault, Packer},
     convert::{Converter, Cx, Kept, REENTERED},
     emit::{self, Layout, Regroup, CHUNK},
-    error::{guard, to_rb, ScanError},
+    error::{guard, Fail, ScanError},
     ffi::{self, Node, VALUE},
     gvl::{self, Blocking},
     pipeline::{self, BatchSource, Interrupter, Poll},
@@ -182,7 +217,7 @@ pub(crate) fn each_batch(
     opened: Arc<Opened>,
     plan: ScanPlan,
     as_array: bool,
-) -> Result<(), Error> {
+) -> Result<(), Fail> {
     scan(ruby, opened, plan, as_array, Unit::Batch)
 }
 
@@ -193,17 +228,13 @@ pub(crate) fn each_row(
     opened: Arc<Opened>,
     plan: ScanPlan,
     as_array: bool,
-) -> Result<(), Error> {
+) -> Result<(), Fail> {
     scan(ruby, opened, plan, as_array, Unit::Row)
 }
 
 /// Reads the one column `plan` selects into a new Array, the cells in row
 /// order.
-pub(crate) fn column_to_a(
-    ruby: &Ruby,
-    opened: Arc<Opened>,
-    plan: ScanPlan,
-) -> Result<Value, Error> {
+pub(crate) fn column_to_a(ruby: &Ruby, opened: Arc<Opened>, plan: ScanPlan) -> Result<Value, Fail> {
     let reserved = usize::try_from(plan.total_rows)
         .unwrap_or(usize::MAX)
         .min(MAX_RESERVED);
@@ -218,7 +249,7 @@ pub(crate) fn column_to_a(
             // must not keep the file until the GC finds its cursor.
             cursor.finish(ruby);
             ffi::keep_alive(&object);
-            return Err(error);
+            return Err(Fail::from(error));
         }
     };
     let outcome = cursor.drive(ruby, Unit::Column(target));
@@ -239,12 +270,14 @@ pub(crate) fn column_to_buffer(
     ruby: &Ruby,
     opened: Arc<Opened>,
     plan: ScanPlan,
-) -> Result<Value, Error> {
+) -> Result<Value, Fail> {
+    // A failure here is returned as it is, like every other: this frame
+    // still owns the file and the plan, and no exception is made by a
+    // frame that owns anything; see `error::Fail`.
     let packer = match plan.fields().next() {
         Some(field) => Packer::for_column(field, plan.total_rows),
         None => Err(ScanError::Format(WRONG_WIDTH.to_owned())),
-    };
-    let packer = packer.map_err(|error| to_rb(ruby, error))?;
+    }?;
     let cursor = Cursor::open_packing(ruby, opened, plan, packer);
     let object = cursor.as_raw();
     let outcome = cursor.pack(ruby).and_then(|()| cursor.packed(ruby));
@@ -260,7 +293,7 @@ fn scan(
     plan: ScanPlan,
     as_array: bool,
     unit: Unit,
-) -> Result<(), Error> {
+) -> Result<(), Fail> {
     let cursor = Cursor::open(ruby, opened, plan, !as_array)?;
     let object = cursor.as_raw();
     let outcome = cursor.drive(ruby, unit);
@@ -281,7 +314,7 @@ impl Cursor {
         opened: Arc<Opened>,
         plan: ScanPlan,
         hash_keys: bool,
-    ) -> Result<Obj<Self>, Error> {
+    ) -> Result<Obj<Self>, Fail> {
         let cursor = ruby.obj_wrap(Cursor {
             opened: RefCell::new(Some(opened)),
             plan: Arc::new(plan),
@@ -330,7 +363,7 @@ impl Cursor {
         })
     }
 
-    fn shape(&self, ruby: &Ruby, hash_keys: bool) -> Result<Shape, Error> {
+    fn shape(&self, ruby: &Ruby, hash_keys: bool) -> Result<Shape, Fail> {
         // The keys of struct cells and the Arrays of dictionary Strings
         // are created here, like the row keys below: after the cursor is
         // wrapped, and each one pinned before the next Ruby call. The
@@ -354,9 +387,9 @@ impl Cursor {
         });
         // First: without its keys, whatever else was built is of no use.
         if let Some(error) = failed {
-            return Err(error);
+            return Err(Fail::from(error));
         }
-        let convs = convs.map_err(|error| to_rb(ruby, error))?;
+        let convs = convs?;
         let keys = if hash_keys {
             let mut keys = Vec::with_capacity(convs.len());
             for field in self.plan.fields() {
@@ -371,18 +404,18 @@ impl Cursor {
         Ok(Shape { convs, keys })
     }
 
-    fn drive(&self, ruby: &Ruby, unit: Unit) -> Result<(), Error> {
+    fn drive(&self, ruby: &Ruby, unit: Unit) -> Result<(), Fail> {
         let outcome = self.run(ruby, unit);
         self.finish(ruby);
         outcome
     }
 
-    fn run(&self, ruby: &Ruby, unit: Unit) -> Result<(), Error> {
+    fn run(&self, ruby: &Ruby, unit: Unit) -> Result<(), Fail> {
         let Some(shape) = self.shape.get() else {
-            return Err(Error::new(
+            return Err(Fail::from(Error::new(
                 ruby.exception_runtime_error(),
                 "scan started before its cursor was set up",
-            ));
+            )));
         };
         let layout = Layout {
             convs: &shape.convs,
@@ -407,12 +440,17 @@ impl Cursor {
         };
         loop {
             if self.closed() {
-                return Err(to_rb(ruby, ScanError::Closed));
+                return Err(ScanError::Closed.into());
             }
             // Decoding and converting hold the GVL, so this is where a
             // signal, a `Timeout` or a `Thread#kill` gets its turn. It is
             // also where an interrupt that cut a wait short is acted on.
-            ruby.thread_check_ints()?;
+            // What runs for it is Ruby code: this frame owns nothing
+            // that has a destructor here (the layout and the batch being
+            // put together are references, numbers and VALUEs), and
+            // `look` asks whether the scan is still where it was before
+            // the source is touched.
+            self.look(ruby)?;
             // The borrow ends with this statement, before any Ruby code
             // runs: the block is free to start another scan.
             let poll = match self.source.try_borrow_mut() {
@@ -439,16 +477,16 @@ impl Cursor {
                 // fails at its next read. Neither is the end of this scan
                 // nor a fault of the file.
                 Poll::Done | Poll::Err(_) if self.cut_short() => {
-                    return Err(to_rb(ruby, ScanError::Closed));
+                    return Err(ScanError::Closed.into());
                 }
                 // Every task yields the rows its plan has or fails, so a
                 // batch is never left half full; if one is, its rows must
                 // not go missing without a word.
                 Poll::Done if regroup.as_ref().is_some_and(Regroup::pending) => {
-                    return Err(to_rb(ruby, ScanError::Format(SHORT_BATCH.to_owned())));
+                    return Err(ScanError::Format(SHORT_BATCH.to_owned()).into());
                 }
                 Poll::Done => return Ok(()),
-                Poll::Err(error) => return Err(to_rb(ruby, error)),
+                Poll::Err(error) => return Err(error.into()),
             };
             let epoch = self.epoch.get().wrapping_add(1);
             self.epoch.set(epoch);
@@ -504,8 +542,36 @@ impl Cursor {
                 return Err(reentered(ruby));
             }
             if let Some(what) = fault.take() {
-                return Err(to_rb(ruby, ScanError::Format(what.to_owned())));
+                return Err(ScanError::Format(what.to_owned()).into());
             }
+        }
+    }
+
+    /// Has Ruby look at the interrupts of the thread, and fails unless
+    /// the scan is still where this frame left it.
+    ///
+    /// What Ruby runs for an interrupt may be a handler of a signal,
+    /// and a handler may capture a continuation that brings the caller
+    /// back here after the scan has gone on to another batch, or ended.
+    /// Nothing in the frame says so: its variables are as they were. The
+    /// count in the cursor does, which goes up with every batch that is
+    /// installed and when the scan ends. A frame that finds it changed
+    /// must not go on to ask the source for a batch, or take the absence
+    /// of one for the end of the file, or of a file for a reader that
+    /// was closed: it raises `REENTERED`. One that comes back while the
+    /// scan is still waiting for the same batch goes on with it; all
+    /// there is to know about that is in the cursor.
+    ///
+    /// The caller owns nothing with a destructor across this call, a
+    /// borrow of the cursor included.
+    #[inline]
+    fn look(&self, ruby: &Ruby) -> Result<(), Fail> {
+        let epoch = self.epoch.get();
+        ruby.thread_check_ints()?;
+        if self.epoch.get() == epoch {
+            Ok(())
+        } else {
+            Err(reentered(ruby))
         }
     }
 
@@ -513,18 +579,26 @@ impl Cursor {
     /// thread is interrupted, and lets other Ruby threads run if that
     /// takes more than a moment. An interrupt that is to be acted on now
     /// is the `Err`; any other return only means "ask the source again".
-    fn wait(&self, ruby: &Ruby) -> Result<(), Error> {
+    fn wait(&self, ruby: &Ruby) -> Result<(), Fail> {
         // The borrow is held for the whole wait, also while the GVL is
         // released. Nothing can ask for the source meanwhile: only the
-        // thread running this scan ever does, and it is here. The wait
-        // leaves by returning, also for a `Thread#kill`, so the borrow is
-        // given back. (A continuation called from a signal handler that
-        // runs inside the wait would leave it taken; the scan it comes
-        // back to then fails as re-entered, like any other such jump.)
-        match self.source.try_borrow() {
-            Ok(source) => source.as_ref().map_or(Ok(()), |source| source.wait(ruby)),
-            Err(_) => Err(reentered(ruby)),
+        // thread running this scan ever does, and it is here, running no
+        // Ruby code. It is given back at the end of this statement,
+        // before Ruby looks at the interrupts of the thread: a borrow
+        // that was held across that look was given back a second time by
+        // a frame that a continuation brought back, which left the count
+        // saying that the source was borrowed for writing. The scan then
+        // could not stop its threads when it ended, and a frame that
+        // came back after the end raised that its reader was closed.
+        let waited = match self.source.try_borrow() {
+            Ok(source) => source.as_ref().is_some_and(|source| source.wait(ruby)),
+            Err(_) => return Err(reentered(ruby)),
+        };
+        if waited {
+            // With nothing in hand, and asking afterwards; see `look`.
+            self.look(ruby)?;
         }
+        Ok(())
     }
 
     /// Decodes and packs the whole column of a `to_buffer` read.
@@ -538,12 +612,12 @@ impl Cursor {
     /// whenever another Ruby thread is busy, which is a thousand times
     /// what a small column takes to read. So the read starts with the GVL
     /// held, and lets go only if it is not over within `pipeline::hold`.
-    fn pack(&self, ruby: &Ruby) -> Result<(), Error> {
+    fn pack(&self, ruby: &Ruby) -> Result<(), Fail> {
         let Some(drain) = &self.drain else {
-            return Err(Error::new(
+            return Err(Fail::from(Error::new(
                 ruby.exception_runtime_error(),
                 "buffer read started on the cursor of a scan",
-            ));
+            )));
         };
         if !drain.start(ruby, &self.plan) {
             return Err(reentered(ruby));
@@ -555,8 +629,11 @@ impl Cursor {
             // inside `without_gvl` as soon as the GVL is back. One that
             // Ruby was told to put off (`Thread.handle_interrupt`) is
             // not, and then the read goes on where it stopped: all it has
-            // done so far is in the cursor.
-            ruby.thread_check_ints()?;
+            // done so far is in the cursor. This frame owns nothing with
+            // a destructor across the look (a moment in time, and a
+            // reference to what is in the cursor), and `look` asks
+            // whether the read is over before the flag is touched.
+            self.look(ruby)?;
             drain.stop.store(false, Ordering::Release);
             match held.take() {
                 Some(until) => drain.run(Some(until)),
@@ -573,23 +650,27 @@ impl Cursor {
                     if !gvl::without_gvl_or_interrupts(ruby, drain) {
                         continue;
                     }
-                    ruby.thread_check_ints()?;
+                    self.look(ruby)?;
                 }
             }
-            // The two calls that check for interrupts may run Ruby code:
-            // a signal handler, say. If that code captured a continuation,
-            // this frame may be back here after the read ended. Nothing
-            // in the frame says how far the read is; the answer is in the
-            // cursor each time.
+            // The two looks at the interrupts may run Ruby code: a
+            // signal handler, say. If that code captured a continuation,
+            // this frame may be back here after the read ended, which
+            // `look` has told it, or while the read is still under way.
+            // Nothing in the frame says how far that is; the answer is
+            // in the cursor each time.
             match drain.take_end() {
                 End::Done => return Ok(()),
                 End::Paused => {}
-                End::Failed(error) => return Err(to_rb(ruby, error)),
+                End::Failed(error) => return Err(error.into()),
+                // A class and a message that is this frame's until it
+                // returns: the exception is made of them after that;
+                // see `error::Fail`.
                 End::NoMemory(bytes) => {
-                    return Err(Error::new(
+                    return Err(Fail::from(Error::new(
                         ruby.exception_no_mem_error(),
                         format!("failed to allocate a buffer of {bytes} bytes"),
-                    ));
+                    )));
                 }
                 End::Over => return Err(reentered(ruby)),
             }
@@ -597,7 +678,7 @@ impl Cursor {
     }
 
     /// What `column_to_buffer` returns, built from the packed column.
-    fn packed(&self, ruby: &Ruby) -> Result<Value, Error> {
+    fn packed(&self, ruby: &Ruby) -> Result<Value, Fail> {
         let work = self.drain.as_ref().map(Drain::lock);
         let Some(work) = work.as_deref().and_then(Option::as_ref) else {
             return Err(reentered(ruby));
@@ -686,8 +767,8 @@ impl Cursor {
 
 /// The error for a scan that a continuation re-entered too late; see
 /// `REENTERED`. A converter raises the same from inside the protect.
-fn reentered(ruby: &Ruby) -> Error {
-    Error::new(ruby.exception_runtime_error(), REENTERED)
+fn reentered(ruby: &Ruby) -> Fail {
+    Fail::from(Error::new(ruby.exception_runtime_error(), REENTERED))
 }
 
 /// Appends the cells of the one column of `batch` to the Array `target`.

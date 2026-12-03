@@ -22,7 +22,7 @@ use parquet::{
 
 use crate::{
     buffer, cursor,
-    error::{check_stack, guard, guard_on_stack, to_rb, ScanError, STACK_HEADROOM},
+    error::{check_stack, guard, guard_on_stack, Fail, ScanError, STACK_HEADROOM},
     ffi, footer, meta,
     pipeline::{Scans, Stopped},
     plan::{PlanError, ScanPlan, Selection},
@@ -288,7 +288,7 @@ impl Reader {
         }
     }
 
-    fn open_path(ruby: &Ruby, path: RString, threads: usize) -> Result<Self, Error> {
+    fn open_path(ruby: &Ruby, path: RString, threads: usize) -> Result<Self, Fail> {
         let path = SourcePath {
             // SAFETY: the bytes are copied out before any other Ruby call
             // could move or free the string.
@@ -297,31 +297,33 @@ impl Reader {
         };
         if path.bytes.contains(&0) {
             // The OS would silently open the part before the null byte.
-            return Err(Error::new(
+            return Err(Fail::from(Error::new(
                 ruby.exception_arg_error(),
                 "path contains a null byte",
-            ));
+            )));
         }
+        // The failure names the file and is returned as it is. This
+        // frame owns the path, and an exception is not to be made by a
+        // frame that owns anything; see `Fail`.
         let opened = Source::open_path(Path::new(OsStr::from_bytes(&path.bytes)))
             .map_err(ScanError::from)
             .and_then(|source| Opened::load(ruby, source, threads))
-            .map_err(|error| to_rb(ruby, error.with_path(&path)))?;
+            .map_err(|error| error.with_path(&path))?;
         Ok(Self::new(opened, Some(path)))
     }
 
-    fn open_fd(ruby: &Ruby, fd: RawFd, threads: usize) -> Result<Self, Error> {
+    fn open_fd(ruby: &Ruby, fd: RawFd, threads: usize) -> Result<Self, Fail> {
         let opened = Source::from_fd(fd)
             .map_err(ScanError::from)
-            .and_then(|source| Opened::load(ruby, source, threads))
-            .map_err(|error| to_rb(ruby, error))?;
+            .and_then(|source| Opened::load(ruby, source, threads))?;
         Ok(Self::new(opened, None))
     }
 
-    fn open_bytes(ruby: &Ruby, bytes: RString, threads: usize) -> Result<Self, Error> {
+    fn open_bytes(ruby: &Ruby, bytes: RString, threads: usize) -> Result<Self, Fail> {
         // SAFETY: the bytes are copied out before any other Ruby call could
         // move or free the string.
         let source = Source::from_bytes(unsafe { bytes.as_slice() });
-        let opened = Opened::load(ruby, source, threads).map_err(|error| to_rb(ruby, error))?;
+        let opened = Opened::load(ruby, source, threads)?;
         Ok(Self::new(opened, None))
     }
 
@@ -341,8 +343,8 @@ impl Reader {
 
     /// The open file, for a native call that plans a scan or walks the
     /// schema, once the caller's stack is known to have room for it.
-    fn enter(&self, ruby: &Ruby) -> Result<Arc<Opened>, Error> {
-        let opened = self.opened().map_err(|error| to_rb(ruby, error))?;
+    fn enter(&self, ruby: &Ruby) -> Result<Arc<Opened>, Fail> {
+        let opened = self.opened()?;
         check_stack(ruby, opened.walk_stack())?;
         Ok(opened)
     }
@@ -410,46 +412,45 @@ impl Reader {
         self.lock().is_none()
     }
 
-    fn num_rows(ruby: &Ruby, rb_self: &Self) -> Result<i64, Error> {
-        let opened = rb_self.opened().map_err(|error| to_rb(ruby, error))?;
+    fn num_rows(rb_self: &Self) -> Result<i64, Fail> {
+        let opened = rb_self.opened()?;
         Ok(opened.rows)
     }
 
-    fn num_row_groups(ruby: &Ruby, rb_self: &Self) -> Result<usize, Error> {
-        let opened = rb_self.opened().map_err(|error| to_rb(ruby, error))?;
+    fn num_row_groups(rb_self: &Self) -> Result<usize, Fail> {
+        let opened = rb_self.opened()?;
         Ok(opened.meta.metadata().num_row_groups())
     }
 
-    fn schema(ruby: &Ruby, rb_self: &Self) -> Result<Value, Error> {
+    fn schema(ruby: &Ruby, rb_self: &Self) -> Result<Value, Fail> {
         let opened = rb_self.enter(ruby)?;
-        let node = guard(|| meta::schema(&opened.meta)).map_err(|error| to_rb(ruby, error))?;
-        ffi::to_value(ruby, &node)
+        let node = guard(|| meta::schema(&opened.meta))?;
+        Ok(ffi::to_value(ruby, &node)?)
     }
 
-    fn file_info(ruby: &Ruby, rb_self: &Self) -> Result<Value, Error> {
-        let opened = rb_self.opened().map_err(|error| to_rb(ruby, error))?;
-        let node =
-            guard(|| Ok(meta::file_info(&opened.meta))).map_err(|error| to_rb(ruby, error))?;
-        ffi::to_value(ruby, &node)
+    fn file_info(ruby: &Ruby, rb_self: &Self) -> Result<Value, Fail> {
+        let opened = rb_self.opened()?;
+        let node = guard(|| Ok(meta::file_info(&opened.meta)))?;
+        Ok(ffi::to_value(ruby, &node)?)
     }
 
     /// The row groups and their column chunks, as the nested Arrays that
     /// `lib/parket/metadata.rb` makes its objects of.
-    fn row_groups(ruby: &Ruby, rb_self: &Self) -> Result<Value, Error> {
+    fn row_groups(ruby: &Ruby, rb_self: &Self) -> Result<Value, Fail> {
         let opened = rb_self.enter(ruby)?;
         // Under `guard`: the statistics of a file are read through
         // arrow-rs accessors that take their being well-formed for granted.
-        let node =
-            guard(|| Ok(meta::row_groups(&opened.meta))).map_err(|error| to_rb(ruby, error))?;
-        ffi::to_value(ruby, &node)
+        let node = guard(|| Ok(meta::row_groups(&opened.meta)))?;
+        Ok(ffi::to_value(ruby, &node)?)
     }
 
-    fn path(ruby: &Ruby, rb_self: &Self) -> Result<Option<Value>, Error> {
-        rb_self
+    fn path(ruby: &Ruby, rb_self: &Self) -> Result<Option<Value>, Fail> {
+        let path = rb_self
             .path
             .as_ref()
             .map(|path| ffi::encoded_str(ruby, &path.bytes, path.encoding))
-            .transpose()
+            .transpose()?;
+        Ok(path)
     }
 
     /// The Parquet leaves that a scan of `columns` decodes a second time,
@@ -460,7 +461,7 @@ impl Reader {
         ruby: &Ruby,
         rb_self: &Self,
         columns: Option<Vec<String>>,
-    ) -> Result<Option<Vec<usize>>, Error> {
+    ) -> Result<Option<Vec<usize>>, Fail> {
         let opened = rb_self.enter(ruby)?;
         let selection = Selection {
             columns,
@@ -468,7 +469,7 @@ impl Reader {
             offset: 0,
             limit: None,
         };
-        let plan = plan(ruby, &opened, selection, 1, false)?;
+        let plan = plan(&opened, selection, 1, false)?;
         Ok(plan.int96.as_ref().map(|twin| twin.leaves().to_vec()))
     }
 
@@ -486,7 +487,7 @@ impl Reader {
         row_groups: Option<Vec<usize>>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Result<u64, Error> {
+    ) -> Result<u64, Fail> {
         let opened = rb_self.enter(ruby)?;
         let selection = Selection {
             columns,
@@ -495,8 +496,8 @@ impl Reader {
             limit,
         };
         // A row count does not depend on the batch size; any valid one will do.
-        let plan = plan(ruby, &opened, selection, size.unwrap_or(1), !as_array)?;
-        cursor::converters(&plan).map_err(|error| to_rb(ruby, error))?;
+        let plan = plan(&opened, selection, size.unwrap_or(1), !as_array)?;
+        cursor::converters(&plan)?;
         Ok(match size {
             Some(_) => plan.batches(),
             None => plan.total_rows,
@@ -515,7 +516,7 @@ impl Reader {
         row_groups: Option<Vec<usize>>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fail> {
         let opened = rb_self.enter(ruby)?;
         let selection = Selection {
             columns,
@@ -524,8 +525,9 @@ impl Reader {
             limit,
         };
         // `plan` consumes the selection: once the scan starts yielding,
-        // this frame may never be unwound, so it must own no heap memory.
-        let plan = plan(ruby, &opened, selection, size, !as_array)?;
+        // this frame may never be unwound, or may return twice, so it
+        // must own no heap memory.
+        let plan = plan(&opened, selection, size, !as_array)?;
         cursor::each_batch(ruby, opened, plan, as_array)
     }
 
@@ -539,7 +541,7 @@ impl Reader {
         row_groups: Option<Vec<usize>>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fail> {
         let opened = rb_self.enter(ruby)?;
         let width = match &columns {
             Some(names) => names.len(),
@@ -552,7 +554,7 @@ impl Reader {
             limit,
         };
         // As in `each_batch`: nothing owned may stay in this frame.
-        let plan = plan(ruby, &opened, selection, row_batch_size(width), !as_array)?;
+        let plan = plan(&opened, selection, row_batch_size(width), !as_array)?;
         cursor::each_row(ruby, opened, plan, as_array)
     }
 
@@ -564,7 +566,7 @@ impl Reader {
         row_groups: Option<Vec<usize>>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, Fail> {
         let opened = rb_self.enter(ruby)?;
         let selection = Selection {
             columns: Some(vec![name]),
@@ -574,7 +576,7 @@ impl Reader {
         };
         // A single column is never a Hash, so a name the file repeats is
         // no obstacle: it reads its first occurrence.
-        let plan = plan(ruby, &opened, selection, row_batch_size(1), false)?;
+        let plan = plan(&opened, selection, row_batch_size(1), false)?;
         cursor::column_to_a(ruby, opened, plan)
     }
 
@@ -587,7 +589,7 @@ impl Reader {
         row_groups: Option<Vec<usize>>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, Fail> {
         let opened = rb_self.enter(ruby)?;
         let selection = Selection {
             columns: Some(vec![name]),
@@ -596,7 +598,7 @@ impl Reader {
             limit,
         };
         // As in `column_to_a`: a single column, whatever the file's names.
-        let plan = plan(ruby, &opened, selection, buffer::batch_rows(), false)?.packing();
+        let plan = plan(&opened, selection, buffer::batch_rows(), false)?.packing();
         cursor::column_to_buffer(ruby, opened, plan)
     }
 }
@@ -623,12 +625,11 @@ const ROW_BATCH_CELLS: usize = 262_144;
 /// Plans a scan under `guard`: planning reads row-group and chunk metadata
 /// through arrow-rs accessors that index without checking.
 fn plan(
-    ruby: &Ruby,
     opened: &Opened,
     selection: Selection,
     batch_size: usize,
     hash_keys: bool,
-) -> Result<ScanPlan, Error> {
+) -> Result<ScanPlan, PlanError> {
     guard(|| {
         Ok(ScanPlan::build(
             &opened.meta,
@@ -639,7 +640,6 @@ fn plan(
     })
     .map_err(PlanError::from)
     .and_then(|planned| planned)
-    .map_err(|error| error.into_rb(ruby))
 }
 
 /// `Parket._footer_walks`: see `footer::WALKS`.
@@ -652,6 +652,14 @@ pub(crate) fn init(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     // Readers come from `Parket.open` only. Without this, `Reader.new` and
     // `dup` would produce an object with no Rust state behind it.
     class.undef_default_alloc_func();
+    // The wrapper finds its class by name on first use, by a call of
+    // `Object.const_get`, which is Ruby code, and magnus makes that call
+    // from the frame that holds the reader it is about to wrap: the first
+    // `Parket.open` of a process. A call into Ruby may return twice, and
+    // that frame would then wrap the one reader in two objects, each of
+    // which frees it. Looked up now, there is no such call later, and
+    // this frame owns nothing.
+    let _ = <Reader as TypedData>::class(ruby);
 
     class.define_singleton_method("_open_path", function!(Reader::open_path, 2))?;
     class.define_singleton_method("_open_fd", function!(Reader::open_fd, 2))?;

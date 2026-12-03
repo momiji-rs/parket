@@ -12,11 +12,14 @@ use std::{
     thread,
 };
 
-use magnus::{rb_sys::AsRawValue, value::Lazy, Error, ExceptionClass, Module, RModule, Ruby};
+use magnus::{
+    error::IntoError, rb_sys::AsRawValue, value::Lazy, Error, ExceptionClass, Module, RModule, Ruby,
+};
 use parquet::errors::ParquetError;
 
 use crate::{
     ffi::{self, VALUE},
+    plan::PlanError,
     source::{ClosedRead, SourcePath},
 };
 
@@ -188,6 +191,12 @@ fn is_missing_feature(message: &str) -> bool {
 }
 
 /// Converts a `ScanError` into the Ruby exception to raise. Needs the GVL.
+///
+/// An OS error is made into its exception here, by a call into Ruby,
+/// and the others are a class and a message that still has to be made
+/// into one. So this is for a frame that has nothing left, in the frames
+/// above it either: for the reader that is `Fail::into_error` and nothing
+/// else, and the writer says for each of its calls why it may (`Call`).
 pub(crate) fn to_rb(ruby: &Ruby, error: ScanError) -> Error {
     match error {
         ScanError::Format(message) => Error::new(ruby.get_inner(&FORMAT_ERROR), message),
@@ -204,6 +213,113 @@ pub(crate) fn to_rb(ruby: &Ruby, error: ScanError) -> Error {
                  a process forked from it; start the scan again in this process"
             ),
         ),
+    }
+}
+
+/// What a native method of the read path fails with: the failure as it
+/// was found, which is not an exception yet.
+///
+/// # No frame of the reader makes an exception
+///
+/// An exception is made by a call into Ruby, the call of its
+/// `initialize`, and Ruby looks at the interrupts of the thread when a
+/// call returns: a handler of a signal may run there and capture a
+/// continuation, which returns from that call a second time whenever it
+/// is called, long after the method has raised. Whatever a frame owned
+/// while the exception was made, it then frees again. magnus (0.9.4)
+/// makes the exception of an error that is a class and a message while it
+/// owns the message, and `to_rb` makes that of an OS error wherever it is
+/// called, which was in frames that owned the path of the file. See
+/// `Call` in `write/mod.rs` for the rule this is one half of, and
+/// `Cursor` for the other half, what a frame does after such a call.
+///
+/// So a failure of the read path stays what it is, plain Rust data, for
+/// as long as a frame of the reader is on the stack, and the methods that
+/// Ruby calls return it as it is: `Result<T, Fail>`. magnus turns the
+/// error of a method into the one it raises by `into_error`, below, when
+/// the method has returned, its arguments are dropped and nothing of the
+/// reader is left in any frame. There the message becomes a Ruby String
+/// and is freed, and only then is the exception made (`ffi::raisable`,
+/// `ffi::syserr`): the frame that a continuation brings back has the
+/// exception in hand and nothing else, and raises it again.
+///
+/// A method of the read path that is registered with magnus returns this
+/// type and not `magnus::Error`, for which magnus does none of this. Then
+/// nothing in the method can get it wrong, whatever it fails with and
+/// wherever: an error made with `Error::new` and a `String` is as good
+/// as any other once it is in a `Fail`.
+///
+/// # One word
+///
+/// The failure is in a box, so that the `Result` of a method is two
+/// words at most and comes back in registers. A larger one is returned
+/// through a slot in a frame of the caller, and what a method returned
+/// stays in that slot when the call is over. With a failure of 48 bytes
+/// held in place, on x86_64 the Array that `Column#to_a` had returned was
+/// still in such a slot all through the next call of it: the collector,
+/// which reads the stack for what it has to keep, kept that Array alive
+/// and went through its two million elements at every collection, 155 ms
+/// of collecting in 300 reads where there had been 33. The box is made
+/// when something fails and at no other time.
+#[derive(Debug)]
+pub(crate) struct Fail(Box<Failure>);
+
+/// What a `Fail` holds.
+#[derive(Debug)]
+enum Failure {
+    /// What the file or the scan failed with.
+    Scan(ScanError),
+    /// Why a scan cannot start.
+    Plan(PlanError),
+    /// What Ruby raised under a protect, a `break` or a `throw` on its
+    /// way out of a block, or a class of Ruby's and a message.
+    Raised(Error),
+}
+
+impl From<ScanError> for Fail {
+    fn from(error: ScanError) -> Self {
+        Fail(Box::new(Failure::Scan(error)))
+    }
+}
+
+impl From<PlanError> for Fail {
+    fn from(error: PlanError) -> Self {
+        Fail(Box::new(Failure::Plan(error)))
+    }
+}
+
+impl From<Error> for Fail {
+    fn from(error: Error) -> Self {
+        Fail(Box::new(Failure::Raised(error)))
+    }
+}
+
+impl Fail {
+    /// The failure, out of its box, and the box freed: when this
+    /// returns, and not when the caller does. A box that is only moved
+    /// out of is still the caller's to free at the end of its own scope,
+    /// which for `into_error` is after the exception was made: the box
+    /// was then freed once for each time that frame returned.
+    fn unboxed(self) -> Failure {
+        *self.0
+    }
+}
+
+impl IntoError for Fail {
+    /// The exception to raise, made here. magnus calls this with what a
+    /// method returned, after the method: see `Fail`.
+    ///
+    /// The failure is taken out of its box first, which is freed there,
+    /// and each arm moves what the failure holds into the call that
+    /// makes it a Ruby String, so this frame owns nothing either while
+    /// the exception is made.
+    fn into_error(self, ruby: &Ruby) -> Error {
+        let error = match self.unboxed() {
+            Failure::Scan(error) => to_rb(ruby, error),
+            Failure::Plan(error) => error.into_rb(ruby),
+            Failure::Raised(error) => error,
+        };
+        ffi::raisable(ruby, error)
     }
 }
 

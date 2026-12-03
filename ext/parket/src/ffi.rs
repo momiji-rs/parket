@@ -642,7 +642,9 @@ pub(crate) fn exception(ruby: &Ruby, class: ExceptionClass, message: String) -> 
 /// or a jump, is as it was.
 ///
 /// For the last thing a method of the writer does with an error, when
-/// nothing but the error is left in its frames.
+/// nothing but the error is left in its frames, and for what magnus
+/// does with the error of a method of the reader once that has returned
+/// (`error::Fail`).
 pub(crate) fn raisable(ruby: &Ruby, error: Error) -> Error {
     let class = match error.error_type() {
         ErrorType::Error(class, _) => *class,

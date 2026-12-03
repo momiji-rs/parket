@@ -18,8 +18,8 @@ use arrow_schema::ArrowError;
 use magnus::{
     function,
     prelude::*,
-    scan_args::{get_kwargs, scan_args},
-    Error, RHash, RModule, Ruby, Value,
+    rb_sys::{protect, AsRawValue},
+    Error, RHash, RModule, Ruby, TryConvert, Value,
 };
 use parquet::{
     arrow::arrow_reader::{ParquetRecordBatchReader, RowSelection, RowSelector},
@@ -29,8 +29,8 @@ use parquet::{
 };
 
 use crate::{
-    error::{block_signals, guard, guard_on_stack, ScanError, STACK_HEADROOM},
-    ffi,
+    error::{block_signals, guard, guard_on_stack, Fail, ScanError, STACK_HEADROOM},
+    ffi::{self, VALUE},
     gvl::{self, Blocking},
     pages::{Group, Metered, LOOK_WORK},
     plan::{group_rows, Cut, Sample, ScanPlan, Task},
@@ -181,18 +181,50 @@ const TUNING_KEYS: [&str; 6] = [
 /// spawn_limit:, hold_us:)`: sets the given settings for the scans that
 /// start from now on, and returns all of them as they were before the
 /// call, as a Hash that can be passed back to restore them.
-fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
-    type Given = (
-        Option<usize>,
-        Option<usize>,
-        Option<u64>,
-        Option<u64>,
-        Option<usize>,
-        Option<u64>,
-    );
-    let arguments = scan_args::<(), (), (), (), RHash, ()>(arguments)?;
-    let given = get_kwargs::<_, (), Given, ()>(arguments.keywords, &[], &TUNING_KEYS)?;
-    let (task_rows, readahead_bytes, inline_bytes, delay_ms, spawn_limit, hold_us) = given.optional;
+///
+/// The keywords are looked up one by one, and not with magnus's
+/// `get_kwargs`. That has Ruby raise for a keyword it does not know, and
+/// Ruby makes the exception by a call that may return twice (see
+/// `error::Fail`), while a frame of magnus owns the vectors it reads the
+/// keywords into: a continuation captured there freed them a second
+/// time. Here every value is looked at before anything is set, in a frame
+/// that owns numbers, and a refusal is plain data until the method has
+/// returned.
+fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Fail> {
+    let given = match arguments {
+        [] => None,
+        [keywords] => Some(RHash::from_value(*keywords).ok_or_else(|| wrong_count(ruby, 1))?),
+        more => return Err(wrong_count(ruby, more.len())),
+    };
+    // A Symbol is hashed and compared by Ruby itself, without a call.
+    let [task_rows, readahead_bytes, inline_bytes, delay_ms, spawn_limit, hold_us] =
+        TUNING_KEYS.map(|key| given.and_then(|given| given.get(ruby.to_symbol(key))));
+    let known = [
+        task_rows,
+        readahead_bytes,
+        inline_bytes,
+        delay_ms,
+        spawn_limit,
+        hold_us,
+    ]
+    .iter()
+    .flatten()
+    .count();
+    if let Some(given) = given.filter(|given| given.len() != known) {
+        return Err(unknown_keywords(ruby, given));
+    }
+    // What a setting was given as, if it was given and is not `nil`. An
+    // Integer converts without a call; a value of any other kind is
+    // asked for one, by a frame that owns nothing.
+    fn number<T: TryConvert>(value: Option<Value>) -> Result<Option<T>, Error> {
+        value.map_or(Ok(None), Option::<T>::try_convert)
+    }
+    let task_rows = number::<usize>(task_rows)?;
+    let readahead_bytes = number::<usize>(readahead_bytes)?;
+    let inline_bytes = number::<u64>(inline_bytes)?;
+    let delay_ms = number::<u64>(delay_ms)?;
+    let spawn_limit = number::<usize>(spawn_limit)?;
+    let hold_us = number::<u64>(hold_us)?;
     let previous = ruby.hash_new();
     let [task_rows_key, readahead_bytes_key, inline_bytes_key, delay_ms_key, spawn_limit_key, hold_us_key] =
         TUNING_KEYS.map(|key| ruby.to_symbol(key));
@@ -206,6 +238,55 @@ fn tuning(ruby: &Ruby, arguments: &[Value]) -> Result<RHash, Error> {
     previous.aset(spawn_limit_key, set_usize(&SPAWN_LIMIT, spawn_limit))?;
     previous.aset(hold_us_key, set_u64(&HOLD_MICROS, hold_us))?;
     Ok(previous)
+}
+
+/// The error for `given` arguments that are not keywords, in the words
+/// Ruby has for a method that takes none.
+fn wrong_count(ruby: &Ruby, given: usize) -> Fail {
+    Fail::from(Error::new(
+        ruby.exception_arg_error(),
+        format!("wrong number of arguments (given {given}, expected 0)"),
+    ))
+}
+
+/// The error for the keywords of `given` that are no settings, in the
+/// words Ruby has for them. No method of a key is called for it: a key
+/// that is neither a Symbol nor a String is not named.
+fn unknown_keywords(ruby: &Ruby, given: RHash) -> Fail {
+    let mut unknown = Vec::new();
+    let mut note = |key: VALUE| {
+        let name = match ffi::name_text(key) {
+            // SAFETY: the Hash keeps its key alive, and no call into
+            // Ruby is made here.
+            Some(name) if unsafe { ffi::is_symbol(key) } => format!(":{name}"),
+            Some(name) => format!("{name:?}"),
+            None => "a key that is no Symbol".to_owned(),
+        };
+        let known = name
+            .strip_prefix(':')
+            .is_some_and(|name| TUNING_KEYS.contains(&name));
+        if !known {
+            unknown.push(name);
+        }
+        true
+    };
+    let hash = given.as_raw();
+    // SAFETY: `ruby` proves the GVL is held; the Hash is an argument of
+    // the method, on the stack of its caller; the call runs under
+    // protect, in a closure that borrows what it captures; and the
+    // visitor calls no Ruby and does not panic.
+    let walked = protect(|| unsafe {
+        ffi::hash_each_key(hash, &mut note);
+        ffi::NIL
+    });
+    if let Err(error) = walked {
+        return Fail::from(error);
+    }
+    let plural = if unknown.len() == 1 { "" } else { "s" };
+    Fail::from(Error::new(
+        ruby.exception_arg_error(),
+        format!("unknown keyword{plural}: {}", unknown.join(", ")),
+    ))
 }
 
 fn set_usize(setting: &AtomicUsize, value: Option<usize>) -> usize {
@@ -451,15 +532,22 @@ impl BatchSource {
 
     /// Waits until `try_next` has something other than `Poll::Empty` to
     /// say, or until Ruby interrupts the calling thread: briefly with the
-    /// GVL held, and with the GVL released if that was not enough. The
-    /// `Err` is that interrupt, if it is one to act on now. An `Ok`
+    /// GVL held, and with the GVL released if that was not enough. It
     /// promises nothing: the caller checks for interrupts and asks
     /// `try_next` again.
-    pub(crate) fn wait(&self, ruby: &Ruby) -> Result<(), Error> {
+    ///
+    /// Whether a wait with the GVL released was asked for, after which
+    /// the caller is to have Ruby look at the interrupts of the thread
+    /// at once: one of them may be what ended the wait. The look is not
+    /// taken here. It runs Ruby code, a handler of a signal say, and the
+    /// caller reaches this source through a borrow of its cursor, which
+    /// it has to give back first; see `Cursor::wait`. No Ruby code runs
+    /// here.
+    pub(crate) fn wait(&self, ruby: &Ruby) -> bool {
         match self {
             // `Empty` only to have the caller look for interrupts; there
             // is never anything to wait for.
-            BatchSource::Inline(_) => Ok(()),
+            BatchSource::Inline(_) => false,
             BatchSource::Threaded(threaded) => threaded.wait(ruby),
         }
     }
@@ -1281,23 +1369,25 @@ impl Threaded {
         }
     }
 
-    fn wait(&self, ruby: &Ruby) -> Result<(), Error> {
+    /// See `BatchSource::wait`.
+    fn wait(&self, ruby: &Ruby) -> bool {
         if !self.at_home() {
             // `try_next` reports it; there is nothing here to wait for.
-            return Ok(());
+            return false;
         }
         // Most waits are over before it is worth letting go of the GVL;
         // see `HOLD_MICROS`. Not one that comes after a wait Ruby did not
         // make: that one is owed, and is made without holding the GVL for
         // a while first; see `gvl::without_gvl_or_interrupts`.
         if !self.shared.owed.load(Ordering::Relaxed) && self.shared.linger() {
-            return Ok(());
+            return false;
         }
-        // Noted before Ruby looks at its interrupts: what it runs then may
-        // bring this frame back after the scan is over.
+        // Noted before Ruby looks at its interrupts, which the caller
+        // has it do next: what it runs then may bring the frames of the
+        // scan back after the scan is over.
         let made = gvl::without_gvl_or_interrupts(ruby, &*self.shared);
         self.shared.owed.store(!made, Ordering::Relaxed);
-        ruby.thread_check_ints()
+        true
     }
 }
 
