@@ -142,11 +142,13 @@ const _: () = assert!(
 /// A long string that is cut short is still a bound of its column. A
 /// value of a fixed_binary column that is cut short is no value of the
 /// column: a reader that takes the bounds of such a column for values of
-/// its length reads past their end, and pyarrow 26 ends the process over
-/// a file that has them, before it has read a row. So a fixed_binary
-/// column of more bytes than arrow-rs leaves whole gets no statistics,
-/// whatever was asked for: neither bounds nor a count of its nulls,
-/// which arrow-rs writes together or not at all.
+/// its length reads past their end. With pyarrow 26.0.1 the process ends
+/// when the statistics of such a chunk are asked for, and a read with a
+/// filter on the column never returns (apache/arrow-rs#12541, which asks
+/// arrow-rs not to cut them; this goes when it does not). So a
+/// fixed_binary column of more bytes than arrow-rs leaves whole gets no
+/// statistics, whatever was asked for: neither bounds nor a count of its
+/// nulls, which arrow-rs writes together or not at all.
 fn bounded(column: &ColumnSpec) -> bool {
     !matches!(column.kind, Kind::FixedBinary(width) if width > MOST_BOUND_BYTES)
 }
