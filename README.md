@@ -742,11 +742,12 @@ Parket.open("out.parquet") { |f| f.column("name").to_a }
 
 **Which to use.** `<<` and `append_rows` do the same work per value, and
 `<<` adds a method call per row. Taking in a row of five columns
-(integers, a float, two strings) cost 82 ns through `<<` and 30 ns in
-`append_rows` on arm64-darwin, 62 ns and 26 ns on x86_64-linux (the
-last table of [Results: writing](#results-writing)): between two and
-three times as much per row, before anything is encoded. Where rows come in batches (`pluck`, the batches of
-`in_batches`, a slice of a CSV), hand each batch to `append_rows`.
+(integers, a float, two strings) cost 55 ns through `<<` and 16 ns in
+`append_rows` on arm64-darwin, 62 ns and 25 ns on x86_64-linux (the
+last table of [Results: writing](#results-writing)): two and a half to
+three and a half times as much per row, before anything is encoded.
+Where rows come in batches (`pluck`, the batches of `in_batches`, a
+slice of a CSV), hand each batch to `append_rows`.
 Where they come one at a time, use `<<`. A Hash row costs a lookup per
 column more than an Array row. String keys as Hash literals and
 `JSON.parse` make them are interned, and are found sooner than a String
@@ -754,8 +755,8 @@ that was frozen without being interned, which cost 3 to 7 ns more per
 cell.
 
 Once a column is not a plain number or string, what its values cost
-matters more than the call. Per cell, on the same two platforms: a
-`Time` 12 to 24 ns, an `ActiveSupport::TimeWithZone` 85 to 114 ns, a
+matters more than the call. Per cell, on two machines of those
+platforms: a `Time` 12 to 24 ns, an `ActiveSupport::TimeWithZone` 85 to 114 ns, a
 `BigDecimal` 127 to 150 ns, so that most of the time a row of payments
 takes is its amount. One case to know: **a `Time` made by adding a
 Float to a Time (`start + i * 8.64`) or by `Time.at(float)` costs 1.5
@@ -2331,18 +2332,18 @@ its list of strings took 1.6 ms there and its list of integers 3.6 ms.
 
 ### Results: writing
 
-Measured on 2026-12-01 at the code this README describes, on two
-machines. Times are milliseconds per file, the best repetition; `floor`
-is the arrow-rs encode of the same columns on as many threads, and
-`pq/parket` is parquet-ruby's time divided by parket's.
+Measured on 2026-12-02 (local time, UTC-6) at 0.2.1, commit 6c7f393, on
+two machines. Times are milliseconds per file, the best repetition;
+`floor` is the arrow-rs encode of the same columns on as many threads,
+and `pq/parket` is parquet-ruby's time divided by parket's.
 
-- **arm64-darwin.** The Mac Studio of the reading results above
-  (12 logical CPUs: 8 performance, 4 efficiency), rustc 1.100.1. All 343
-  cases at two rounds (load average 2.6 before, 2.0 after), and the 38
-  headline cases again at the default three rounds (2.2 before, 1.8
-  after); a headline case is shown from that second run. **Not idle.**
+- **arm64-darwin.** A MacBook Pro, Apple M5 Max (18 logical CPUs, 6 and
+  12 in the two performance levels macOS reports), 128 GB, on mains
+  power, rustc 1.99.1. Not the machine of the reading results above. All
+  343 cases at the default three rounds; load average 2.1 before, 1.8
+  after.
 - **x86_64-linux.** A desktop with 32 logical CPUs, glibc, rustc 1.99.1.
-  All 343 cases at three rounds; load average 0.2 before, 1.3 after.
+  All 343 cases at three rounds; load average 1.7 before, 1.2 after.
 - **Software, both.** Ruby 3.4.13 with YJIT; parquet and arrow 60.2.0,
   magnus 0.9.4, rb-sys 0.9.130; parquet-ruby 0.9.0, its precompiled gem
   for the platform; bigdecimal 4.1.3, and 3.3.1 where a row says so.
@@ -2360,48 +2361,48 @@ Two kinds of rows:
   This compares the two bindings on one file.
 
 In every one of the 278 comparisons of the board, on both platforms,
-parket was the faster: by 1.4 times at the least on arm64-darwin and 1.6
+parket was the faster: by 1.4 times at the least on arm64-darwin and 1.5
 on x86_64-linux, in like runs of rows with a 4 KiB string, of 1 KiB
 strings and of 100 KiB binaries, where the encoder and the codec are
 nearly all of the time of both gems.
 
 | case | what is written | arm64-darwin: parket | parquet-ruby | floor | pq/parket | x86_64-linux: parket | parquet-ruby | floor | pq/parket | note |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `WR.base.default` | 2M rows x 5 columns, `append_rows(rows)`, default | 61.7 | 1790 | 32.1 | 29.0 | 55.2 | 1692 | 30.7 | 30.6 |  |
-| `WR.base.snappy` | the same, like (snappy) | 72.8 | 1790 | 54.1 | 24.6 | 59.4 | 1692 | 41.2 | 28.5 |  |
-| `WR.base.default.t0` | the same, default, `threads: 0` | 187 | 1870 | 120 | 10.0 | 163 | 1692 | 106 | 10.4 |  |
-| `WC.base.default` | the same data, `append_batch(columns)` of 65,536 rows, default | 58.2 | 1371 | 32.0 | 23.6 | 47.6 | 1285 | 30.4 | 27.0 |  |
-| `WA.base.default` | the same data, `rows.each { |row| w << row }`, default | 169 | 1870 | 32.2 | 11.1 | 133 | 1692 | 30.6 | 12.8 |  |
-| `WH.base.sym.default` | the same data as Hash rows (Symbol keys), `append_rows(hashes)`, default | 160 | 2080 | 32.1 | 13.0 | 133 | 2166 | 30.7 | 16.3 | (1) |
-| `WS.base.default` | the same rows built inside the clock, `w << row(i)`, default | 485 | 2274 | 32.1 | 4.7 | 324 | 2288 | 30.3 | 7.1 | (2) |
-| `WI.base.file.default` | `append_rows(rows)` to a `File`, default | 62.9 | 1807 | 32.3 | 28.7 | 54.8 | 1678 | 30.7 | 30.6 |  |
-| `WI.base.stringio.default` | `append_rows(rows)` to a `StringIO`, default | 61.6 | 1817 | 32.3 | 29.5 | 53.7 | 1705 | 30.7 | 31.8 |  |
-| `WR.pay500k.default` | 500k payments (int64, int32, string, decimal(12,2), string, timestamp), `append_rows`, default | 90.3 | 785 | 8.31 | 8.7 | 68.5 | 852 | 6.13 | 12.4 |  |
-| `WR.pay500k.snappy` | the same, like (snappy) | 92.1 | 785 | 19.0 | 8.5 | 70.5 | 852 | 14.4 | 12.1 |  |
-| `WR.pay500k.snappy.bd3` | the same, like, under bigdecimal 3.3.1 | 108 | 746 | 18.7 | 6.9 | 88.9 | 896 | 14.9 | 10.1 |  |
-| `WC.pay500k.default` | the payments, `append_batch(columns)`, default | 69.8 | 649 | 8.27 | 9.3 | 51.1 | 727 | 6.18 | 14.2 |  |
-| `WA.pay500k.default` | the payments, `w << row`, default | 127 | 826 | 8.26 | 6.5 | 86.5 | 852 | 6.21 | 9.9 |  |
-| `WH.pay500k.sym.default` | the payments as Hash rows, default | 137 | 872 | 8.28 | 6.4 | 78.8 | 994 | 6.18 | 12.6 | (1) |
-| `WR.payrails.default` | the payments with `ActiveSupport::TimeWithZone` cells, `append_rows`, default | 129 | 904 | 8.30 | 7.0 | 98.3 | 1090 | 6.27 | 11.1 | (3) |
-| `WS.pay500k.default` | the payments built inside the clock, `w << row(i)`, default | 408 | 1170 | 8.28 | 2.9 | 399 | 1205 | 6.20 | 3.0 | (2) |
-| `WR.numeric.default` | 2M rows x 3 numeric columns, `append_rows`, default | 17.8 | 977 | 11.3 | 54.9 | 16.5 | 878 | 11.9 | 53.3 |  |
-| `WC.numeric.default` | the same, `append_batch(columns)`, default | 17.8 | 602 | 11.4 | 33.7 | 13.4 | 558 | 12.1 | 41.5 |  |
-| `WT.numeric.default` | the same as `Parket::Buffer` columns, `append_batch(buffers)`, default | 12.2 | 624 | 11.5 | 51.1 | 11.3 | 558 | 12.1 | 49.2 | (4) |
-| `WT.numeric20m.default` | 20M rows x 3 numeric columns as buffers, default | 117 | 5900 | 113 | 50.6 | 104 | 5256 | 110 | 50.3 | (4) |
-| `WT.temporal.default` | 2M rows of two timestamps and a date as buffers, default | 4.42 | 1587 | 3.90 | 359 | 5.53 | 1469 | 5.22 | 265 | (4) |
-| `WR.strhigh.default` | 2M distinct strings, `append_rows`, default | 44.4 | 924 | 14.1 | 20.8 | 27.1 | 839 | 13.2 | 31.0 |  |
-| `WR.strlow.default` | 2M strings of five values, `append_rows`, default | 18.1 | 922 | 8.12 | 51.1 | 14.7 | 790 | 5.99 | 53.8 |  |
-| `WR.strmid.default` | 2M strings of 20,000 values, `append_rows`, default | 102 | 1108 | 14.4 | 10.9 | 138 | 1081 | 13.5 | 7.9 |  |
-| `WR.wide.default` | 50k rows x 200 int64 columns, `append_rows`, default | 39.0 | 1146 | 8.11 | 29.4 | 49.7 | 1350 | 10.2 | 27.2 |  |
-| `WC.wide.default` | the same, `append_batch(columns)`, default | 30.8 | 1166 | 8.11 | 37.8 | 26.2 | 1321 | 10.1 | 50.5 |  |
-| `WR.fatrow.default` | 50k rows with a 4 KiB string, `append_rows`, default | 309 | 866 | 128 | 2.8 | 265 | 837 | 104 | 3.2 | (5) |
-| `WR.fatrow.snappy` | the same, like (snappy) | 548 | 866 | 545 | 1.6 | 464 | 837 | 465 | 1.8 | (5) |
-| `WR.str1k.default` | 100k strings of 1 KiB, `append_rows`, default | 171 | 463 | 123 | 2.7 | 153 | 440 | 108 | 2.9 | (5) |
-| `WR.blob.default` | 1,000 binaries of 100 KiB, `append_rows`, default | 161 | 416 | 115 | 2.6 | 138 | 425 | 98.5 | 3.1 | (5) |
-| `WR.blob.snappy` | the same, like (snappy) | 291 | 416 | 289 | 1.4 | 247 | 425 | 248 | 1.7 | (5) |
-| `WR.basenull20.default` | the 2M x 5 rows with 20% nulls, `append_rows`, default | 117 | 1930 | 50.2 | 16.4 | 137 | 1857 | 39.6 | 13.6 |  |
-| `WF.tiny.default` | a 100-row file, `append_rows`, default (per file) | 0.177 | 1.81 | 0.100 | 10.3 | 0.083 | 0.426 | 0.040 | 5.1 |  |
-| `WF.pay20k.default` | a 20,000-row file of payments, `append_rows`, default | 3.69 | 34.9 | 0.559 | 9.4 | 2.90 | 32.6 | 0.491 | 11.3 |  |
+| `WR.base.default` | 2M rows x 5 columns, `append_rows(rows)`, default | 33.3 | 1099 | 22.7 | 33.0 | 55.8 | 1683 | 30.5 | 30.2 |  |
+| `WR.base.snappy` | the same, like (snappy) | 36.7 | 1099 | 31.9 | 29.9 | 59.2 | 1683 | 40.8 | 28.4 |  |
+| `WR.base.default.t0` | the same, default, `threads: 0` | 125 | 1099 | 86.0 | 8.8 | 163 | 1683 | 106 | 10.3 |  |
+| `WC.base.default` | the same data, `append_batch(columns)` of 65,536 rows, default | 34.0 | 865 | 22.7 | 25.5 | 47.8 | 1296 | 30.6 | 27.1 |  |
+| `WA.base.default` | the same data, `rows.each { |row| w << row }`, default | 110 | 1099 | 22.7 | 10.0 | 132 | 1683 | 30.4 | 12.7 |  |
+| `WH.base.sym.default` | the same data as Hash rows (Symbol keys), `append_rows(hashes)`, default | 99.7 | 1293 | 22.7 | 13.0 | 131 | 2165 | 30.0 | 16.6 | (1) |
+| `WS.base.default` | the same rows built inside the clock, `w << row(i)`, default | 275 | 1431 | 22.9 | 5.2 | 317 | 2324 | 30.6 | 7.3 | (2) |
+| `WI.base.file.default` | `append_rows(rows)` to a `File`, default | 33.3 | 1108 | 22.8 | 33.3 | 55.2 | 1683 | 30.4 | 30.5 |  |
+| `WI.base.stringio.default` | `append_rows(rows)` to a `StringIO`, default | 33.7 | 1116 | 22.8 | 33.2 | 53.7 | 1707 | 30.6 | 31.8 |  |
+| `WR.pay500k.default` | 500k payments (int64, int32, string, decimal(12,2), string, timestamp), `append_rows`, default | 52.4 | 484 | 4.68 | 9.2 | 69.2 | 868 | 6.26 | 12.5 |  |
+| `WR.pay500k.snappy` | the same, like (snappy) | 54.9 | 484 | 11.9 | 8.8 | 69.6 | 868 | 14.7 | 12.5 |  |
+| `WR.pay500k.snappy.bd3` | the same, like, under bigdecimal 3.3.1 | 63.6 | 494 | 11.9 | 7.8 | 89.4 | 898 | 14.6 | 10.0 |  |
+| `WC.pay500k.default` | the payments, `append_batch(columns)`, default | 43.8 | 413 | 4.76 | 9.4 | 63.4 | 732 | 6.29 | 11.5 |  |
+| `WA.pay500k.default` | the payments, `w << row`, default | 74.5 | 484 | 4.73 | 6.5 | 88.4 | 868 | 6.30 | 9.8 |  |
+| `WH.pay500k.sym.default` | the payments as Hash rows, default | 97.0 | 535 | 4.76 | 5.5 | 78.0 | 1002 | 6.15 | 12.8 | (1) |
+| `WR.payrails.default` | the payments with `ActiveSupport::TimeWithZone` cells, `append_rows`, default | 83.1 | 581 | 4.76 | 7.0 | 97.7 | 1110 | 6.30 | 11.4 | (3) |
+| `WS.pay500k.default` | the payments built inside the clock, `w << row(i)`, default | 242 | 709 | 4.76 | 2.9 | 410 | 1208 | 6.26 | 2.9 | (2) |
+| `WR.numeric.default` | 2M rows x 3 numeric columns, `append_rows`, default | 10.3 | 662 | 8.64 | 64.1 | 16.4 | 891 | 12.0 | 54.5 |  |
+| `WC.numeric.default` | the same, `append_batch(columns)`, default | 11.1 | 400 | 8.62 | 35.9 | 13.0 | 547 | 12.1 | 42.2 |  |
+| `WT.numeric.default` | the same as `Parket::Buffer` columns, `append_batch(buffers)`, default | 9.14 | 400 | 8.67 | 43.8 | 11.5 | 547 | 12.0 | 47.6 | (4) |
+| `WT.numeric20m.default` | 20M rows x 3 numeric columns as buffers, default | 86.0 | 3861 | 83.3 | 44.9 | 105 | 5145 | 110 | 48.8 | (4) |
+| `WT.temporal.default` | 2M rows of two timestamps and a date as buffers, default | 3.32 | 954 | 2.92 | 287 | 5.55 | 1458 | 5.16 | 263 | (4) |
+| `WR.strhigh.default` | 2M distinct strings, `append_rows`, default | 17.7 | 641 | 9.49 | 36.2 | 26.9 | 849 | 13.5 | 31.6 |  |
+| `WR.strlow.default` | 2M strings of five values, `append_rows`, default | 11.1 | 574 | 5.32 | 51.6 | 13.7 | 800 | 6.16 | 58.4 |  |
+| `WR.strmid.default` | 2M strings of 20,000 values, `append_rows`, default | 48.4 | 722 | 9.14 | 14.9 | 137 | 1080 | 13.8 | 7.9 |  |
+| `WR.wide.default` | 50k rows x 200 int64 columns, `append_rows`, default | 23.6 | 814 | 6.08 | 34.5 | 49.2 | 1346 | 10.2 | 27.4 |  |
+| `WC.wide.default` | the same, `append_batch(columns)`, default | 17.1 | 813 | 6.08 | 47.4 | 26.3 | 1314 | 10.3 | 50.0 |  |
+| `WR.fatrow.default` | 50k rows with a 4 KiB string, `append_rows`, default | 221 | 583 | 82.8 | 2.6 | 262 | 807 | 105 | 3.1 | (5) |
+| `WR.fatrow.snappy` | the same, like (snappy) | 380 | 583 | 376 | 1.5 | 461 | 807 | 460 | 1.7 | (5) |
+| `WR.str1k.default` | 100k strings of 1 KiB, `append_rows`, default | 120 | 312 | 84.0 | 2.6 | 153 | 431 | 108 | 2.8 | (5) |
+| `WR.blob.default` | 1,000 binaries of 100 KiB, `append_rows`, default | 114 | 283 | 77.8 | 2.5 | 138 | 413 | 98.3 | 3.0 | (5) |
+| `WR.blob.snappy` | the same, like (snappy) | 200 | 283 | 200 | 1.4 | 249 | 413 | 249 | 1.7 | (5) |
+| `WR.basenull20.default` | the 2M x 5 rows with 20% nulls, `append_rows`, default | 78.4 | 1132 | 33.6 | 14.4 | 134 | 1886 | 39.6 | 14.0 |  |
+| `WF.tiny.default` | a 100-row file, `append_rows`, default (per file) | 0.124 | 1.57 | 0.069 | 12.7 | 0.085 | 0.433 | 0.041 | 5.1 |  |
+| `WF.pay20k.default` | a 20,000-row file of payments, `append_rows`, default | 2.29 | 21.6 | 0.354 | 9.4 | 2.98 | 33.0 | 0.493 | 11.1 |  |
 
 1. parquet-ruby takes no Hash rows; it is handed
    `hashes.lazy.map(&:values)`. Not like for like.
@@ -2434,12 +2435,12 @@ reading of parket's rules, written without looking at parket's file: all
 | base | 2,767,160 | 26,723,159 | 0.104 | 26,678,563 | 2,767,160 | `WR.base.default`, `WR.base.snappy` |
 | pay500k | 3,939,972 | 9,740,596 | 0.404 | 9,759,492 | 3,939,972 | `WR.pay500k.default`, `WR.pay500k.snappy` |
 | numeric | 1,943,161 | 16,661,583 | 0.117 | 16,631,842 | 1,943,161 | `WR.numeric.default`, `WR.numeric.snappy` |
-| strhigh | 812,659 | 10,013,134 / 10,013,103 | 0.081 / 0.081 | 10,004,384 | 812,659 | `WR.strhigh.default`, `WR.strhigh.snappy` |
+| strhigh | 812,659 | 10,013,392 / 10,013,103 | 0.081 / 0.081 | 10,004,384 | 812,659 | `WR.strhigh.default`, `WR.strhigh.snappy` |
 | strmid | 4,636,932 | 3,867,689 | 1.199 | 3,861,308 | 4,636,932 | `WR.strmid.default`, `WR.strmid.snappy` |
 | strlow | 11,848 | 47,643 | 0.249 | 42,458 | 11,848 | `WR.strlow.default`, `WR.strlow.snappy` |
-| drift | 951,863 | 9,934,773 | 0.096 | 9,927,771 | 951,863 | `WR.drift.default`, `WR.drift.snappy` |
+| drift | 951,863 | 9,934,801 / 9,934,773 | 0.096 / 0.096 | 9,927,771 | 951,863 | `WR.drift.default`, `WR.drift.snappy` |
 | wide | 106,453 | 57,636,951 | 0.002 | 57,611,245 | 106,453 | `WR.wide.default`, `WR.wide.snappy` |
-| fatrow | 77,918,492 | 157,693,086 | 0.494 | 157,700,277 | 77,918,492 | `WR.fatrow.default`, `WR.fatrow.snappy` |
+| fatrow | 77,918,492 | 157,693,086 / 157,662,093 | 0.494 / 0.494 | 157,700,277 | 77,918,492 | `WR.fatrow.default`, `WR.fatrow.snappy` |
 | str1k | 40,084,791 | 77,840,031 | 0.515 | 77,834,230 | 40,084,791 | `WR.str1k.default`, `WR.str1k.snappy` |
 | blob | 39,939,682 | 80,367,180 | 0.497 | 80,473,926 | 39,939,682 | `WR.blob.default`, `WR.blob.snappy` |
 | basenull20 | 7,301,305 | 24,911,651 | 0.293 | 24,866,496 | 7,301,305 | `WR.basenull20.default`, `WR.basenull20.snappy` |
@@ -2456,10 +2457,10 @@ once. `row_group_rows:` is the option for such a column.
 
 | case | what | arm64-darwin t0 | arm64-darwin t1 | arm64-darwin t4 | arm64-darwin t8 | x86_64-linux t0 | x86_64-linux t1 | x86_64-linux t4 | x86_64-linux t8 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `WP.WR.base.default.t{0,1,4,8}` | 2M x 5 rows, `append_rows`, default | 187 (120) | 132 (120) | 61.8 (32.1) | 61.7 (18.6) | 164 (106) | 113 (106) | 56.3 (30.7) | 56.5 (17.3) |
-| `WP.WR.base.snappy.t{0,1,4,8}` | the same, like (snappy) | 193 (130) | 137 (129) | 72.8 (56.3) | 71.5 (54.9) | 154 (105) | 106 (104) | 59.7 (40.7) | 59.0 (41.3) |
-| `WP.WC.base.default.t{0,1,4,8}` | the same data, `append_batch(columns)`, default | 185 (119) | 132 (119) | 61.7 (32.4) | 61.6 (18.8) | 155 (106) | 117 (106) | 46.6 (30.3) | 47.8 (17.7) |
-| `WT.numeric20m.default{.t0,,.t8}` | 20M x 3 numeric rows as buffers, default | 434 (412) | - | 117 (113) | 65.1 (61.0) | 410 (411) | - | 104 (110) | 57.5 (59.0) |
+| `WP.WR.base.default.t{0,1,4,8}` | 2M x 5 rows, `append_rows`, default | 124 (85.4) | 93.5 (85.2) | 33.4 (22.8) | 33.4 (13.3) | 165 (106) | 115 (106) | 56.0 (30.0) | 55.7 (17.3) |
+| `WP.WR.base.snappy.t{0,1,4,8}` | the same, like (snappy) | 124 (87.3) | 93.9 (87.9) | 36.5 (31.9) | 36.7 (31.9) | 153 (105) | 107 (104) | 59.0 (41.3) | 59.8 (40.1) |
+| `WP.WC.base.default.t{0,1,4,8}` | the same data, `append_batch(columns)`, default | 124 (85.8) | 93.2 (86.0) | 33.7 (22.8) | 33.6 (13.3) | 154 (107) | 113 (106) | 48.9 (30.7) | 48.1 (17.6) |
+| `WT.numeric20m.default{.t0,,.t8}` | 20M x 3 numeric rows as buffers, default | 336 (320) | - | 86.0 (83.3) | 48.8 (47.9) | 414 (412) | - | 105 (110) | 57.4 (58.9) |
 
 Rows and columns stop gaining at four threads, because one thread, the
 caller's, converts: at four the encoders already keep up with it.
@@ -2471,27 +2472,27 @@ to a process that only runs the loop, in MB.
 
 | case | platform | parket | the Ruby loop alone | serial floor | parket / (loop + serial floor) | parquet-ruby | pq/parket | RSS the write adds to the loop: parket | parquet-ruby told nothing | parquet-ruby at `flush_threshold: 8 MiB` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `WS.base.default` | arm64-darwin | 498 | 343 | 122 | 1.1 | 2243 | 4.5 | 11.5 | 150.3 | 37.4 |
-| `WS.base.default` | x86_64-linux | 324 | 215 | 106 | 1.0 | 2288 | 7.1 | 12.6 | 160.2 | 38.8 |
-| `WS.pay500k.default` | arm64-darwin | 414 | 291 | 25.8 | 1.3 | 1207 | 2.9 | 9.5 | 171.2 | 29.5 |
-| `WS.pay500k.default` | x86_64-linux | 399 | 255 | 21.6 | 1.4 | 1205 | 3.0 | 7.9 | 122.8 | 25.9 |
+| `WS.base.default` | arm64-darwin | 275 | 179 | 86.1 | 1.0 | 1431 | 5.2 | 10.0 | 150.4 | 37.6 |
+| `WS.base.default` | x86_64-linux | 317 | 209 | 106 | 1.0 | 2324 | 7.3 | 12.9 | 157.0 | 38.7 |
+| `WS.pay500k.default` | arm64-darwin | 242 | 174 | 16.8 | 1.3 | 709 | 2.9 | 8.1 | 172.1 | 30.4 |
+| `WS.pay500k.default` | x86_64-linux | 410 | 261 | 21.7 | 1.4 | 1208 | 2.9 | 7.9 | 122.7 | 26.0 |
 
 **Beside a Ruby thread that never yields** (medians): what the write
 takes there and alone, and how long the other thread was kept from
 running. A time slice, the longest that Ruby code keeps a thread that
-wants to run waiting, measured 111 to 120 ms on arm64-darwin and 100 to
-105 ms on x86_64-linux in the same probes.
+wants to run waiting, measured 120 ms on arm64-darwin and 100 to 105 ms
+on x86_64-linux in the same probes.
 
 | case | what | platform | parket beside it | parket alone | parquet-ruby beside it | the other thread lost (median of 5 writes) | parket's conversion alone |
 |---|---|---|---:|---:|---:|---:|---:|
-| `WB.WR.pay500k.default` | 500k payments, `append_rows`, default | arm64-darwin | 94.3 | 96.1 | 1610 | 120 | 88.4 |
-| `WB.WR.pay500k.default` | 500k payments, `append_rows`, default | x86_64-linux | 70.3 | 70.6 | 1677 | 98.4 | 69.0 |
-| `WB.WC.base.default` | 2M x 5, `append_batch(columns)`, default | arm64-darwin | 62.1 | 63.8 | 2710 | 60.7 | 57.8 |
-| `WB.WC.base.default` | 2M x 5, `append_batch(columns)`, default | x86_64-linux | 49.9 | 49.6 | 2430 | 55.6 | 41.5 |
-| `WB.WT.numeric20m.default` | 20M x 3 as buffers in one `append_batch` (381 MiB: runs with the GVL released) | arm64-darwin | 235 | 118 | 9445 | 11.9 | 13.8 |
-| `WB.WT.numeric20m.default` | 20M x 3 as buffers in one `append_batch` (381 MiB: runs with the GVL released) | x86_64-linux | 211 | 107 | 8158 | 3.24 | 30.7 |
-| `WB.WT.numeric20m.b64k.default` | the same buffers in batches of 65,536 rows (1.25 MiB each: the GVL is held) | arm64-darwin | 1652 | 119 | 9445 | 106 | 14.4 |
-| `WB.WT.numeric20m.b64k.default` | the same buffers in batches of 65,536 rows (1.25 MiB each: the GVL is held) | x86_64-linux | 1120 | 107 | 8158 | 112 | 32.0 |
+| `WB.WR.pay500k.default` | 500k payments, `append_rows`, default | arm64-darwin | 54.4 | 54.8 | 968 | 61.0 | 51.8 |
+| `WB.WR.pay500k.default` | 500k payments, `append_rows`, default | x86_64-linux | 70.2 | 70.8 | 1685 | 97.2 | 67.9 |
+| `WB.WC.base.default` | 2M x 5, `append_batch(columns)`, default | arm64-darwin | 35.1 | 34.7 | 1701 | 39.1 | 32.4 |
+| `WB.WC.base.default` | 2M x 5, `append_batch(columns)`, default | x86_64-linux | 50.5 | 50.9 | 2480 | 52.0 | 43.8 |
+| `WB.WT.numeric20m.default` | 20M x 3 as buffers in one `append_batch` (381 MiB: runs with the GVL released) | arm64-darwin | 206 | 88.4 | 6989 | 8.34 | 11.1 |
+| `WB.WT.numeric20m.default` | 20M x 3 as buffers in one `append_batch` (381 MiB: runs with the GVL released) | x86_64-linux | 213 | 109 | 8131 | 7.13 | 30.0 |
+| `WB.WT.numeric20m.b64k.default` | the same buffers in batches of 65,536 rows (1.25 MiB each: the GVL is held) | arm64-darwin | 1321 | 87.4 | 6989 | 77.4 | 11.7 |
+| `WB.WT.numeric20m.b64k.default` | the same buffers in batches of 65,536 rows (1.25 MiB each: the GVL is held) | x86_64-linux | 1118 | 107 | 8131 | 115 | 31.3 |
 
 An append of rows or columns costs the other thread about its own
 conversion, a time slice at the most. Buffers of 32 MiB or more in one
@@ -2504,21 +2505,21 @@ off, in nanoseconds per row.
 
 | case | call | rows | arm64-darwin | x86_64-linux |
 |---|---|---:|---:|---:|
-| `WR.base.conv` | `append_rows(rows)`, 2M x 5 | 2,000,000 | 30.2 | 25.6 |
-| `WC.base.conv` | `append_batch(columns)`, 2M x 5 | 2,000,000 | 28.9 | 20.7 |
-| `WA.base.conv` | `w << row`, 2M x 5 | 2,000,000 | 81.7 | 61.8 |
-| `WH.base.sym.conv` | `append_rows(hashes)`, 2M x 5 | 2,000,000 | 79.0 | 64.6 |
-| `WR.pay500k.conv` | `append_rows(rows)`, payments | 500,000 | 176.8 | 138.0 |
-| `WR.pay500k.conv.bd3` | the same under bigdecimal 3.3.1 | 500,000 | 196.6 | 166.7 |
-| `WA.pay500k.conv` | `w << row`, payments | 500,000 | 242.1 | 172.0 |
-| `WR.payrails.conv` | `append_rows(rows)`, payments with TimeWithZone | 500,000 | 253.3 | 193.5 |
-| `WR.wide.conv` | `append_rows(rows)`, 50k x 200 | 50,000 | 800.5 | 990.3 |
-| `WT.numeric20m.conv` | `append_batch(buffers)`, 20M x 3 | 20,000,000 | 0.7 | 1.5 |
+| `WR.base.conv` | `append_rows(rows)`, 2M x 5 | 2,000,000 | 16.0 | 25.4 |
+| `WC.base.conv` | `append_batch(columns)`, 2M x 5 | 2,000,000 | 16.2 | 21.9 |
+| `WA.base.conv` | `w << row`, 2M x 5 | 2,000,000 | 54.6 | 62.1 |
+| `WH.base.sym.conv` | `append_rows(hashes)`, 2M x 5 | 2,000,000 | 49.0 | 64.0 |
+| `WR.pay500k.conv` | `append_rows(rows)`, payments | 500,000 | 103.6 | 135.7 |
+| `WR.pay500k.conv.bd3` | the same under bigdecimal 3.3.1 | 500,000 | 120.3 | 166.7 |
+| `WA.pay500k.conv` | `w << row`, payments | 500,000 | 152.4 | 169.9 |
+| `WR.payrails.conv` | `append_rows(rows)`, payments with TimeWithZone | 500,000 | 164.3 | 194.1 |
+| `WR.wide.conv` | `append_rows(rows)`, 50k x 200 | 50,000 | 460.8 | 1014.3 |
+| `WT.numeric20m.conv` | `append_batch(buffers)`, 20M x 3 | 20,000,000 | 0.6 | 1.5 |
 
 Reproducing it:
 
 ```sh
-bundle exec rake bench:write                 # the 38 headline cases: about 13 minutes
+bundle exec rake bench:write                 # the 38 headline cases: 9 to 13 minutes
 bundle exec rake bench:write:full            # all 343 write cases: 1.5 to 2 hours
 BENCH_ARGS="--only 'WR.base.*,WC.base.*' --rounds 2" bundle exec rake bench:write:full
 BENCH_ARGS="--rounds 1 --reps 1 --warmup 0 --own-layout" bundle exec rake bench:write:full
