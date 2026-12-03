@@ -7,7 +7,7 @@ use std::{
     mem, process,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -35,6 +35,7 @@ use crate::{
     pages::{Group, Metered, LOOK_WORK},
     plan::{group_rows, Cut, Sample, ScanPlan, Task},
     reader::Opened,
+    source::CLOSED_READ,
 };
 
 pub(crate) fn init(_ruby: &Ruby, module: &RModule) -> Result<(), Error> {
@@ -465,8 +466,9 @@ impl BatchSource {
 
     /// Ends the scan and waits, within limits, until its threads have
     /// let go of the file; see `Shared::leave`. For the end of a scan
-    /// that is running; the GC drops the source of an abandoned one
-    /// instead, which stops the threads without waiting for them.
+    /// that is running. The threads of an abandoned one are stopped by
+    /// the close of its reader, which waits for them likewise (`Scans`),
+    /// or by the GC when it drops the source, which does not wait.
     pub(crate) fn shutdown(&self, ruby: &Ruby) {
         if let BatchSource::Threaded(threaded) = self {
             threaded.shared.leave(ruby);
@@ -1200,6 +1202,13 @@ impl Threaded {
             hold: Duration::from_micros(HOLD_MICROS.load(Ordering::Relaxed)),
             pid: process::id(),
         });
+        // Before there is a thread: a reader that is closed from here on
+        // finds this scan and stops it. One that was closed already has
+        // nothing to decode, on a thread or anywhere else, and the scan
+        // says so at its first look.
+        if !opened.scans.enlist(&shared) {
+            return None;
+        }
         // A worker builds its readers on its own stack, and decodes and
         // frees what they produce there, so its stack is sized up front
         // for the deepest column of the file.
@@ -1393,6 +1402,155 @@ impl Drop for Threaded {
     }
 }
 
+/// The scans of one open file that decode on threads and may not be over
+/// yet: what `Reader#close` stops.
+///
+/// A scan that was abandoned half-read, an Enumerator that was asked for
+/// a few rows and then dropped, is over for nobody: its threads are
+/// parked on batches that will not be taken, until the GC frees its
+/// cursor. That may be never, for all a program can tell: the collector
+/// scans the machine stack conservatively, and a stale copy of a
+/// reference there keeps a cursor alive round after round. So a reader
+/// that is closed does not leave them to the collector.
+///
+/// The lock is taken with the GVL held, and never held while it is let
+/// go of. So no thread holds it when a process forks, and the child may
+/// take it, which it may not do with the lock of a `Shared`.
+#[derive(Default)]
+pub(crate) struct Scans(Mutex<Roll>);
+
+#[derive(Default)]
+struct Roll {
+    /// One for every scan that started threads, in no order. Weak: what
+    /// a scan holds is given back when its cursor lets go of it and its
+    /// threads have ended, whatever is on this list. The entries of
+    /// scans that are gone are taken off when the next one is added.
+    open: Vec<Weak<Shared>>,
+    /// Set by `stop`: the file is closed, and no scan of it starts a
+    /// thread from here on.
+    stopped: bool,
+}
+
+impl Scans {
+    fn lock(&self) -> MutexGuard<'_, Roll> {
+        // The list is a vector that is pushed to and taken whole, so a
+        // poisoned lock still guards a list.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts a scan on the list. `false` if the file was closed already.
+    fn enlist(&self, shared: &Arc<Shared>) -> bool {
+        let mut roll = self.lock();
+        if roll.stopped {
+            return false;
+        }
+        roll.open.retain(|scan| scan.strong_count() > 0);
+        roll.open.push(Arc::downgrade(shared));
+        true
+    }
+
+    /// Stops every scan on the list, as freeing its cursor does: its
+    /// threads stop at their next batch, and what they had ready is
+    /// dropped. Returns the scans whose threads have yet to go, for
+    /// `Stopped::leave` to wait for. Calls no Ruby, and waits for nothing.
+    ///
+    /// The caller has set `Opened::closed` by now. A scan that is under
+    /// way, on another Ruby thread or around the block that is closing
+    /// its reader, finds its threads stopped as it finds them when they
+    /// have nothing left to decode, and must then find the reader closed
+    /// as well: see `Cursor::run`.
+    pub(crate) fn stop(&self) -> Stopped {
+        let open = {
+            let mut roll = self.lock();
+            roll.stopped = true;
+            mem::take(&mut roll.open)
+        };
+        let mut stopped = Vec::new();
+        for scan in open {
+            let Some(shared) = scan.upgrade() else {
+                continue;
+            };
+            // Before its lock is touched: the threads of a scan that was
+            // started by a process this one was forked from do not exist
+            // here, and one of them may have held the lock.
+            if shared.at_home() {
+                shared.cancel();
+                stopped.push(shared);
+            }
+        }
+        Stopped(stopped)
+    }
+}
+
+/// The scans that a close has stopped, for as long as it waits for their
+/// threads.
+#[derive(Default)]
+pub(crate) struct Stopped(Vec<Arc<Shared>>);
+
+impl Stopped {
+    /// Whether there is no scan to wait for.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Waits for the threads of every scan to let go of the file and be
+    /// gone, as the end of one scan waits for its own, and within the
+    /// same limits; see `Shared::leave`. The limits are on the whole
+    /// wait and not on that for each scan.
+    ///
+    /// No Ruby code runs here. A reader is closed from an `ensure`, from
+    /// a handler of a signal and while the process exits, by a frame
+    /// that may itself be inside a scan.
+    pub(crate) fn leave(&self, ruby: &Ruby) {
+        // As in `Shared::leave`: an interrupt that a scan was signalled
+        // and never waited for is not to end this wait before it began.
+        for shared in &self.0 {
+            shared.lock().interrupted = false;
+        }
+        if self.gone(Instant::now() + hold(), false) {
+            return;
+        }
+        let leaving = LeavingAll {
+            stopped: self,
+            until: Instant::now() + LEAVE_WAIT,
+        };
+        // A wait that Ruby does not make is not asked for again. It
+        // makes none while it has something noted down for the thread,
+        // and takes the note off only when it looks at the interrupts,
+        // which runs Ruby code. The threads were told to stop, and each
+        // takes itself off the books when it has: all that is lost is
+        // that the close does not see it happen.
+        gvl::without_gvl_or_interrupts(ruby, &leaving);
+    }
+
+    /// As `Shared::gone`, for all the scans, one after the other.
+    fn gone(&self, until: Instant, interruptible: bool) -> bool {
+        self.0
+            .iter()
+            .all(|shared| shared.gone(until, interruptible))
+    }
+}
+
+/// The wait for the threads of all the scans a close has stopped.
+struct LeavingAll<'a> {
+    stopped: &'a Stopped,
+    until: Instant,
+}
+
+impl Blocking for LeavingAll<'_> {
+    fn block(&self) {
+        self.stopped.gone(self.until, true);
+    }
+
+    fn unblock(&self) {
+        // All of them: the wait is with one at a time, and moves on to
+        // the next when the threads of that one are gone.
+        for shared in &self.stopped.0 {
+            shared.unblock();
+        }
+    }
+}
+
 /// A decode thread. It is never joined and never touches Ruby: all it
 /// holds is Rust memory, which it gives back when the scan is cancelled
 /// or runs out of tasks.
@@ -1521,12 +1679,18 @@ const SHORT_READ: &str = "failed to fill whole buffer";
 
 /// An error arrow-rs wrapped from elsewhere. The ones that matter are the
 /// failed reads from `Source`, which should raise what the same failure
-/// raises at open. `io::Error` prints an OS failure as
+/// raises at open, and its reads of a file that was closed meanwhile.
+/// `io::Error` prints an OS failure as
 /// "<description> (os error <errno>)", which is enough to find the `Errno`
 /// class again.
 fn external_error(message: &str) -> ScanError {
     if message == SHORT_READ {
         return ScanError::Format(format!("truncated file: {message}"));
+    }
+    // A read of a file that `Reader#close` has closed; see
+    // `source::ClosedRead`.
+    if message == CLOSED_READ {
+        return ScanError::Closed;
     }
     let errno = message
         .strip_suffix(')')

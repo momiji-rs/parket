@@ -830,6 +830,69 @@ class ControlFlowTest < Minitest::Test
     end
   end
 
+  # ARGV: readme.parquet and a thread count. A scan is left through a
+  # continuation that was captured before it began, from the block of its
+  # fourth row: nothing unwinds its frames, so it is as abandoned as an
+  # Enumerator that is dropped, with its decode threads parked. The
+  # reader is closed, which stops them. Then a continuation captured in
+  # that block brings the frames back: the scan yields what is left of
+  # the batch it had in hand, finds its reader closed, and ends as any
+  # scan of a closed reader does.
+  CLOSED_BEHIND = <<~'RUBY'
+    require "continuation"
+    require "parket"
+
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+    def workers = Parket.__send__(:_live_workers)
+
+    reader = Parket.open(ARGV[0], threads: Integer(ARGV[1]))
+    $ids = []
+    $phase = :scan
+    callcc { |continuation| $out = continuation }
+    case $phase
+    when :scan
+      begin
+        reader.each_row(columns: ["id"]) do |row|
+          $ids << row["id"]
+          next unless row["id"] == 3
+
+          callcc { |continuation| $back = continuation }
+          if $phase == :scan
+            $phase = :left
+            $out.call
+          end
+        end
+        puts "the scan returned"
+      rescue Parket::Error, RuntimeError => e
+        puts "#{e.class}: #{e.message}"
+      end
+    when :left
+      $phase = :back
+      puts "left the scan: #{workers} threads"
+      reader.close
+      puts "closed: #{workers} threads"
+      $back.call
+    end
+    puts "#{$ids.size} blocks, the last for id #{$ids.last}"
+  RUBY
+
+  def test_continuation_brings_back_a_scan_whose_reader_was_closed_behind_it
+    # As for the scans that waited, above.
+    guard = "/usr/lib/libgmalloc.dylib"
+    env = File.exist?(guard) ? { "DYLD_INSERT_LIBRARIES" => guard } : {}
+    [0, 2].each do |threads|
+      output, status = run_ruby_within(180, CLOSED_BEHIND, fixture("gen", "readme.parquet"), threads, env:)
+
+      assert_predicate status, :success?, "threads: #{threads}: #{status.inspect} #{output}"
+      assert_equal <<~TEXT, output.lines.grep_v(/\AGuardMalloc/).join, "threads: #{threads}"
+        left the scan: #{threads} threads
+        closed: 0 threads
+        Parket::ClosedError: reader is closed
+        250 blocks, the last for id 249
+      TEXT
+    end
+  end
+
   # --- what a finished scan holds on to --------------------------------
 
   # The descriptors this process has open. With the GC off, so that only
@@ -1008,8 +1071,11 @@ class ControlFlowTest < Minitest::Test
   # this script's alone.
   #
   # Each abandoned scan was started on two decode threads, and with no
-  # read-ahead both are parked with a batch nobody will take: they have
-  # to go when the GC frees the scan, and nothing else tells them to.
+  # read-ahead both are parked with a batch nobody will take. While the
+  # reader is open, they have to go when the GC frees the scan, and
+  # nothing else tells them to. Closing the reader tells them, and they
+  # are gone with the GC still off: the scans themselves, which are
+  # memory by then, are the collector's.
   # The scans are abandoned on a thread that has ended by the time the GC
   # runs, so that no stale slot of its stack can pass for a reference.
   ABANDONED = <<~'RUBY'
@@ -1033,12 +1099,19 @@ class ControlFlowTest < Minitest::Test
       end
     end.join
     puts "#{workers} threads for 200 abandoned scans"
+    if ARGV[1] == "close"
+      reader.close
+      deadline = now + 30
+      sleep 0.01 until workers.zero? || now > deadline
+      puts "#{workers} threads after the close, with #{ObjectSpace.each_object(Parket.const_get(:Cursor)).count} scans"
+    end
     GC.enable
-    reader.close if ARGV[1] == "close"
 
     deadline = now + 30
-    until workers.zero? || now > deadline
+    loop do
       GC.start
+      break if workers.zero? || now > deadline
+
       sleep 0.01
     end
     puts "#{workers} threads after the GC"
@@ -1058,12 +1131,13 @@ class ControlFlowTest < Minitest::Test
     TEXT
   end
 
-  def test_decode_threads_of_enumerators_abandoned_before_their_reader_closed_are_stopped
+  def test_decode_threads_of_enumerators_abandoned_before_their_reader_closed_are_stopped_by_the_close
     output, status = run_ruby(ABANDONED, fixture("gen", "readme.parquet"), "close")
 
     assert_predicate status, :success?, output
     assert_equal <<~TEXT, output
       400 threads for 200 abandoned scans
+      0 threads after the close, with 200 scans
       0 threads after the GC
       0 scans after the GC
     TEXT

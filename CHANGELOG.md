@@ -3,6 +3,26 @@
 Parket follows [Semantic Versioning](https://semver.org/). Until 1.0 a minor
 release may change the API; the changes are listed here.
 
+## Unreleased
+
+- `Reader#close`, and the block form of `Parket.open`, now end the scans
+  that are still open on the reader. A scan that was abandoned half-read,
+  an Enumerator that was asked for a few rows and then dropped, kept its
+  decode threads and the file's descriptor after the reader was closed,
+  until the garbage collector freed it, and the collector may not for a
+  long time: on x86_64 Linux a scan abandoned on the main thread
+  outlived every collection. `close` stops the threads, waits for them
+  as the end of a scan does (one second at most), and closes the
+  descriptor, also for a scan that decodes on the calling thread. Such a
+  scan still holds its memory until it is collected: the footer, the
+  batch it was in the middle of, and the bytes of a source that is held
+  in memory.
+- A scan that is waiting for its decode threads when another thread
+  closes its reader raises `Parket::ClosedError` at once, and no longer
+  when its next batch arrives. What a scan raises after a close, and
+  where, is as before: an Enumerator yields the rest of the batch it had
+  in hand first.
+
 ## 0.2.1 - 2026-12-01
 
 - `Column#to_buffer` no longer raises `RuntimeError: scan re-entered

@@ -70,6 +70,15 @@ module Parket
     # the reader, closes it when the block exits, and returns the block's
     # value.
     #
+    # Closing the reader (Reader#close) ends the scans that are still open
+    # on it, such as an Enumerator that was read half-way and dropped:
+    # their decode threads are stopped and waited for, for a second at
+    # most, and the file's descriptor is closed, without waiting for the
+    # garbage collector. An Enumerator that is asked again after that
+    # yields the rest of the batch it had in hand and then raises
+    # Parket::ClosedError. A reader that is never closed keeps its file,
+    # and the threads of such scans, until it is garbage collected.
+    #
     # +source+ selects how the file is read:
     #
     # String::  always a path; the bytes are used as given, in any encoding.

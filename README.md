@@ -1599,6 +1599,39 @@ run side by side and inside one another.
 when its reader is closed raises `Parket::ClosedError` at its next batch
 of rows, which for `each_row` can be some rows later.
 
+`close` also ends the scans that are still open on the reader. An
+Enumerator that was asked for a few rows and then dropped is such a
+scan: it never gets to its end, and until the reader is closed it keeps
+the file open and its decode threads parked. `close` stops those threads
+and closes the file's descriptor, whatever still refers to the
+Enumerator; neither waits for the garbage collector. Asked again, the
+Enumerator yields what is left of the batch it had in hand and then
+raises:
+
+```ruby
+reader = Parket.open("t.parquet")
+rows = reader.each_row(columns: %w[id])
+rows.next                                       # => {"id" => 0}
+reader.close
+249.times { rows.next }                         # the rest of a row group of 250
+begin
+  rows.next
+rescue Parket::ClosedError => e
+  e.message                                     # => "reader is closed"
+end
+```
+
+`close` waits for the threads it stopped, as the end of a scan waits for
+its own: a few milliseconds with the GVL held, then with the GVL
+released, for one second at most. A thread that is held up for longer,
+in a read from a device that does not answer, ends when that read
+returns, and the descriptor is closed then. The wait depends on nothing
+that a Ruby thread does, so `close` can be called from the block of a
+scan, from another thread while a scan is under way, from a signal
+handler and from `at_exit`. What an abandoned scan keeps until it is
+garbage collected is memory: the footer, the batch it was in the middle
+of, and the bytes of a source that is held in memory.
+
 ## Threads and the GVL
 
 `threads:` is the most decode threads a scan on the reader starts. `nil`
@@ -1633,7 +1666,9 @@ whatever the count. What the threads do:
   about 8 MiB per decode thread and 64 MiB in all. That memory is outside
   Ruby's heap.
 - An Enumerator that is abandoned half-read keeps its threads and what
-  they have decoded until it is garbage collected.
+  they have decoded until its reader is closed, which stops them; see
+  [Input sources](#input-sources). On a reader that is never closed it
+  keeps them until it is garbage collected.
 
 What happens to the other Ruby threads of the process:
 
@@ -1921,6 +1956,17 @@ Known limitations, stated plainly:
 - **A schema nested deeper than 64 levels is refused at open** with
   `Parket::UnsupportedError`, flat columns of that file included. A
   top-level column is one level and each group around a column adds one.
+- **A scan that is dropped half-read is ended by `close`, not by being
+  dropped.** On a reader that stays open, an Enumerator that was read
+  half-way keeps the decode threads of its scan, and up to 64 MiB that
+  they decoded ahead, until the garbage collector frees it, and nothing
+  says when that is: on x86_64 Linux a scan abandoned on the main thread
+  was seen to outlive one full collection after another, kept by a stale
+  reference in the machine stack. `close`, and the block form of
+  `Parket.open`, stop the threads and close the descriptor at once, and
+  leave the collector the footer and the batch the scan had in hand. A
+  decode thread that is held up in a read for more than a second
+  outlasts the `close` that stopped it, until the read returns.
 - **Windows is not supported.** Big-endian targets are not either.
 - **Where the suite runs** is listed under [Status](#status): Linux x86_64
   and arm64 with glibc, Alpine x86_64, macOS arm64. On macOS x86_64 and musl

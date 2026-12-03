@@ -100,10 +100,13 @@ struct Shape {
 #[derive(TypedData)]
 #[magnus(class = "Parket::Cursor", mark, free_immediately)]
 pub(crate) struct Cursor {
-    /// Keeps the file open while this scan runs, even if the reader is
+    /// The file this scan reads, and what says that its reader was
     /// closed. `finish` gives it up: a scan that is over must not hold a
     /// descriptor, or a whole file in memory, until the GC gets to the
-    /// cursor, which nothing tells the GC to hurry for.
+    /// cursor, which nothing tells the GC to hurry for. A scan that is
+    /// never over, an Enumerator that was dropped half-read, holds no
+    /// descriptor through this once its reader is closed
+    /// (`Reader::close`), and holds the rest for the GC.
     opened: RefCell<Option<Arc<Opened>>>,
     plan: Arc<ScanPlan>,
     pins: Pins,
@@ -426,6 +429,18 @@ impl Cursor {
                     self.wait(ruby)?;
                     continue;
                 }
+                // The reader was closed since the look at the top of the
+                // loop: by a handler of a signal, or by another thread
+                // that got its turn where this one looked at its
+                // interrupts. Closing stops the decode threads and closes
+                // the file, and a source whose threads were stopped has
+                // nothing more to give, exactly as one that got to the
+                // end of the file, while one that reads on this thread
+                // fails at its next read. Neither is the end of this scan
+                // nor a fault of the file.
+                Poll::Done | Poll::Err(_) if self.cut_short() => {
+                    return Err(to_rb(ruby, ScanError::Closed));
+                }
                 // Every task yields the rows its plan has or fails, so a
                 // batch is never left half full; if one is, its rows must
                 // not go missing without a word.
@@ -619,6 +634,18 @@ impl Cursor {
             .is_none_or(|opened| opened.closed.load(Ordering::Acquire))
     }
 
+    /// Whether the reader of a scan that is not over was closed. Unlike
+    /// `closed`, this says nothing of a scan that is over: a frame that a
+    /// continuation brought back to a scan that has ended finds its
+    /// source gone, and is not told that a reader was closed which may
+    /// well be open.
+    fn cut_short(&self) -> bool {
+        self.opened
+            .borrow()
+            .as_ref()
+            .is_some_and(|opened| opened.closed.load(Ordering::Acquire))
+    }
+
     /// Drops the file, the decoder and the last batch now, rather than
     /// whenever the GC gets to the cursor. Runs no Ruby code: the scan
     /// may be on its way out with an exception or a `break`.
@@ -715,8 +742,7 @@ struct Drain {
 
 /// What a `to_buffer` read owns.
 struct Work {
-    /// Keeps the file open while the read runs, as `Cursor::opened` does
-    /// for a scan.
+    /// The file the read is of, as `Cursor::opened` is for a scan.
     opened: Arc<Opened>,
     /// `None` until the read starts.
     source: Option<BatchSource>,
@@ -874,6 +900,15 @@ impl Work {
                 // Returns when there is a batch, when `unblock` has set
                 // `stop`, and at `until`.
                 Poll::Empty => source.block(until),
+                // A reader that another thread closed since the look
+                // above: its close stopped the decode threads, which
+                // reads here as the end of the column, and closed the
+                // file, which fails a read made on this thread. The
+                // column is neither complete nor damaged. The flag is
+                // set before either is done, so it is seen here.
+                Poll::Done | Poll::Err(_) if self.opened.closed.load(Ordering::Acquire) => {
+                    return End::Failed(ScanError::Closed);
+                }
                 Poll::Done => {
                     self.packer.seal();
                     return End::Done;

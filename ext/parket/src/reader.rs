@@ -24,17 +24,23 @@ use crate::{
     buffer, cursor,
     error::{check_stack, guard, guard_on_stack, to_rb, ScanError, STACK_HEADROOM},
     ffi, footer, meta,
+    pipeline::{Scans, Stopped},
     plan::{PlanError, ScanPlan, Selection},
     source::{Source, SourcePath},
 };
 
 /// Everything a scan needs from an open file. Scans hold their own `Arc`,
-/// so `close` cannot pull the file out from under one that is running.
+/// so `close` cannot pull the footer and the plan out from under one that
+/// is running. The descriptor it does take away, from all of them at
+/// once: see `Reader::close`.
 pub(crate) struct Opened {
     pub(crate) source: Source,
     pub(crate) meta: ArrowReaderMetadata,
-    /// Set by `close`; a running scan checks it at each batch boundary.
+    /// Set by `close`; a running scan checks it at each batch boundary,
+    /// and whenever its source has nothing more to give or fails.
     pub(crate) closed: AtomicBool,
+    /// The scans on decode threads that `close` is to stop.
+    pub(crate) scans: Scans,
     /// The decode threads a scan of this file may start; 0 for none.
     pub(crate) threads: usize,
     /// How many containers the most deeply nested column sits in; 0 for a
@@ -114,6 +120,7 @@ impl Opened {
             source,
             meta,
             closed: AtomicBool::new(false),
+            scans: Scans::default(),
             threads,
             nest,
             rows,
@@ -241,6 +248,12 @@ fn varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
 #[magnus(class = "Parket::Reader", free_immediately, size)]
 pub(crate) struct Reader {
     opened: Mutex<Option<Arc<Opened>>>,
+    /// The scans that a `close` has stopped and is waiting for, for the
+    /// length of that wait and empty otherwise. They are kept here and
+    /// not in the frame of the `close`: the wait lets other Ruby threads
+    /// run, and what one of them leaves behind by a fork is this frame,
+    /// which nothing in the child would ever unwind.
+    leaving: Mutex<Stopped>,
     /// Kept outside `Opened` so that `path` still answers after `close`.
     path: Option<SourcePath>,
 }
@@ -270,6 +283,7 @@ impl Reader {
     fn new(opened: Arc<Opened>, path: Option<SourcePath>) -> Self {
         Self {
             opened: Mutex::new(Some(opened)),
+            leaving: Mutex::new(Stopped::default()),
             path,
         }
     }
@@ -333,13 +347,63 @@ impl Reader {
         Ok(opened)
     }
 
-    fn close(&self) {
-        let taken = self.lock().take();
-        if let Some(opened) = taken {
-            opened.closed.store(true, Ordering::Release);
-            // Dropping this `Arc` closes the file, unless a scan still
-            // holds one; then the file closes when that scan ends.
+    /// Closes the reader: every read raises from here on, the scans that
+    /// are still open on it are stopped, and the descriptor is closed.
+    ///
+    /// A scan that was abandoned half-read holds the file, and its decode
+    /// threads if it has any, until the GC frees its cursor, which the GC
+    /// may not do for as long as the process runs. So neither is left to
+    /// it. The decode threads of every scan are told to stop, as freeing
+    /// the cursor tells them (`Scans::stop`), and the descriptor is closed
+    /// where it is, for whoever still holds a copy of the source
+    /// (`Source::close`): the cursor of an abandoned scan, which keeps
+    /// the footer, its plan and the batch it was in the middle of, all of
+    /// them memory. A scan that goes on after this, in the block that
+    /// called `close`, on another thread or from an Enumerator that is
+    /// asked again, yields the rows of the batch it has in hand and then
+    /// raises `ClosedError`, as it always did.
+    ///
+    /// Then the close waits for the threads it stopped to be gone, so
+    /// that "closed" does not mean "about to be": as long as the end of a
+    /// scan waits for its own, with the GVL held for a moment and without
+    /// it for at most `pipeline::LEAVE_WAIT`; see `Stopped::leave`. The
+    /// wait depends on nothing a Ruby thread does, the caller included,
+    /// so it is safe wherever `close` is called from: the block of a scan
+    /// that it stops, another thread, a handler of a signal, an `ensure`
+    /// on the way out of the process. A thread that is held up in a read
+    /// for longer than that ends when the read returns, and the
+    /// descriptor is closed then.
+    ///
+    /// No Ruby code runs here, so no frame of this comes back through a
+    /// continuation, and nothing here needs asking whether it did.
+    fn close(ruby: &Ruby, rb_self: &Self) {
+        let taken = rb_self.lock().take();
+        let Some(opened) = taken else {
+            return;
+        };
+        // In this order. A scan that finds its threads stopped, or a read
+        // refused, has to find the reader closed as well, or it would
+        // take the one for the end of the file and the other for a fault
+        // of it.
+        opened.closed.store(true, Ordering::Release);
+        let stopped = opened.scans.stop();
+        opened.source.close();
+        // The reader's hold on the footer. The wait needs none.
+        drop(opened);
+        if stopped.is_empty() {
+            return;
         }
+        // Nothing else takes this lock: a second `close`, on any thread,
+        // has returned above. Tried all the same, and never waited for.
+        let Ok(mut leaving) = rb_self.leaving.try_lock() else {
+            return;
+        };
+        *leaving = stopped;
+        leaving.leave(ruby);
+        // The reader keeps them for the wait and no longer.
+        let stopped = std::mem::take(&mut *leaving);
+        drop(leaving);
+        drop(stopped);
     }
 
     fn is_closed(&self) -> bool {

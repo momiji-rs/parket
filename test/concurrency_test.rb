@@ -450,20 +450,38 @@ class ConcurrencyTest < Minitest::Test
     end
   end
 
-  # The scanning thread is asleep, waiting 300 ms for its first batch,
-  # when another thread closes the reader. It finds out when it wakes up.
+  # The scanning thread is asleep, waiting for a first batch that is a
+  # minute away, when another thread closes the reader. The close stops
+  # the decode threads, and that wakes the scan: it raises there and
+  # then. (It used to find out when the batch came, which this test
+  # allowed for with batches 300 ms apart.)
   def test_closing_from_another_thread_stops_a_waiting_scan
-    with_tuning(inline_bytes: 0, delay_ms: 300) do
-      reader = Parket.open(fixture("gen", "rg8.parquet"), threads: 2)
-      seen = 0
-      scanner = Thread.new { reader.each_batch(size: 125, columns: ["id"]) { seen += 1 } }
-      scanner.report_on_exception = false
-      Thread.pass until scanner.status == "sleep"
-      reader.close
-      error = assert_raises(Parket::ClosedError) { scanner.value }
+    scans = {
+      "each_batch" => ->(f, seen) { f.each_batch(size: 125, columns: ["id"]) { seen << 1 } },
+      "each_row" => ->(f, seen) { f.each_row(columns: ["id"]) { seen << 1 } },
+      "to_a" => ->(f, _seen) { f.column("id").to_a },
+      "to_buffer" => ->(f, _seen) { f.column("id").to_buffer }
+    }
 
-      assert_equal "reader is closed", error.message
-      assert_equal 0, seen
+    with_tuning(inline_bytes: 0, delay_ms: 60_000) do
+      scans.each do |name, scan|
+        reader = Parket.open(fixture("gen", "rg8.parquet"), threads: 2)
+        seen = []
+        scanner = Thread.new { scan.call(reader, seen) }
+        scanner.report_on_exception = false
+        Thread.pass until scanner.status == "sleep"
+        reader.close
+
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+        sleep 0.001 while scanner.alive? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+
+        refute_predicate scanner, :alive?, "#{name}: still waiting half a minute after its reader was closed"
+        error = assert_raises(Parket::ClosedError, name) { scanner.value }
+        assert_equal "reader is closed", error.message, name
+        assert_empty seen, name
+      ensure
+        scanner&.kill
+      end
     end
   end
 
@@ -497,26 +515,28 @@ class ConcurrencyTest < Minitest::Test
 
   # A count of descriptors that a test compares with has to be taken
   # when no thread of an earlier, abandoned scan is still on its way
-  # out: such a thread closes its descriptor a moment after the GC freed
-  # the scan, and a count taken before that reads one too high. This is
-  # what the tests above count with; see settled_descriptors.
+  # out. The scans of a reader that was closed have none: the close
+  # stopped them (see the tests of closing below). Those of a reader that
+  # was dropped without a close have theirs until the GC frees them, and
+  # such a thread closes the descriptor a moment after that: a count
+  # taken before reads one too high. This is what the tests above count
+  # with; see settled_descriptors.
   def test_a_descriptor_count_waits_for_the_threads_of_abandoned_scans
     with_tuning(inline_bytes: 0, readahead_bytes: 1) do
       50.times do |round|
-        # On a thread of its own, so that nothing is left of the two
-        # Enumerators once it has ended. Abandoned on this thread, a stale
-        # copy of a reference to them can stay in its machine stack, which
-        # the GC scans conservatively: on an x86_64 Linux machine that kept
-        # the scans of every round but the first alive, the count below
-        # waited its two seconds out each time, and so did the loop after
-        # it: 200 seconds for a test that then compared nothing with
-        # nothing.
+        # On a thread of its own, so that nothing is left of the reader
+        # and its two Enumerators once it has ended. Abandoned on this
+        # thread, a stale copy of a reference to them can stay in its
+        # machine stack, which the GC scans conservatively: on an x86_64
+        # Linux machine that kept the scans of every round but the first
+        # alive, the count below waited its two seconds out each time, and
+        # so did the loop after it: 200 seconds for a test that then
+        # compared nothing with nothing.
         Thread.new do
-          Parket.open(fixture("gen", "readme.parquet"), threads: 2) do |f|
-            rows = f.each_row
-            batches = f.each_batch(size: 10)
-            3.times { [rows.next, batches.next] }
-          end
+          f = Parket.open(fixture("gen", "readme.parquet"), threads: 2)
+          rows = f.each_row
+          batches = f.each_batch(size: 10)
+          3.times { [rows.next, batches.next] }
         end.join
         before = settled_descriptors
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
@@ -526,6 +546,487 @@ class ConcurrencyTest < Minitest::Test
       ensure
         GC.enable
       end
+    end
+  end
+
+  # --- closing a reader that still has scans open ----------------------
+
+  def now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  # The live decode threads and the open descriptors of this process.
+  def threads_and_descriptors
+    [Parket.__send__(:_live_workers), Dir.children("/dev/fd").size]
+  end
+
+  # threads_and_descriptors, once they are +expected+ or half a minute
+  # has passed. A close waits for the threads it stopped, but not for
+  # ever, and a machine that is busy enough may take longer over ending
+  # a thread than a close waits: so the tests in this process wait for
+  # the counts and do not take them on the spot. The GC is off while
+  # they do, so it is not the collector they wait for.
+  def settled(expected)
+    deadline = now + 30
+    sleep 0.001 until threads_and_descriptors == expected || now > deadline
+    threads_and_descriptors
+  end
+
+  # The script of the issue this is the fix of, as a test. An Enumerator
+  # that was asked for a few rows and then dropped is a scan that never
+  # ends: its decode threads are parked with batches nobody will take,
+  # and it holds the file. Closing the reader stops the threads and
+  # closes the descriptor, and does not leave either to the collector.
+  #
+  # So the GC is off from before the file is opened until the counts are
+  # taken, and the scans are abandoned on this thread, the main thread
+  # of the run: where a stale copy of a reference to them, somewhere in
+  # the machine stack, kept them alive through one GC after another on
+  # x86_64 Linux.
+  def test_closing_a_reader_stops_the_scans_that_were_abandoned_half_read
+    path = fixture("gen", "readme.parquet")
+    sources = {
+      "a path" => [-> { path }, 1],
+      "bytes in memory" => [-> { StringIO.new(File.binread(path)) }, 0]
+    }
+
+    with_tuning(inline_bytes: 0, readahead_bytes: 1) do
+      sources.each do |name, (source, descriptors)|
+        # With no thread, the calling thread decodes, and the scan holds
+        # the file and nothing else. With two, each of the two scans has
+        # both parked: one with the next batch of the row group that is
+        # being read, the other with the first of the row group after it.
+        { 0 => 0, 2 => 4 }.each do |threads, parked|
+          before = settled_descriptors.then { |open| [Parket.__send__(:_live_workers), open] }
+          held = Parket.open(source.call, threads:) do |f|
+            rows = f.each_row
+            batches = f.each_batch(size: 10)
+            3.times { [rows.next, batches.next] }
+            threads_and_descriptors
+          end
+
+          assert_equal [before[0] + parked, before[1] + descriptors], held, "#{name}, threads: #{threads}, while open"
+          assert_equal before, settled(before), "#{name}, threads: #{threads}, after the close"
+        ensure
+          GC.enable
+        end
+      end
+    end
+  end
+
+  # The same for a reader that is closed by hand, and twice, with scans
+  # of every kind left open on it: of rows and of batches, read through
+  # an Enumerator; of a column; one that a `break` has ended, which left
+  # nothing to stop.
+  def test_closing_by_hand_stops_abandoned_scans_of_every_kind
+    with_tuning(inline_bytes: 0, readahead_bytes: 1) do
+      before = settled_descriptors.then { |open| [Parket.__send__(:_live_workers), open] }
+      reader = Parket.open(fixture("gen", "rg8.parquet"), threads: 4)
+      scans = [reader.each_row, reader.each_row(as: :array, columns: %w[id s]), reader.each_batch(size: 7),
+               reader.each_batch(size: 125, as: :array, columns: ["g"], row_groups: [5, 2]),
+               reader.column("s").to_a.each, reader.each_row(offset: 990)]
+      scans.each(&:next)
+      reader.each_batch(size: 50) { break }
+
+      assert_operator Parket.__send__(:_live_workers), :>, before[0]
+      assert_nil reader.close
+      assert_equal before, settled(before)
+      assert_nil reader.close
+      assert_predicate reader, :closed?
+      assert_equal before, threads_and_descriptors
+    ensure
+      GC.enable
+    end
+  end
+
+  # What an Enumerator does that is asked again after the close is what
+  # it always did: the rows of the batch it was in the middle of are
+  # still its to yield, and the next batch is not. Stopping its threads
+  # changes neither, with threads or without.
+  def test_an_enumerator_asked_again_after_the_close_yields_its_batch_and_raises
+    with_tuning(inline_bytes: 0, readahead_bytes: 1) do
+      [0, 2].each do |threads|
+        reader = Parket.open(fixture("gen", "readme.parquet"), threads:)
+        rows = reader.each_row(as: :array, columns: ["id"])
+        batches = reader.each_batch(size: 10, as: :array, columns: ["id"])
+        unstarted = reader.each_row
+        3.times { [rows.next, batches.next] }
+        reader.close
+
+        # A row group of 250 rows is one batch of a scan of rows.
+        assert_equal (3...250).map { |row| [row] }, Array.new(247) { rows.next }, "threads: #{threads}"
+        [rows, batches, unstarted].each do |scan|
+          error = assert_raises(Parket::ClosedError, "threads: #{threads}") { scan.next }
+          assert_equal "reader is closed", error.message
+          assert_raises(Parket::ClosedError, "threads: #{threads}") { scan.size }
+          # Every run of an Enumerator is a scan of its own, of a closed
+          # reader now.
+          assert_raises(Parket::ClosedError, "threads: #{threads}") { scan.rewind.next }
+        end
+      end
+    end
+  end
+
+  # A scan that another thread closes the reader of ends in one of two
+  # ways: it had yielded everything and returns it, or it raises
+  # ClosedError. Stopping its decode threads must not read as the end of
+  # the file: a scan that returned short would be rows lost without a
+  # word.
+  #
+  # The scans take between four and sixteen milliseconds, by a pause of
+  # the decode threads before each batch, and wait for their batches with
+  # the GVL released from the first moment, so that the closing thread
+  # gets its turn in the middle of them; the closes come up to fifteen
+  # milliseconds in. Which of the two ways a scan ends is not asserted:
+  # on the machine this was written on, two in five returned and three
+  # in five raised.
+  def test_a_scan_that_another_thread_closes_never_returns_short
+    scans = {
+      "each_row" => ->(f) { f.each_row(columns: ["id"]).count },
+      "each_batch" => ->(f) { f.each_batch(size: 125, columns: ["id"]).sum { |columns| columns["id"].size } },
+      "to_a" => ->(f) { f.column("id").to_a.size },
+      "to_buffer" => ->(f) { f.column("id").to_buffer.size }
+    }
+
+    with_tuning(inline_bytes: 0, readahead_bytes: 1, hold_us: 0, delay_ms: 1) do
+      scans.each do |name, scan|
+        outcomes = Array.new(100) do |round|
+          reader = Parket.open(fixture("gen", "rg8.parquet"), threads: [0, 1, 2, 4][round % 4])
+          closer = Thread.new do
+            sleep(round * 0.00015)
+            reader.close
+          end
+          begin
+            scan.call(reader)
+          rescue Parket::ClosedError => e
+            e.message
+          ensure
+            closer.join
+          end
+        end
+
+        assert_empty outcomes.uniq - [1000, "reader is closed"], name
+      end
+    end
+  end
+
+  # ARGV: readme.parquet. In a process of its own, with the GC off, so
+  # that the counts are of this script's threads alone and are taken the
+  # moment a close has returned: it waits for the threads it stopped, as
+  # the end of a scan waits for its own, and a reader that is closed is
+  # not one that is about to be.
+  CLOSES = <<~'RUBY'
+    require "stringio"
+    require "parket"
+
+    GC.disable
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+
+    def workers = Parket.__send__(:_live_workers)
+    def descriptors = Dir.children("/dev/fd").size
+    BEFORE = descriptors
+
+    def counts = "#{workers} threads and #{descriptors - BEFORE} descriptors"
+
+    def abandon(reader)
+      rows = reader.each_row
+      batches = reader.each_batch(size: 10)
+      3.times { [rows.next, batches.next] }
+    end
+
+    [[ARGV[0], 2], [ARGV[0], 0], [StringIO.new(File.binread(ARGV[0])), 2]].each do |source, threads|
+      reader = Parket.open(source, threads: threads)
+      abandon(reader)
+      held = counts
+      reader.close
+      puts "#{source.class}, threads: #{threads}: #{held} held, #{counts} after the close"
+    end
+
+    # The close is made in the block of a scan, with two more scans
+    # abandoned on the reader: it stops the threads of all three, the
+    # ones of the scan it is called from included, and that scan raises
+    # when its block returns.
+    reader = Parket.open(ARGV[0], threads: 2)
+    abandon(reader)
+    seen = []
+    begin
+      reader.each_batch(size: 50, columns: ["id"]) do |columns|
+        seen << "#{counts} in the block"
+        reader.close
+        seen << "#{counts} after the close"
+        seen << "#{columns["id"].size} rows in hand"
+      end
+    rescue Parket::ClosedError => e
+      seen << "#{e.class}: #{e.message}"
+    end
+    puts seen
+
+    # Two threads close one reader at once, and a third time after.
+    reader = Parket.open(ARGV[0], threads: 2)
+    abandon(reader)
+    puts Array.new(2) { Thread.new { reader.close.inspect } }.map(&:value).join(" and ") + ", then #{reader.close.inspect}: #{counts}"
+  RUBY
+
+  def test_a_close_has_stopped_the_threads_when_it_returns
+    skip "no /dev/fd on this platform" unless File.directory?("/dev/fd")
+    output, status = run_ruby_or_give_up(CLOSES, fixture("gen", "readme.parquet"))
+
+    assert_predicate status, :success?, output
+    assert_equal <<~TEXT, output
+      String, threads: 2: 4 threads and 1 descriptors held, 0 threads and 0 descriptors after the close
+      String, threads: 0: 0 threads and 1 descriptors held, 0 threads and 0 descriptors after the close
+      StringIO, threads: 2: 4 threads and 0 descriptors held, 0 threads and 0 descriptors after the close
+      6 threads and 1 descriptors in the block
+      0 threads and 0 descriptors after the close
+      50 rows in hand
+      Parket::ClosedError: reader is closed
+      nil and nil, then nil: 0 threads and 0 descriptors
+    TEXT
+  end
+
+  # ARGV: rg8.parquet, the scan, how many times the handler of a signal
+  # runs inside the scan before it closes the reader, and a thread
+  # count. The handler runs where Ruby looks at the interrupts of the
+  # thread: at the top of the scan's loop, between the look that found
+  # the reader open and the one that asks for a batch, after a wait for
+  # the decode threads, or on the way out of the method, when the scan
+  # is over. The close stops those threads from inside
+  # the scan they belong to, and waits for them there, in the handler,
+  # with two more scans abandoned on the reader. Without threads, it
+  # closes the file that the scan is about to read on. The runs of the
+  # handler are counted over one reader after another, until the close
+  # has come: a read into a buffer that needs no thread is over in one
+  # look.
+  SIGNALLED = <<~'RUBY'
+    require "parket"
+
+    GC.disable
+    scan, skip = ARGV[1], Integer(ARGV[2])
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+
+    def workers = Parket.__send__(:_live_workers)
+    def descriptors = File.directory?("/dev/fd") ? Dir.children("/dev/fd").size : 0
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    before = descriptors
+    $reader = nil
+    $inside = false
+    $seen = 0
+    Signal.trap("USR1") do
+      if $inside && !$reader.closed? && caller_locations(1, 1).first.base_label.start_with?("_")
+        $seen += 1
+        $reader.close if $seen > skip
+      end
+    end
+    parent = Process.pid
+    storm = fork do
+      loop do
+        Process.kill("USR1", parent)
+        sleep 0.00003
+      end
+    rescue Errno::ESRCH
+      exit!(0)
+    end
+
+    rows = 0
+    outcome = nil
+    500.times do
+      $reader = Parket.open(ARGV[0], threads: Integer(ARGV[3]))
+      [$reader.each_row, $reader.each_batch(size: 10)].each(&:next)
+      rows = 0
+      outcome = begin
+        $inside = true
+        case scan
+        when "row"
+          $reader.each_row(columns: ["id"]) do
+            $inside = false
+            rows += 1
+            $inside = true
+          end
+        when "batch"
+          $reader.each_batch(size: 10, columns: ["id"]) do |columns|
+            $inside = false
+            rows += columns["id"].size
+            $inside = true
+          end
+        when "column" then rows = $reader.column("id").to_a.size
+        else rows = $reader.column("id").to_buffer.size
+        end
+        "returned"
+      rescue Parket::Error, RuntimeError => e
+        "#{e.class}: #{e.message}"
+      ensure
+        $inside = false
+      end
+      break if $reader.closed?
+
+      $reader.close
+    end
+    Signal.trap("USR1", "IGNORE")
+    Process.kill("KILL", storm)
+    Process.wait(storm)
+    abort "no close came inside a scan" unless $seen > skip
+
+    deadline = now + 30
+    sleep 0.001 until (workers.zero? && descriptors == before) || now > deadline
+    puts outcome, "#{rows <= 1000 ? "no more than" : "more than"} 1000 rows#{" and all of them" if rows == 1000}",
+         "#{workers} threads and #{descriptors - before} descriptors"
+  RUBY
+
+  def test_a_signal_handler_closes_the_reader_inside_a_scan
+    skip "no fork on this platform" unless Process.respond_to?(:fork)
+    skip "no signals to send on this platform" unless Signal.list.key?("USR1")
+
+    %w[row batch column buffer].product([0, 2, 5], [0, 2]).each do |scan, skip, threads|
+      output, status = run_ruby_within(120, SIGNALLED, fixture("gen", "rg8.parquet"), scan, skip, threads)
+
+      assert_predicate status, :success?, "#{scan}, #{skip}, threads: #{threads}: #{status.inspect} #{output}"
+      lines = output.lines(chomp: true)
+      # The last look Ruby takes inside the method of a scan is the one
+      # on its way out of it, when the scan is over and has yielded all it
+      # had: a handler that closes the reader there closes it behind a
+      # scan that returns. In every look before that the scan has yet to
+      # ask for a batch, or to find that there is none left, and raises.
+      # What may not happen is a scan that returns without all its rows.
+      whole = ["returned", "no more than 1000 rows and all of them"]
+      closed = ["Parket::ClosedError: reader is closed", lines[1]]
+      assert_includes [whole, closed], lines[0, 2], "#{scan}, #{skip}, threads: #{threads}"
+      assert_match(/\Ano more than 1000 rows/, lines[1], "#{scan}, #{skip}, threads: #{threads}")
+      assert_equal "0 threads and 0 descriptors", lines[2], "#{scan}, #{skip}, threads: #{threads}"
+    end
+  end
+
+  # ARGV: rg8.parquet and a thread count. A read into a buffer cannot be
+  # dropped half-way by its caller, as an Enumerator can; a handler of a
+  # signal that leaves the fiber the read is on does it. The read is then
+  # as abandoned as any, with its threads and the file, and a close stops
+  # it like any: asked to go on, it raises what a read of a closed reader
+  # raises.
+  ABANDONED_BUFFER = <<~'RUBY'
+    require "parket"
+
+    GC.disable
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1, delay_ms: 20, hold_us: 0)
+
+    def workers = Parket.__send__(:_live_workers)
+    def descriptors = Dir.children("/dev/fd").size
+
+    before = descriptors
+    reader = Parket.open(ARGV[0], threads: Integer(ARGV[1]))
+    $inside = false
+    $left = false
+    Signal.trap("USR1") do
+      if $inside && !$left && caller_locations(1, 1).first.base_label.start_with?("_")
+        $left = true
+        Fiber.yield :left
+      end
+    end
+    read = Fiber.new do
+      $inside = true
+      reader.column("id").to_buffer.size
+    ensure
+      $inside = false
+    end
+    signals = Thread.new do
+      until $left
+        Process.kill("USR1", Process.pid)
+        sleep 0.001
+      end
+    end
+    left = read.resume
+    signals.join
+    puts "the read #{left.inspect} with #{workers} threads and #{descriptors - before} descriptors"
+    reader.close
+    puts "closed: #{workers} threads and #{descriptors - before} descriptors"
+    back = begin
+      read.resume
+    rescue Parket::Error, RuntimeError => e
+      "#{e.class}: #{e.message}"
+    end
+    puts "asked to go on: #{back}"
+  RUBY
+
+  def test_closing_a_reader_stops_a_buffer_read_that_was_abandoned
+    skip "no /dev/fd on this platform" unless File.directory?("/dev/fd")
+    skip "no signals to send on this platform" unless Signal.list.key?("USR1")
+
+    [0, 2].each do |threads|
+      output, status = run_ruby_or_give_up(ABANDONED_BUFFER, fixture("gen", "rg8.parquet"), threads)
+
+      assert_predicate status, :success?, "threads: #{threads}: #{output}"
+      assert_equal <<~TEXT, output, "threads: #{threads}"
+        the read :left with #{threads} threads and 1 descriptors
+        closed: 0 threads and 0 descriptors
+        asked to go on: Parket::ClosedError: reader is closed
+      TEXT
+    end
+  end
+
+  # ARGV: rg8.parquet and how the process ends. A reader with abandoned
+  # scans is closed on the way out: by an `at_exit`, by the `ensure` of
+  # Parket.open when the block calls `exit`, and by that `ensure` on a
+  # thread that the exit of the process kills. Each close has decode
+  # threads to wait for and waits where Ruby may be about to end the
+  # thread; none may keep the process from ending.
+  EXITS = <<~'RUBY'
+    require "parket"
+
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+    def workers = Parket.__send__(:_live_workers)
+
+    def abandon(reader)
+      rows = reader.each_row
+      batches = reader.each_batch(size: 10)
+      3.times { [rows.next, batches.next] }
+    end
+
+    case ARGV[1]
+    when "at_exit"
+      reader = Parket.open(ARGV[0], threads: 2)
+      abandon(reader)
+      at_exit do
+        reader.close
+        puts "closed by at_exit: #{workers} threads"
+      end
+    when "exit"
+      at_exit { puts "closed by the exit of the block: #{workers} threads" }
+      Parket.open(ARGV[0], threads: 2) do |reader|
+        abandon(reader)
+        exit
+      end
+    else
+      # Not asked how many threads are left: Ruby has an interrupt noted
+      # down for a thread it is ending, and makes no wait for it.
+      asleep = Queue.new
+      Thread.new do
+        closing = nil
+        Parket.open(ARGV[0], threads: 2) do |reader|
+          closing = reader
+          abandon(reader)
+          asleep << true
+          sleep
+        ensure
+          puts "the thread is on its way out"
+        end
+      ensure
+        puts "closed by a thread that the exit killed: #{closing.closed?}"
+      end
+      asleep.pop
+    end
+  RUBY
+
+  def test_closing_on_the_way_out_of_the_process_does_not_hang
+    { "at_exit" => "closed by at_exit: 0 threads\n",
+      "exit" => "closed by the exit of the block: 0 threads\n",
+      "kill" => "the thread is on its way out\nclosed by a thread that the exit killed: true\n" }.each do |how, expected|
+      started = now
+      output, status = run_ruby_within(60, EXITS, fixture("gen", "rg8.parquet"), how)
+
+      assert_predicate status, :success?, "#{how}: #{status.inspect} #{output}"
+      assert_equal expected, output, how
+      # A close waits a second at most for threads that are held up, and
+      # these are not: the rest is the start of a Ruby process.
+      assert_operator now - started, :<, 30, how
     end
   end
 
@@ -803,6 +1304,80 @@ class ConcurrencyTest < Minitest::Test
       grandchild: Parket::Error
       parent: the child exited with 0
       parent: 50, [1], then 1000 rows
+    TEXT
+  end
+
+  # ARGV: rg8.parquet. Two scans are abandoned on decode threads, and one
+  # on a reader without any, when the process forks, and the child closes
+  # both readers. The threads, and the locks they may have held when the
+  # process forked, exist in the parent only: the child's close has
+  # nothing to stop and nothing to wait for, and must not try. What it
+  # closes is its own copy of the descriptor (shown by the reader without
+  # threads, where no thread can have been in the middle of a read), and
+  # the parent's scans are as they were.
+  FORK_CLOSE = <<~'RUBY'
+    require "parket"
+
+    GC.disable
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+    def workers = Parket.__send__(:_live_workers)
+    def descriptors = Dir.children("/dev/fd").size
+
+    reader = Parket.open(ARGV[0], threads: 2)
+    batches = reader.each_batch(size: 50, columns: ["id"])
+    rows = reader.each_row(as: :array, columns: ["id"])
+    inline = Parket.open(ARGV[0], threads: 0)
+    inline.each_row.next
+    puts "parent: #{batches.next["id"].first}, #{rows.next}, #{workers} threads"
+    $stdout.flush
+
+    child = fork do
+      reader.close
+      puts "child: closed? #{reader.closed?}, #{workers} threads"
+      begin
+        batches.next
+      rescue Parket::Error => e
+        puts "child: batches: #{e.class}: #{e.message}"
+      end
+      last = nil
+      begin
+        loop { last = rows.next }
+      rescue Parket::Error => e
+        puts "child: rows up to #{last}, then #{e.class}: #{e.message}"
+      end
+      open = descriptors
+      inline.close
+      puts "child: the reader without threads: #{descriptors - open} descriptors"
+      own = Parket.open(ARGV[0], threads: 2)
+      own.each_row.next
+      held = workers
+      own.close
+      puts "child: a reader of its own: #{held} threads, #{workers} after its close"
+    end
+    Process.wait(child)
+    puts "parent: the child exited with #{$?.exitstatus}"
+    puts "parent: closed? #{reader.closed?}, #{workers} threads"
+    print "parent: #{batches.next["id"].first}, #{rows.next}, "
+    reader.close
+    puts "then #{workers} threads after its close"
+  RUBY
+
+  def test_closing_in_a_forked_child_leaves_the_threads_of_the_parent_alone
+    skip "this platform cannot fork" unless Process.respond_to?(:fork)
+    skip "no /dev/fd on this platform" unless File.directory?("/dev/fd")
+    output, status = run_ruby_or_give_up(FORK_CLOSE, fixture("gen", "rg8.parquet"))
+
+    assert_predicate status, :success?, output
+    assert_equal <<~TEXT, output
+      parent: 0, [0], 4 threads
+      child: closed? true, 0 threads
+      child: batches: Parket::ClosedError: reader is closed
+      child: rows up to [124], then Parket::ClosedError: reader is closed
+      child: the reader without threads: -1 descriptors
+      child: a reader of its own: 2 threads, 0 after its close
+      parent: the child exited with 0
+      parent: closed? false, 4 threads
+      parent: 50, [1], then 0 threads after its close
     TEXT
   end
 

@@ -33,10 +33,11 @@ class ParallelTest < Minitest::Test
   # The decode threads that are none of this test's, for a test that counts
   # those of its own scan in this process: it counts from here. A scan that
   # an earlier test left unfinished (an Enumerator that was not read to its
-  # end) keeps its threads until the GC frees its cursor. So this collects
-  # first and gives those threads a moment to end; what is left belongs to
-  # a cursor that something still refers to. Where every scan is on threads
-  # (`rake test:threaded`) some earlier test has always left one.
+  # end), on a reader that it did not close either, keeps its threads until
+  # the GC frees its cursor. So this collects first and gives those threads
+  # a moment to end; what is left belongs to a cursor that something still
+  # refers to. Where every scan is on threads (`rake test:threaded`) some
+  # earlier test has always left one.
   def idle_workers
     GC.start
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2

@@ -17,7 +17,7 @@ use parquet::errors::ParquetError;
 
 use crate::{
     ffi::{self, VALUE},
-    source::SourcePath,
+    source::{ClosedRead, SourcePath},
 };
 
 pub(crate) static ERROR: Lazy<ExceptionClass> = Lazy::new(|ruby| lookup(ruby, "Error"));
@@ -134,6 +134,11 @@ impl ScanError {
 
 impl From<io::Error> for ScanError {
     fn from(error: io::Error) -> Self {
+        // A read that came after `Reader#close` closed the file: the scan
+        // it was made for is one of a closed reader, and says that.
+        if ClosedRead::is(&error) {
+            return ScanError::Closed;
+        }
         if let Some(errno) = error.raw_os_error() {
             return ScanError::Os { errno, path: None };
         }

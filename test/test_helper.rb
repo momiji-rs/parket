@@ -149,17 +149,21 @@ module DescriptorHelper
   # on.
   #
   # A scan that an earlier test abandoned, by leaving an Enumerator
-  # half-read, has decode threads that hold the file. The GC run here
-  # frees its cursor, which tells those threads to stop and does not wait
-  # for them, so each closes its descriptor a moment later. Counted
-  # before that, the descriptor would seem to be closed by the scan under
-  # test, which then reads as one fewer than it opened.
+  # half-read, holds nothing of the kind once its reader is closed:
+  # Reader#close stops its decode threads, waits for them and closes the
+  # descriptor. One whose reader was dropped without a close has decode
+  # threads that hold the file. The GC run here frees the reader and the
+  # scan's cursor, which tells those threads to stop and does not wait
+  # for them, so the last of them closes the descriptor a moment later.
+  # Counted before that, the descriptor would seem to be closed by the
+  # scan under test, which then reads as one fewer than it opened.
   def settled_descriptors
     skip "no /dev/fd on this platform" unless File.directory?("/dev/fd")
     GC.start
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
-    # Not asserted: a cursor that something still refers to keeps its
-    # threads, and they keep their descriptor for the whole count.
+    # Not asserted: a reader that something still refers to keeps its
+    # descriptor, and the threads of its abandoned scans, for the whole
+    # count.
     sleep 0.001 while Parket.__send__(:_live_workers).positive? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
     GC.disable
     Dir.children("/dev/fd").size
@@ -253,10 +257,11 @@ module WriteHelper
   end
 
   # The threads of the extension that are alive and none of this test's:
-  # it counts its own from here. A scan or a writer that an earlier test
-  # left unfinished keeps its threads until the GC frees it, so this
-  # collects first and gives those threads a moment to end; what is left
-  # belongs to something that is still referred to.
+  # it counts its own from here. A writer that an earlier test left
+  # unfinished, and a scan it left unfinished on a reader that it did not
+  # close, keeps its threads until the GC frees it, so this collects
+  # first and gives those threads a moment to end; what is left belongs
+  # to something that is still referred to.
   def idle_extension_threads
     GC.start
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
