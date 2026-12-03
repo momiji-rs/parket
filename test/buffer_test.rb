@@ -1031,10 +1031,12 @@ class BufferTest < Minitest::Test
       with_tuning(inline_bytes: 0, delay_ms: 30) do
         rg8(threads:) do |f|
           column = f.column("n")
-          seen, elapsed, buffer = ticks_during { column.to_buffer }
+          assert_ticked_freely_in_one_of_three("threads: #{threads}") do
+            seen, elapsed, buffer = ticks_during { column.to_buffer }
 
-          assert_rg8 "n", 0...1000, buffer
-          assert_ticked_freely seen, elapsed, "threads: #{threads}"
+            assert_rg8 "n", 0...1000, buffer
+            [seen, elapsed]
+          end
         end
       end
     end

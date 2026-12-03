@@ -278,30 +278,8 @@ class ConcurrencyTest < Minitest::Test
   # for as long.
   def test_other_ruby_threads_run_while_a_scan_waits_for_its_batches
     with_tuning(inline_bytes: 0, delay_ms: 25) do
-      assert_a_scan_leaves_the_ticker(3)
+      assert_ticked_freely_in_one_of_three { ticks_during_a_scan }
     end
-  end
-
-  # Asserts that beside one of up to three scans the ticker got one in
-  # +share+ of the turns it gets beside a sleep of the same length.
-  #
-  # One scan is not enough to go by on a hosted macOS runner. A scan holds
-  # the GVL for the first 5 ms of each wait, which that machine makes more
-  # of, and with every scan forced onto threads it waits more often: the
-  # ticker got 74 turns of 247 beside one, 8 short of a third, where the
-  # same test had passed in the two runs of the suite before it and on
-  # the two other Rubies. A scan that never lets go fails all three: it
-  # leaves the ticker the turn that Ruby forces every 100 ms.
-  def assert_a_scan_leaves_the_ticker(share)
-    short = Array.new(3) do
-      seen, elapsed = ticks_during_a_scan
-      free = free_ticks(elapsed)
-      break [] if share * seen >= free
-
-      "#{seen} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
-    end
-
-    assert_empty short
   end
 
   # The same where a wait holds the GVL for 15 ms before it lets go,
@@ -317,8 +295,8 @@ class ConcurrencyTest < Minitest::Test
     # of its waits, and with batches of 25 ms that alone left the ticker
     # barely a third of the turns it gets beside a sleep.
     #
-    # A fifth of the turns beside a sleep, and not the third that the test
-    # above asks for. This scan holds the GVL for the 15 ms at the start
+    # A fifth of the turns beside a sleep, in one of three scans, and not
+    # the third that the test above asks for. This scan holds the GVL for the 15 ms at the start
     # of every wait, which a slow machine makes more of, and with every
     # scan forced onto threads it waits more often: a hosted macOS runner
     # left the ticker 132 turns of 402, two short of a third. A scan that
@@ -326,7 +304,7 @@ class ConcurrencyTest < Minitest::Test
     # fourteenth of a sleep's turns on that runner, and 9 of 1,265 on a
     # desktop.
     with_tuning(inline_bytes: 0, delay_ms: 100, hold_us: 15_000) do
-      assert_a_scan_leaves_the_ticker(5)
+      assert_ticked_freely_in_one_of_three(share: 5) { ticks_during_a_scan }
     end
   end
 
@@ -345,7 +323,7 @@ class ConcurrencyTest < Minitest::Test
       assert_operator held, :<=, 3 + (elapsed / 0.1).floor
     end
     with_tuning(inline_bytes: 0, delay_ms: 5, hold_us: 0) do
-      assert_ticked_freely(*ticks_during_a_scan)
+      assert_ticked_freely_in_one_of_three { ticks_during_a_scan }
     end
   end
 

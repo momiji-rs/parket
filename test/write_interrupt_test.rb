@@ -349,25 +349,6 @@ class WriteInterruptTest < Minitest::Test
     end
   end
 
-  # assert_ticked_freely for a write that takes a tenth of a second: the
-  # block writes, and returns the ticks and the seconds of ticks_during,
-  # up to three times. Beside one write so short a hosted macOS runner
-  # gave the other thread 7 turns where a third of 27 were asked for,
-  # once in the three modes of a job, and its share beside the next. A
-  # writer that keeps the GVL fails all three: it leaves the other thread
-  # the turn that Ruby forces every 100 ms.
-  def assert_ticked_freely_in_one_of_three(message)
-    short = Array.new(3) do
-      ticks, elapsed = yield
-      free = free_ticks(elapsed)
-      break [] if 3 * ticks >= free
-
-      "#{ticks} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
-    end
-
-    assert_empty short, message
-  end
-
   # The same where the waits hold the GVL for 15 ms together before one
   # lets go, which is longer than the 10 ms after which Ruby's timer notes
   # that another thread wants it. Ruby makes no wait without the GVL while

@@ -207,16 +207,28 @@ module TickerHelper
     ticks_during { sleep seconds }.first
   end
 
-  # Asserts that the thread of ticks_during, which counted to +seen+
-  # beside a block that took +elapsed+ seconds, got a fair share of
-  # that time: a third of what it gets beside a thread that sleeps. A
-  # block that keeps the GVL to itself leaves it a few turns at most.
-  def assert_ticked_freely(seen, elapsed, message = nil)
-    free = free_ticks(elapsed)
+  # Asserts that the thread of ticks_during got a fair share of the time
+  # of a block: beside one of up to three runs of it, one in +share+ of
+  # the turns it gets beside a thread that sleeps for as long. The block
+  # returns the ticks and the seconds of its ticks_during. Code that
+  # keeps the GVL to itself leaves the thread a few turns at most, the
+  # ones Ruby forces every 100 ms, and fails all three.
+  #
+  # One run is not enough to go by. On a hosted macOS runner a test of
+  # this kind came a few turns short about once in thirty runs of the
+  # suite, another test each time and each beside code that had let go
+  # as it should: 7 turns where 9 were asked for, 74 for 83, 28 for 33,
+  # 41 for 47.
+  def assert_ticked_freely_in_one_of_three(message = nil, share: 3)
+    short = Array.new(3) do
+      seen, elapsed = yield
+      free = free_ticks(elapsed)
+      break [] if share * seen >= free
 
-    assert_operator 3 * seen, :>=, free,
-                    [message, "#{seen} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"]
-                      .compact.join(": ")
+      "#{seen} ticks in #{(elapsed * 1000).round} ms, #{free} beside a sleep of that length"
+    end
+
+    assert_empty short, message
   end
 end
 
