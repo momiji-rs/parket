@@ -830,7 +830,21 @@ class ConcurrencyTest < Minitest::Test
 
     rows = 0
     outcome = nil
-    500.times do
+    # For as long as it takes a signal to arrive inside the scan often
+    # enough: 500 scans were over before the sixth such signal on a
+    # machine whose three cores were all busy. Not for ever.
+    limit = now + 30
+    opened = 0
+    until now > limit
+      if (opened += 1) % 250 == 0
+        # The readers so far were closed after their scans, and what
+        # was abandoned on them holds nothing but memory: looked at,
+        # and then collected, which `GC.start` does all the same.
+        settled = now + 30
+        sleep 0.001 until (workers.zero? && descriptors == before) || now > settled
+        abort "#{workers} threads and #{descriptors - before} descriptors of closed readers" if now > settled
+        GC.start
+      end
       $reader = Parket.open(ARGV[0], threads: Integer(ARGV[3]))
       [$reader.each_row, $reader.each_batch(size: 10)].each(&:next)
       rows = 0
@@ -893,6 +907,66 @@ class ConcurrencyTest < Minitest::Test
       assert_includes [whole, closed], lines[0, 2], "#{scan}, #{skip}, threads: #{threads}"
       assert_match(/\Ano more than 1000 rows/, lines[1], "#{scan}, #{skip}, threads: #{threads}")
       assert_equal "0 threads and 0 descriptors", lines[2], "#{scan}, #{skip}, threads: #{threads}"
+    end
+  end
+
+  # ARGV: rg8.parquet, a thread count and how many readers. Each reader
+  # is closed from the block of a scan, at one batch or another, while
+  # the decode threads of that scan are in the middle of their reads,
+  # and with a scan abandoned on it that keeps a copy of the source, so
+  # that a descriptor which the close left open stays open to be
+  # counted. The close finds a read under way and leaves the closing to
+  # it, and the two once looked for each other in a way that let each
+  # miss the other: one descriptor stayed open in ten thousand such
+  # closes on Linux, so this is more often lucky than not with a build
+  # that does it, and a run of a hundred times as many is what told.
+  CLOSED_UNDER_READS = <<~'RUBY'
+    require "parket"
+
+    GC.disable
+    Parket.__send__(:_tuning, inline_bytes: 0, readahead_bytes: 1)
+
+    def workers = Parket.__send__(:_live_workers)
+    def descriptors = File.directory?("/dev/fd") ? Dir.children("/dev/fd").size : 0
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    before = descriptors
+    abandoned = []
+    left = 0
+    readers = Integer(ARGV[2])
+    readers.times do |index|
+      reader = Parket.open(ARGV[0], threads: Integer(ARGV[1]))
+      abandoned << reader.each_batch(size: 10).tap(&:next)
+      batches = 0
+      begin
+        reader.each_batch(size: 10, columns: ["id"]) do
+          batches += 1
+          reader.close if batches == 1 + index % 7
+        end
+        abort "a scan went on after its reader was closed"
+      rescue Parket::ClosedError
+        nil
+      end
+      next unless (index + 1) % 250 == 0 || index + 1 == readers
+
+      deadline = now + 30
+      sleep 0.001 until (workers.zero? && descriptors == before) || now > deadline
+      left += descriptors - before
+      # What was abandoned holds memory, and a descriptor that was left
+      # open: both go with it, and the count starts again.
+      abandoned.clear
+      GC.start
+      before = descriptors
+    end
+    puts "#{workers} threads and #{left} descriptors"
+  RUBY
+
+  def test_a_close_in_the_middle_of_reads_leaves_no_descriptor
+    [1, 2, 4].each do |threads|
+      output, status = run_ruby_within(120, CLOSED_UNDER_READS, fixture("gen", "rg8.parquet"), threads, 2000)
+
+      assert_predicate status, :success?, "threads: #{threads}: #{status.inspect} #{output}"
+      assert_equal "0 threads and 0 descriptors", output.lines(chomp: true).last, "threads: #{threads}"
     end
   end
 

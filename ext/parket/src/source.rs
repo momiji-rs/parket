@@ -17,7 +17,7 @@ use std::{
     },
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, RwLock, TryLockError,
     },
 };
@@ -57,24 +57,49 @@ pub(crate) enum Source {
 /// frees it, and nothing tells the GC to hurry for a descriptor. What the
 /// copies are left with is a file that reads nothing.
 pub(crate) struct PreadFile {
-    /// `None` once it was closed.
-    ///
-    /// A read holds the lock for reading, and whoever closes the file
-    /// takes it for writing, so no read is ever made through a number
-    /// that the operating system has given to another file since. The
-    /// lock is only ever tried, by either side, and never waited for:
-    /// a read may take as long as the device likes, the thread that
-    /// closes holds the GVL, and in the child of a fork the lock may be
-    /// held for good by a thread that does not exist there. So a close
-    /// that finds a read under way leaves the closing to that read.
+    /// `None` once it was closed. Looked at by the reads that `state`
+    /// has counted in, and emptied by `shut`, which runs when there are
+    /// none: the lock is never contended, is only ever tried, and is
+    /// here so that the file can be taken out from under the copies.
     file: RwLock<Option<File>>,
-    /// Set by `close`, before it tries the lock, and never taken back:
-    /// no read is started from then on, and one that was under way
-    /// closes the file when it returns, if it is the last.
-    closing: AtomicBool,
+    /// The reads that are under way, and `CLOSING` once `close` was
+    /// called, in one number, so that one step decides who closes the
+    /// file: the `close` that finds no read under way, or else the read
+    /// that finds itself the last. So no read is ever made through a
+    /// number that the operating system has given to another file since,
+    /// and nobody waits: a read may take as long as the device likes,
+    /// and the thread that closes holds the GVL.
+    ///
+    /// Two flags would not do, one for the close and one, in the lock,
+    /// for the reads. A close that sets its own and then looks at the
+    /// other, beside a read that clears its own and then looks at the
+    /// first, may each see what the other had before, and then neither
+    /// closes the file. That is how it was first written, and on Linux
+    /// one close in ten thousand of a file that was being read left its
+    /// descriptor open.
+    state: AtomicUsize,
     /// Read once at open. arrow-rs asks for the length on every footer and
     /// page read, and the stock implementation stats the file each time.
     len: u64,
+}
+
+/// In `PreadFile::state`: `close` was called. Never taken back, and no
+/// read is counted in from then on.
+const CLOSING: usize = 1 << (usize::BITS - 1);
+
+/// A read that `PreadFile::state` has counted in, for as long as it is
+/// under way: it is counted out when this is dropped, however the read
+/// ends.
+struct Reading<'a>(&'a PreadFile);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        // The last read under way of a file that was closed meanwhile:
+        // the close found it there and left the closing to it.
+        if self.0.state.fetch_sub(1, Ordering::AcqRel) == CLOSING + 1 {
+            self.0.shut();
+        }
+    }
 }
 
 /// What a read of a file reports that `Reader#close` has closed: the
@@ -126,7 +151,7 @@ impl PreadFile {
         }
         Ok(Self {
             file: RwLock::new(Some(file)),
-            closing: AtomicBool::new(false),
+            state: AtomicUsize::new(0),
             len: metadata.len(),
         })
     }
@@ -134,10 +159,26 @@ impl PreadFile {
     /// Runs `read` on the file, or fails with a `ClosedRead` if the file
     /// is closed or being closed.
     fn read<T>(&self, read: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
-        if self.closing.load(Ordering::Acquire) {
-            return Err(ClosedRead::error());
+        // Counted in, unless the file is closed or being closed.
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & CLOSING != 0 {
+                return Err(ClosedRead::error());
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => state = now,
+            }
         }
-        // The lock is given back at the end of this statement.
+        // Dropped when this returns, after the lock was given back at
+        // the end of the statement below: whoever finds no read counted
+        // finds the lock free.
+        let _reading = Reading(self);
         let outcome = match self.file.try_read() {
             Ok(file) => file.as_ref().map_or_else(|| Err(ClosedRead::error()), read),
             // A read does not panic, and the lock guards nothing that
@@ -146,15 +187,11 @@ impl PreadFile {
                 .into_inner()
                 .as_ref()
                 .map_or_else(|| Err(ClosedRead::error()), read),
-            // Held for writing, which only the closing of the file does.
+            // Held for writing, which only `shut` does, and not while a
+            // read is counted: this is the child of a fork, and a thread
+            // of the parent was in the middle of `shut`.
             Err(TryLockError::WouldBlock) => Err(ClosedRead::error()),
         };
-        // A close that came while this read was under way could not
-        // close the file, and left it to the reads to do: each tries
-        // when it is over, and the last one finds the lock free.
-        if self.closing.load(Ordering::Acquire) {
-            self.release();
-        }
         outcome
     }
 
@@ -162,20 +199,28 @@ impl PreadFile {
     /// otherwise as soon as the last such read has returned. It does not
     /// wait for one, and it runs no Ruby code.
     fn close(&self) {
-        self.closing.store(true, Ordering::Release);
-        self.release();
+        // 0: not closed before, and nothing to leave the closing to.
+        if self.state.fetch_or(CLOSING, Ordering::AcqRel) == 0 {
+            self.shut();
+        }
     }
 
-    /// Closes the descriptor if nothing is reading through it.
-    fn release(&self) {
+    /// Closes the descriptor. Called once, by whoever brought `state` to
+    /// `CLOSING` and no reads.
+    ///
+    /// In the child of a fork that is never reached if a thread of the
+    /// parent was in the middle of a read: its read stays counted for
+    /// good, by a thread that does not exist there. The descriptor of
+    /// such a child stays open until the last copy of the source is
+    /// freed, as before there was a close in place, and for good if that
+    /// thread held a copy.
+    fn shut(&self) {
         // The lock is given back at the end of this statement.
         let file = match self.file.try_write() {
             Ok(mut file) => file.take(),
             Err(TryLockError::Poisoned(file)) => file.into_inner().take(),
-            // A read is under way, and closes the file when it returns;
-            // or, in the child of a fork, a thread of the parent was in
-            // the middle of one, and the file is closed with the last
-            // copy of its source, as before there was a close in place.
+            // Not held by a read, which would be counted. In the child
+            // of a fork, by a thread of the parent that was here.
             Err(TryLockError::WouldBlock) => None,
         };
         // Taken out first and closed second, and not the other way round.

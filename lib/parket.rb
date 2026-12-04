@@ -73,8 +73,9 @@ module Parket
     # Closing the reader (Reader#close) ends the scans that are still open
     # on it, such as an Enumerator that was read half-way and dropped:
     # their decode threads are stopped and waited for, for a second at
-    # most, and the file's descriptor is closed, without waiting for the
-    # garbage collector. An Enumerator that is asked again after that
+    # most (and less when Ruby has a signal or another thread pending for
+    # the caller: see the README), and the file's descriptor is closed,
+    # without waiting for the garbage collector. An Enumerator that is asked again after that
     # yields the rest of the batch it had in hand and then raises
     # Parket::ClosedError. A reader that is never closed keeps its file,
     # and the threads of such scans, until it is garbage collected.

@@ -1623,7 +1623,11 @@ end
 
 `close` waits for the threads it stopped, as the end of a scan waits for
 its own: a few milliseconds with the GVL held, then with the GVL
-released, for one second at most. A thread that is held up for longer,
+released, for one second at most. Ruby makes no wait of the second kind
+for a thread that it has something pending for, a signal or another
+thread that wants the GVL, and `close` then returns after the first:
+a thread that is still decoding a batch ends when it has, some
+milliseconds later. A thread that is held up for longer than the wait,
 in a read from a device that does not answer, ends when that read
 returns, and the descriptor is closed then. The wait depends on nothing
 that a Ruby thread does, so `close` can be called from the block of a
