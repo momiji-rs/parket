@@ -3,7 +3,7 @@
 Parket follows [Semantic Versioning](https://semver.org/). Until 1.0 a minor
 release may change the API; the changes are listed here.
 
-## Unreleased
+## 0.2.2 - 2026-12-04
 
 - `Reader#close`, and the block form of `Parket.open`, now end the scans
   that are still open on the reader. A scan that was abandoned half-read,
